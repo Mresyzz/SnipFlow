@@ -158,9 +158,39 @@ pub fn apply_platform_flags(command: &mut Command) {
 pub fn run_command(command: &mut Command, desc: &str) -> Result<Output> {
     apply_platform_flags(command);
 
-    let output = command.output()?;
+    let program = command.get_program().to_string_lossy().to_string();
+    log::debug!(target: "ffmpeg", "Running {desc} via {program}");
+
+    let t0 = std::time::Instant::now();
+    let output = match command.output() {
+        Ok(out) => out,
+        Err(err) => {
+            log::error!(target: "ffmpeg", "{desc} spawn failed: {err}");
+            return Err(err.into());
+        }
+    };
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
     if !output.status.success() {
         let stderr_str = String::from_utf8_lossy(&output.stderr).to_string();
+        let trimmed = stderr_str.trim();
+        let char_count = trimmed.chars().count();
+        let snippet: String = if char_count > 800 {
+            trimmed.chars().skip(char_count - 800).collect()
+        } else {
+            trimmed.to_string()
+        };
+        log::error!(
+            target: "ffmpeg",
+            "{desc} failed (exit={:?}, {:.1}ms): {}",
+            output.status.code(),
+            elapsed_ms,
+            if snippet.is_empty() {
+                "<empty stderr>"
+            } else {
+                &snippet
+            }
+        );
         return Err(SnipFlowError::CommandExecutionFailed {
             command: desc.to_string(),
             exit_code: output.status.code(),
@@ -168,6 +198,7 @@ pub fn run_command(command: &mut Command, desc: &str) -> Result<Output> {
         });
     }
 
+    log::info!(target: "ffmpeg", "{desc} ok ({elapsed_ms:.1}ms)");
     Ok(output)
 }
 

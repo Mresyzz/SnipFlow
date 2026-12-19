@@ -46,6 +46,7 @@ const SHORTCUT_GROUPS: ShortcutGroup[] = [
     items: [
       { keys: ["Ctrl+O"], labelKey: "shortcuts.item.open" },
       { keys: ["Ctrl+I"], labelKey: "shortcuts.item.info" },
+      { keys: ["Ctrl+Shift+L"], labelKey: "shortcuts.item.logs" },
       { keys: ["P"], labelKey: "shortcuts.item.snapshot" },
       { keys: ["Enter"], labelKey: "shortcuts.item.exportRange" },
     ],
@@ -136,7 +137,7 @@ export const ShortcutsModal: React.FC<ShortcutsModalProps> = ({ isOpen, onClose 
         </div>
 
         <div className="px-4 py-2.5 border-t border-white/[0.07] bg-[#16171b] flex items-center justify-between text-[11px] text-[#6e7485]">
-          <span className="font-mono">SnipFlow v0.7.7</span>
+          <span className="font-mono">SnipFlow v0.7.8</span>
           <span>{t("shortcuts.footerHint")}</span>
         </div>
       </div>

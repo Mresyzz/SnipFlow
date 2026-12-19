@@ -1,13 +1,16 @@
 use snipflow::{
-    build_highlight_segments, check_keyframe_alignment, find_nearest_keyframe,
-    find_next_gop_boundary, generate_cmx3600_edl_string, generate_fcpxml_string,
-    generate_fcpxml_string_with_meta, invert_silence, invert_silence_with_padding,
-    invert_silence_with_padding_and_filter, lossless_cut_with_mode, merge_and_dedup_peaks,
-    parse_duration_tag_str, parse_ebur128_peaks, parse_frame_rate, parse_keyframe_frames_compact,
-    parse_keyframe_packets_compact, parse_showinfo_scene_peaks, parse_silencedetect_logs,
-    parse_time_base_den, parse_volumedetect_output, seconds_to_smpte, unique_output_path, CutMode,
+    build_highlight_segments, check_keyframe_alignment, clear_logs, find_nearest_keyframe,
+    find_next_gop_boundary, format_utc_timestamp, generate_cmx3600_edl_string,
+    generate_fcpxml_string, generate_fcpxml_string_with_meta, get_logs_snapshot, init_logging,
+    invert_silence, invert_silence_with_padding, invert_silence_with_padding_and_filter,
+    lossless_cut_with_mode, merge_and_dedup_peaks, parse_duration_tag_str, parse_ebur128_peaks,
+    parse_frame_rate, parse_keyframe_frames_compact, parse_keyframe_packets_compact,
+    parse_showinfo_scene_peaks, parse_silencedetect_logs, parse_time_base_den,
+    parse_volumedetect_output, record_log, resolve_log_file_path, seconds_to_smpte,
+    unique_output_path, CutMode,
 };
 use std::path::Path;
+use std::time::{Duration, UNIX_EPOCH};
 
 #[test]
 fn test_invert_silence_with_padding_and_filter() {
@@ -314,4 +317,43 @@ pts_time=1.000000|best_effort_timestamp_time=1.000000
 ";
     let frame_kfs = parse_keyframe_frames_compact(frame_sample);
     assert_eq!(frame_kfs, vec![0.0, 2.5]);
+}
+
+#[test]
+fn test_logger_timestamp_and_file_ops() {
+    assert_eq!(format_utc_timestamp(UNIX_EPOCH), "1970-01-01 00:00:00.000Z");
+    let leap_day = UNIX_EPOCH + Duration::from_secs(1_709_164_800) + Duration::from_millis(42);
+    assert_eq!(format_utc_timestamp(leap_day), "2024-02-29 00:00:00.042Z");
+
+    let unique_suffix = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let tmp_log_dir = std::env::temp_dir().join(format!("snipflow_log_test_{unique_suffix}"));
+
+    std::env::set_var("SNIPFLOW_LOG_DIR", &tmp_log_dir);
+    let expected_path = tmp_log_dir.join("snipflow.log");
+    assert_eq!(resolve_log_file_path(), expected_path);
+
+    init_logging();
+    record_log("INFO", "test", "hello log");
+    log::warn!(target: "test", "warn log line");
+
+    let snap = get_logs_snapshot();
+    assert_eq!(snap.log_file_path, expected_path.to_string_lossy());
+    assert!(snap.entries.iter().any(|e| e.message == "hello log" && e.level == "INFO"));
+    assert!(snap.entries.iter().any(|e| e.message == "warn log line" && e.level == "WARN"));
+
+    let disk_content = std::fs::read_to_string(&expected_path).expect("log file should exist");
+    assert!(disk_content.contains("[INFO] [test] hello log"));
+    assert!(disk_content.contains("[WARN] [test] warn log line"));
+
+    clear_logs().expect("clear_logs should succeed");
+    let snap_after = get_logs_snapshot();
+    assert!(snap_after.entries.is_empty());
+    let disk_after = std::fs::read_to_string(&expected_path).expect("log file should stay");
+    assert!(disk_after.is_empty());
+
+    std::env::remove_var("SNIPFLOW_LOG_DIR");
+    let _ = std::fs::remove_dir_all(&tmp_log_dir);
 }

@@ -89,6 +89,12 @@ fn run_cli_mode(video_path: PathBuf, output_path: PathBuf) -> Result<(), Box<dyn
             active_segments.len(),
             output_path.display()
         );
+        log::info!(
+            target: "cli",
+            "CLI merging {} segments -> {}",
+            active_segments.len(),
+            output_path.display()
+        );
         seamless_merge_with_mode(&video_path, &active_segments, &output_path, CutMode::SmartCopy)?;
     } else {
         let (cut_start, cut_end) = active_segments
@@ -101,10 +107,19 @@ fn run_cli_mode(video_path: PathBuf, output_path: PathBuf) -> Result<(), Box<dyn
             cut_end,
             output_path.display()
         );
+        log::info!(
+            target: "cli",
+            "CLI exporting [{:.3}s -> {:.3}s] -> {}",
+            cut_start,
+            cut_end,
+            output_path.display()
+        );
         lossless_cut_with_mode(&video_path, cut_start, cut_end, &output_path, CutMode::SmartCopy)?;
     }
 
-    println!("Done in {:.2}ms", t2.elapsed().as_secs_f64() * 1000.0);
+    let total_ms = t2.elapsed().as_secs_f64() * 1000.0;
+    log::info!(target: "cli", "CLI finished in {:.2}ms", total_ms);
+    println!("Done in {:.2}ms", total_ms);
 
     Ok(())
 }
@@ -255,6 +270,12 @@ fn run_batch_mode(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         match res {
             Ok(()) => {
                 processed_count += 1;
+                log::info!(
+                    target: "cli",
+                    "Batch saved {} ({} active segments)",
+                    out_file.display(),
+                    active.len()
+                );
                 println!(
                     "  [OK] Saved {} ({} active segments, threshold {:.1}dB)",
                     out_file.display(),
@@ -263,6 +284,12 @@ fn run_batch_mode(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
             Err(e) => {
+                log::error!(
+                    target: "cli",
+                    "Batch export failed for {}: {}",
+                    video_path.display(),
+                    e
+                );
                 eprintln!("  [!] Export failed for {}: {}", video_path.display(), e);
             }
         }
@@ -278,7 +305,16 @@ fn run_batch_mode(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn main() {
+    snipflow::init_logging();
     let args: Vec<String> = env::args().collect();
+
+    log::info!(
+        target: "app",
+        "SnipFlow v{} started ({}, {})",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        if args.len() > 1 { "cli" } else { "gui" }
+    );
 
     if args.len() > 1 {
         #[cfg(target_os = "windows")]
@@ -311,9 +347,11 @@ fn main() {
                     parent.join(format!("{}_snapshot_{}s.jpg", stem, sec_str))
                 };
                 if let Err(e) = snipflow::extract_frame_snapshot(&input_path, sec, &output_path) {
+                    log::error!(target: "cli", "Snapshot failed: {e}");
                     eprintln!("[!] Snapshot extraction failed: {e}");
                     std::process::exit(1);
                 }
+                log::info!(target: "cli", "Saved snapshot at {:.2}s -> {}", sec, output_path.display());
                 println!("Saved snapshot at {:.2}s -> {}", sec, output_path.display());
                 return;
             }
@@ -331,14 +369,17 @@ fn main() {
                     parent.join(format!("{}_extracted_audio.m4a", stem))
                 };
                 if let Err(e) = snipflow::extract_audio_stream(&input_path, None, None, &output_path, None) {
+                    log::error!(target: "cli", "Audio extraction failed: {e}");
                     eprintln!("[!] Audio extraction failed: {e}");
                     std::process::exit(1);
                 }
+                log::info!(target: "cli", "Saved audio -> {}", output_path.display());
                 println!("Saved audio -> {}", output_path.display());
                 return;
             }
             "--batch" => {
                 if let Err(e) = run_batch_mode(&args[2..]) {
+                    log::error!(target: "cli", "Batch execution failed: {e}");
                     eprintln!("[!] Batch execution failed: {e}");
                     std::process::exit(1);
                 }
@@ -357,6 +398,7 @@ fn main() {
                     "output_cut.mp4"
                 };
                 if let Err(e) = run_cli_mode(PathBuf::from(input_arg), PathBuf::from(output_arg)) {
+                    log::error!(target: "cli", "CLI execution failed: {e}");
                     eprintln!("[!] Execution failed: {e}");
                     std::process::exit(1);
                 }
@@ -369,6 +411,7 @@ fn main() {
                     "output_cut.mp4"
                 };
                 if let Err(e) = run_cli_mode(PathBuf::from(first), PathBuf::from(output_arg)) {
+                    log::error!(target: "cli", "Direct file execution failed: {e}");
                     eprintln!("[!] Execution failed: {e}");
                     std::process::exit(1);
                 }
@@ -399,6 +442,9 @@ fn main() {
             commands::cut::export_nle_timeline_cmd,
             commands::cut::export_frame_snapshot_cmd,
             commands::cut::export_audio_only_cmd,
+            commands::logs::get_logs_cmd,
+            commands::logs::clear_logs_cmd,
+            commands::logs::append_frontend_log_cmd,
         ])
         .run(tauri::generate_context!())
         .expect("Error while running SnipFlow desktop application");

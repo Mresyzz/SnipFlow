@@ -98,3 +98,16 @@ export interface NleExportResult {
   fcpxml_path: string;
   events_count: number;
 }
+
+export interface LogEntry {
+  id: number;
+  timestamp: string;
+  level: string;
+  target: string;
+  message: string;
+}
+
+export interface LogsSnapshot {
+  log_file_path: string;
+  entries: LogEntry[];
+}

@@ -7,6 +7,7 @@ import { MediaInspectorModal } from "./components/MediaInspectorModal";
 import { ExportPopover } from "./components/ExportPopover";
 import { LanguagePopover } from "./components/LanguagePopover";
 import { ShortcutsModal } from "./components/ShortcutsModal";
+import { LogsModal } from "./components/LogsModal";
 import { ToastContainer, ToastMessage, ToastVariant } from "./components/ToastContainer";
 import { useShortcuts } from "./hooks/useShortcuts";
 import { TranslationKey, useI18n } from "./i18n";
@@ -23,6 +24,8 @@ import {
   AudioVolumeProfile,
   ContainerFormat,
   CutMode,
+  LogEntry,
+  LogsSnapshot,
 } from "./types";
 import {
   AlertTriangle,
@@ -36,7 +39,12 @@ import {
   HelpCircle,
   Info,
   Languages,
+  ScrollText,
 } from "lucide-react";
+
+function utcNowString(): string {
+  return new Date().toISOString().replace("T", " ");
+}
 
 const PREFS_STORAGE_KEY = "snipflow.prefs";
 const ALLOWED_MIN_SILENCES = [0.3, 0.5, 0.8, 1.2] as const;
@@ -268,6 +276,11 @@ export const App: React.FC = () => {
   const [isShortcutsOpen, setIsShortcutsOpen] = useState<boolean>(false);
   const [isExportMenuOpen, setIsExportMenuOpen] = useState<boolean>(false);
   const [isLanguageMenuOpen, setIsLanguageMenuOpen] = useState<boolean>(false);
+  const [isLogsOpen, setIsLogsOpen] = useState<boolean>(false);
+  const [logEntries, setLogEntries] = useState<LogEntry[]>([]);
+  const [logFilePath, setLogFilePath] = useState<string | null>(null);
+  const [isLoadingLogs, setIsLoadingLogs] = useState<boolean>(false);
+  const [hasUnreadErrors, setHasUnreadErrors] = useState<boolean>(false);
   const [volumeProfile, setVolumeProfile] = useState<AudioVolumeProfile | null>(null);
 
   const [isExporting, setIsExporting] = useState<boolean>(false);
@@ -283,6 +296,18 @@ export const App: React.FC = () => {
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const toastSeqRef = useRef<number>(0);
   const blobUrlRef = useRef<string | null>(null);
+  const isLogsOpenRef = useRef<boolean>(isLogsOpen);
+  isLogsOpenRef.current = isLogsOpen;
+  const localLogSeqRef = useRef<number>(1);
+  const localLogsRef = useRef<LogEntry[]>([
+    {
+      id: 1,
+      timestamp: utcNowString(),
+      level: "INFO",
+      target: "ui",
+      message: "SnipFlow UI initialized",
+    },
+  ]);
 
   const replaceActiveBlobUrl = useCallback((nextBlob?: string | null) => {
     if (blobUrlRef.current && blobUrlRef.current !== nextBlob) {
@@ -323,6 +348,81 @@ export const App: React.FC = () => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
+  const logUiEvent = useCallback(
+    (level: "INFO" | "WARN" | "ERROR", target: string, message: string) => {
+      const clean = message.trim();
+      if (!clean) return;
+
+      if (!isLogsOpenRef.current && level === "ERROR") {
+        setHasUnreadErrors(true);
+      }
+
+      const nextEntry: LogEntry = {
+        id: ++localLogSeqRef.current,
+        timestamp: utcNowString(),
+        level,
+        target,
+        message: clean,
+      };
+      localLogsRef.current = [...localLogsRef.current.slice(-499), nextEntry];
+
+      if (isTauriRuntime()) {
+        void import("@tauri-apps/api/core")
+          .then(({ invoke }) =>
+            invoke("append_frontend_log_cmd", { level, target, message: clean })
+          )
+          .catch(() => {});
+      } else if (isLogsOpenRef.current) {
+        setLogEntries([...localLogsRef.current]);
+      }
+    },
+    []
+  );
+
+  useEffect(() => {
+    const onWindowError = (event: ErrorEvent) => {
+      logUiEvent("ERROR", "ui", event.message || "Unhandled window error");
+    };
+    const onUnhandledRejection = (event: PromiseRejectionEvent) => {
+      const reason =
+        event.reason instanceof Error ? event.reason.message : String(event.reason);
+      logUiEvent("ERROR", "ui", `Unhandled promise rejection: ${reason}`);
+    };
+    window.addEventListener("error", onWindowError);
+    window.addEventListener("unhandledrejection", onUnhandledRejection);
+    return () => {
+      window.removeEventListener("error", onWindowError);
+      window.removeEventListener("unhandledrejection", onUnhandledRejection);
+    };
+  }, [logUiEvent]);
+
+  const loadLogs = useCallback(async () => {
+    setIsLoadingLogs(true);
+    try {
+      if (isTauriRuntime()) {
+        const { invoke } = await import("@tauri-apps/api/core");
+        const snap = await invoke<LogsSnapshot>("get_logs_cmd");
+        setLogEntries(snap.entries);
+        setLogFilePath(snap.log_file_path);
+      } else {
+        setLogEntries([...localLogsRef.current]);
+        setLogFilePath(null);
+      }
+    } catch (err) {
+      logUiEvent("ERROR", "ui", `Failed to load logs: ${String(err)}`);
+    } finally {
+      setIsLoadingLogs(false);
+    }
+  }, [logUiEvent]);
+
+  const handleOpenLogs = useCallback(() => {
+    setIsExportMenuOpen(false);
+    setIsLanguageMenuOpen(false);
+    setHasUnreadErrors(false);
+    setIsLogsOpen(true);
+    void loadLogs();
+  }, [loadLogs]);
+
   const pushToast = useCallback(
     (payload: {
       variant: ToastVariant;
@@ -334,9 +434,37 @@ export const App: React.FC = () => {
     }) => {
       const id = `toast-${++toastSeqRef.current}`;
       setToasts((prev) => [...prev.slice(-3), { id, ...payload }]);
+      if (payload.variant === "error" || payload.variant === "warning") {
+        const summary = payload.description
+          ? `${payload.title}: ${payload.description}`
+          : payload.title;
+        logUiEvent(payload.variant === "error" ? "ERROR" : "WARN", "ui", summary);
+      }
     },
-    []
+    [logUiEvent]
   );
+
+  const handleClearLogs = useCallback(async () => {
+    try {
+      if (isTauriRuntime()) {
+        const { invoke } = await import("@tauri-apps/api/core");
+        await invoke("clear_logs_cmd");
+      }
+      localLogsRef.current = [];
+      setLogEntries([]);
+      setHasUnreadErrors(false);
+      pushToast({
+        variant: "info",
+        title: t("logs.cleared"),
+      });
+    } catch (err) {
+      pushToast({
+        variant: "error",
+        title: t("logs.title"),
+        description: String(err),
+      });
+    }
+  }, [pushToast, t]);
 
   const setStatusKey = useCallback(
     (key: TranslationKey, params?: Record<string, StatusParamValue>) => {
@@ -1423,7 +1551,12 @@ export const App: React.FC = () => {
 
   // Global keyboard shortcuts (paused while modals or menus are open)
   useShortcuts({
-    enabled: !isInspectorOpen && !isShortcutsOpen && !isExportMenuOpen && !isLanguageMenuOpen,
+    enabled:
+      !isInspectorOpen &&
+      !isShortcutsOpen &&
+      !isExportMenuOpen &&
+      !isLanguageMenuOpen &&
+      !isLogsOpen,
     togglePlay: () => setIsPlaying((prev) => !prev),
     markIn: () => {
       pushUndoSnapshot(activeSegments);
@@ -1457,6 +1590,13 @@ export const App: React.FC = () => {
     exportSnapshot: handleExportFrameSnapshot,
     toggleInspector: () => {
       if (filePath) setIsInspectorOpen((prev) => !prev);
+    },
+    toggleLogs: () => {
+      if (isLogsOpenRef.current) {
+        setIsLogsOpen(false);
+      } else {
+        handleOpenLogs();
+      }
     },
     deleteCurrentClip: () => {
       if (selectedClipIndex !== null) {
@@ -1973,6 +2113,22 @@ export const App: React.FC = () => {
           </div>
           <button
             type="button"
+            onClick={handleOpenLogs}
+            title={t("app.logsTitle")}
+            aria-label={t("app.logsTitle")}
+            className="relative inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] text-[#a1a6b4] hover:text-[#eceef2] hover:bg-white/[0.06] whitespace-nowrap active:scale-[0.97] transition-[transform,color,background-color] duration-150 cursor-pointer"
+          >
+            <ScrollText className="w-3 h-3" />
+            <span>{t("app.logs")}</span>
+            {hasUnreadErrors && (
+              <span
+                aria-hidden="true"
+                className="w-1.5 h-1.5 rounded-full bg-red-400"
+              />
+            )}
+          </button>
+          <button
+            type="button"
             onClick={() => setIsShortcutsOpen(true)}
             className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] text-[#a1a6b4] hover:text-[#eceef2] hover:bg-white/[0.06] whitespace-nowrap active:scale-[0.97] transition-[transform,color,background-color] duration-150 cursor-pointer"
           >
@@ -2003,6 +2159,17 @@ export const App: React.FC = () => {
       <ShortcutsModal
         isOpen={isShortcutsOpen}
         onClose={() => setIsShortcutsOpen(false)}
+      />
+
+      <LogsModal
+        isOpen={isLogsOpen}
+        onClose={() => setIsLogsOpen(false)}
+        entries={logEntries}
+        logFilePath={logFilePath}
+        isLoading={isLoadingLogs}
+        onRefresh={loadLogs}
+        onClear={handleClearLogs}
+        onOpenLogFolder={isTauri ? handleRevealPath : undefined}
       />
     </div>
   );

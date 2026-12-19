@@ -65,8 +65,16 @@ pub async fn lossless_cut_cmd(
         let mode = cut_mode.unwrap_or_default();
 
         let t0 = std::time::Instant::now();
-        lossless_cut_with_mode(&src, start, end, &dst, mode).map_err(|e| e.to_string())?;
+        if let Err(e) = lossless_cut_with_mode(&src, start, end, &dst, mode) {
+            log::error!(target: "cut", "Cut failed ({mode:?}) for {source_path}: {e}");
+            return Err(e.to_string());
+        }
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        log::info!(
+            target: "cut",
+            "Exported cut ({mode:?}) [{start:.2}s..{end:.2}s] -> {} ({elapsed_ms:.1}ms)",
+            dst.display()
+        );
 
         Ok(CutResult {
             output_path: dst.to_string_lossy().to_string(),
@@ -122,7 +130,10 @@ pub async fn batch_export_segments_cmd(
             &ext_str,
             mode,
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| {
+            log::error!(target: "cut", "Batch export failed ({mode:?}) for {source_path}: {e}");
+            e.to_string()
+        })?;
 
         let created_clips: Vec<String> = clip_paths
             .into_iter()
@@ -130,6 +141,12 @@ pub async fn batch_export_segments_cmd(
             .collect();
 
         let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        log::info!(
+            target: "cut",
+            "Batch exported {} clips ({mode:?}) -> {} ({total_ms:.1}ms)",
+            created_clips.len(),
+            out_dir.display()
+        );
 
         Ok(BatchExportResult {
             exported_count: created_clips.len(),
@@ -181,8 +198,17 @@ pub async fn export_seamless_merge_cmd(
         };
 
         let t0 = std::time::Instant::now();
-        seamless_merge_with_mode(&src, &segments, &dst, mode).map_err(|e| e.to_string())?;
+        if let Err(e) = seamless_merge_with_mode(&src, &segments, &dst, mode) {
+            log::error!(target: "cut", "Seamless merge failed ({mode:?}) for {source_path}: {e}");
+            return Err(e.to_string());
+        }
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        log::info!(
+            target: "cut",
+            "Merged {} clips ({mode:?}) -> {} ({elapsed_ms:.1}ms)",
+            segments.len(),
+            dst.display()
+        );
 
         Ok(SeamlessMergeResult {
             output_path: dst.to_string_lossy().to_string(),
@@ -226,7 +252,10 @@ pub async fn export_nle_timeline_cmd(
         let target_width = width.unwrap_or(1920);
         let target_height = height.unwrap_or(1080);
 
-        export_cmx3600_edl(&src, &segments, edl_fps, &edl_path).map_err(|e| e.to_string())?;
+        export_cmx3600_edl(&src, &segments, edl_fps, &edl_path).map_err(|e| {
+            log::error!(target: "cut", "EDL export failed for {source_path}: {e}");
+            e.to_string()
+        })?;
         export_fcpxml_with_meta(
             &src,
             &segments,
@@ -236,7 +265,20 @@ pub async fn export_nle_timeline_cmd(
             target_fps,
             &fcpxml_path,
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| {
+            log::error!(target: "cut", "FCPXML export failed for {source_path}: {e}");
+            e.to_string()
+        })?;
+
+        log::info!(
+            target: "cut",
+            "Exported NLE timeline ({} events, {}x{}@{:.3}fps) -> {}",
+            segments.len(),
+            target_width,
+            target_height,
+            target_fps,
+            fcpxml_path.display()
+        );
 
         Ok(NleExportResult {
             edl_path: edl_path.to_string_lossy().to_string(),
@@ -271,8 +313,16 @@ pub async fn export_frame_snapshot_cmd(
         };
 
         let t0 = std::time::Instant::now();
-        extract_frame_snapshot(&src, timestamp_sec, &dst).map_err(|e| e.to_string())?;
+        if let Err(e) = extract_frame_snapshot(&src, timestamp_sec, &dst) {
+            log::error!(target: "cut", "Snapshot failed at {timestamp_sec:.2}s for {source_path}: {e}");
+            return Err(e.to_string());
+        }
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        log::info!(
+            target: "cut",
+            "Saved snapshot at {timestamp_sec:.2}s -> {} ({elapsed_ms:.1}ms)",
+            dst.display()
+        );
 
         Ok(SnapshotResult {
             output_path: dst.to_string_lossy().to_string(),
@@ -320,8 +370,16 @@ pub async fn export_audio_only_cmd(
         };
 
         let t0 = std::time::Instant::now();
-        extract_audio_stream(&src, start, end, &dst, track_index).map_err(|e| e.to_string())?;
+        if let Err(e) = extract_audio_stream(&src, start, end, &dst, track_index) {
+            log::error!(target: "cut", "Audio extraction failed for {source_path}: {e}");
+            return Err(e.to_string());
+        }
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        log::info!(
+            target: "cut",
+            "Extracted audio (.{ext}) -> {} ({elapsed_ms:.1}ms)",
+            dst.display()
+        );
 
         let duration = match (start, end) {
             (Some(s), Some(e)) => Some(e - s),

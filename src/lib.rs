@@ -20,6 +20,10 @@ pub use crate::core::keyframe::{
     check_keyframe_alignment, find_nearest_keyframe, get_keyframes, parse_keyframe_frames_compact,
     parse_keyframe_packets_compact, KeyframeAlignment,
 };
+pub use crate::core::logger::{
+    clear_logs, format_utc_timestamp, get_logs_snapshot, init_logging, record_log,
+    resolve_log_file_path, LogEntry, LogsSnapshot,
+};
 pub use crate::core::nle::{
     export_cmx3600_edl, export_fcpxml, export_fcpxml_with_meta, generate_cmx3600_edl_string,
     generate_fcpxml_string, generate_fcpxml_string_with_meta, seconds_to_smpte,

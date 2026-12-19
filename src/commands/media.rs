@@ -104,8 +104,10 @@ pub async fn reveal_in_folder_cmd(target_path: String) -> Result<(), String> {
         } else if let Some(parent) = raw_path.parent().filter(|p| p.exists()) {
             parent.to_path_buf()
         } else {
+            log::warn!(target: "media", "Reveal path missing: {target_path}");
             return Err(format!("Path does not exist: {target_path}"));
         };
+        log::info!(target: "media", "Revealing path in folder: {}", resolved.display());
 
         #[cfg(target_os = "windows")]
         {
@@ -170,6 +172,21 @@ pub fn check_environment_cmd() -> EnvironmentStatus {
     let internal_bin = get_internal_bin_dir();
 
     let missing = ffmpeg.is_none() || ffprobe.is_none();
+    if missing {
+        log::warn!(
+            target: "media",
+            "Environment check: ffmpeg_available={}, ffprobe_available={}",
+            ffmpeg.is_some(),
+            ffprobe.is_some()
+        );
+    } else {
+        log::info!(
+            target: "media",
+            "Environment ready: ffmpeg={}, ffprobe={}",
+            ffmpeg.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
+            ffprobe.as_ref().map(|p| p.display().to_string()).unwrap_or_default()
+        );
+    }
     let install_hint = if missing {
         Some(detect_ffmpeg_install_hint())
     } else {
@@ -204,15 +221,23 @@ pub async fn inspect_media_cmd(
     track_index: Option<usize>,
 ) -> Result<MediaInspection, String> {
     tokio::task::spawn_blocking(move || {
+        let t0 = std::time::Instant::now();
+        log::info!(target: "media", "Inspecting media: {file_path}");
         let path = PathBuf::from(&file_path);
         if !path.exists() {
+            log::error!(target: "media", "File does not exist: {file_path}");
             return Err(format!("File does not exist: {file_path}"));
         }
 
         // Single-pass ffprobe validation and audio track discovery
-        let (validation, audio_tracks) = probe_media_summary(&path).map_err(|e| e.to_string())?;
+        let (validation, audio_tracks) = probe_media_summary(&path).map_err(|e| {
+            log::error!(target: "media", "Probe failed for {file_path}: {e}");
+            e.to_string()
+        })?;
         if !validation.is_valid {
-            return Err(validation.error_message.unwrap_or_else(|| "Invalid media container".to_string()));
+            let msg = validation.error_message.unwrap_or_else(|| "Invalid media container".to_string());
+            log::error!(target: "media", "Invalid container {file_path}: {msg}");
+            return Err(msg);
         }
 
         let probed_duration = validation.duration;
@@ -268,6 +293,16 @@ pub async fn inspect_media_cmd(
             vec![(0.0, duration)]
         };
 
+        log::info!(
+            target: "media",
+            "Inspected {file_path} in {:.1}ms (dur={:.2}s, keyframes={}, silences={}, tracks={})",
+            t0.elapsed().as_secs_f64() * 1000.0,
+            duration,
+            keyframes.len(),
+            silence_intervals.len(),
+            audio_tracks.len()
+        );
+
         Ok(MediaInspection {
             path: file_path,
             duration,
@@ -291,7 +326,22 @@ pub async fn calibrate_silence_threshold_cmd(
 ) -> Result<AudioVolumeProfile, String> {
     tokio::task::spawn_blocking(move || {
         let path = PathBuf::from(&file_path);
-        probe_audio_volume(&path, track_index).map_err(|e| e.to_string())
+        match probe_audio_volume(&path, track_index) {
+            Ok(profile) => {
+                log::info!(
+                    target: "media",
+                    "Calibrated noise floor: mean={:.1}dB max={:.1}dB recommended={:.1}dB",
+                    profile.mean_volume_db,
+                    profile.max_volume_db,
+                    profile.recommended_silence_db
+                );
+                Ok(profile)
+            }
+            Err(e) => {
+                log::error!(target: "media", "Audio calibration failed for {file_path}: {e}");
+                Err(e.to_string())
+            }
+        }
     })
     .await
     .map_err(|e| format!("Audio calibration failed: {e}"))?

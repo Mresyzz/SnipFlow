@@ -22,6 +22,7 @@ interface ShortcutActions {
   openFile?: () => void;
   exportSnapshot?: () => void;
   toggleInspector?: () => void;
+  toggleLogs?: () => void;
   deleteCurrentClip?: () => void;
 }
 
@@ -47,6 +48,7 @@ export function useShortcuts({
   openFile,
   exportSnapshot,
   toggleInspector,
+  toggleLogs,
   deleteCurrentClip,
 }: ShortcutActions) {
   useEffect(() => {
@@ -84,6 +86,14 @@ export function useShortcuts({
         if (toggleInspector) {
           e.preventDefault();
           toggleInspector();
+        }
+        return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.code === "KeyL") {
+        if (toggleLogs) {
+          e.preventDefault();
+          toggleLogs();
         }
         return;
       }
@@ -225,6 +235,7 @@ export function useShortcuts({
     openFile,
     exportSnapshot,
     toggleInspector,
+    toggleLogs,
     deleteCurrentClip,
   ]);
 }
