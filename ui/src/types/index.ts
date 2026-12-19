@@ -15,6 +15,7 @@ export interface AudioStreamInfo {
   track_index: number;
   codec: string;
   channels: number;
+  language?: string | null;
   title?: string;
 }
 

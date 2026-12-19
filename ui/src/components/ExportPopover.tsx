@@ -111,15 +111,15 @@ export const ExportPopover: React.FC<ExportPopoverProps> = ({
       data-open={mounted}
       role="menu"
       aria-label={t("export.menuAria")}
-      className="popover-surface absolute right-0 top-[calc(100%+6px)] z-40 w-[296px] rounded-xl bg-[#1e2026] border border-white/[0.11] shadow-[0_18px_44px_rgba(0,0,0,0.6)] overflow-hidden text-xs"
+      className="popover-surface absolute right-0 top-[calc(100%+6px)] z-40 w-[296px] max-h-[calc(100vh-64px)] overflow-y-auto rounded-xl bg-[#1e2026] border border-white/[0.11] shadow-[0_18px_44px_rgba(0,0,0,0.6)] text-xs"
     >
-      {/* Export Actions */}
       <div className="p-1.5 space-y-0.5">
         <div className="px-2.5 pt-1 pb-1 text-[10px] font-medium text-[#6e7485]">
           {t("export.actionsHeading")}
         </div>
 
         <button
+          type="button"
           role="menuitem"
           disabled={actionDisabled}
           onClick={() => runAndClose(onExportCut)}
@@ -135,6 +135,7 @@ export const ExportPopover: React.FC<ExportPopoverProps> = ({
         </button>
 
         <button
+          type="button"
           role="menuitem"
           disabled={actionDisabled || activeSegmentCount === 0}
           onClick={() => runAndClose(onSeamlessMerge)}
@@ -150,6 +151,7 @@ export const ExportPopover: React.FC<ExportPopoverProps> = ({
         </button>
 
         <button
+          type="button"
           role="menuitem"
           disabled={actionDisabled || activeSegmentCount === 0}
           onClick={() => runAndClose(onBatchExport)}
@@ -163,6 +165,7 @@ export const ExportPopover: React.FC<ExportPopoverProps> = ({
         </button>
 
         <button
+          type="button"
           role="menuitem"
           disabled={actionDisabled}
           onClick={() => runAndClose(onExportNleTimeline)}
@@ -175,23 +178,29 @@ export const ExportPopover: React.FC<ExportPopoverProps> = ({
           <span className="font-mono text-[10px] text-[#6e7485] shrink-0">.edl / .fcpxml</span>
         </button>
 
-        <button
-          role="menuitem"
-          disabled={actionDisabled}
-          onClick={() => runAndClose(() => onExportAudioOnly("m4a"))}
-          className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md text-left text-[#eceef2] hover:bg-[#262932] disabled:opacity-40 active:scale-[0.99] transition-[transform,background-color] duration-150 cursor-pointer disabled:cursor-not-allowed"
-        >
+        <div className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md text-[#eceef2]">
           <span className="flex items-center gap-2 min-w-0">
             <Music className="w-3.5 h-3.5 text-[#a1a6b4] shrink-0" />
             <span className="truncate">{t("export.extractAudio")}</span>
           </span>
-          <span className="font-mono text-[10px] text-[#6e7485] shrink-0">.m4a</span>
-        </button>
+          <div className="inline-flex items-center gap-1 shrink-0">
+            {(["m4a", "mp3", "wav"] as const).map((fmt) => (
+              <button
+                key={fmt}
+                type="button"
+                role="menuitem"
+                disabled={actionDisabled}
+                onClick={() => runAndClose(() => onExportAudioOnly(fmt))}
+                className="px-1.5 py-0.5 rounded bg-[#262932] hover:bg-[#323642] border border-white/[0.08] font-mono text-[10px] text-[#d8dce6] hover:text-white disabled:opacity-40 active:scale-[0.96] transition-[transform,background-color,color] duration-150 cursor-pointer disabled:cursor-not-allowed"
+              >
+                .{fmt}
+              </button>
+            ))}
+          </div>
+        </div>
       </div>
 
-      {/* Output Settings */}
       <div className="border-t border-white/[0.07] bg-[#16171b] p-3 space-y-3">
-        {/* Container Format */}
         <div className="space-y-1.5">
           <div className="flex items-center justify-between">
             <span className="text-[11px] font-medium text-[#a1a6b4]">
@@ -206,6 +215,7 @@ export const ExportPopover: React.FC<ExportPopoverProps> = ({
               const selected = containerFormat === opt.value;
               return (
                 <button
+                  type="button"
                   key={opt.value}
                   onClick={() => onChangeContainerFormat(opt.value)}
                   className={`py-1 rounded-md text-[11px] font-medium active:scale-[0.97] transition-[transform,background-color,color] duration-150 cursor-pointer ${
@@ -221,7 +231,6 @@ export const ExportPopover: React.FC<ExportPopoverProps> = ({
           </div>
         </div>
 
-        {/* Output Directory */}
         <div className="space-y-1.5">
           <div className="flex items-center justify-between">
             <span className="text-[11px] font-medium text-[#a1a6b4]">
@@ -229,6 +238,7 @@ export const ExportPopover: React.FC<ExportPopoverProps> = ({
             </span>
             {customOutputDir && (
               <button
+                type="button"
                 onClick={onClearOutputDir}
                 className="inline-flex items-center gap-1 text-[10px] text-[#a1a6b4] hover:text-[#eceef2] transition-colors duration-150 cursor-pointer"
                 title={t("export.resetTitle")}
@@ -246,6 +256,7 @@ export const ExportPopover: React.FC<ExportPopoverProps> = ({
               {customOutputDir ?? t("export.sameAsSource")}
             </div>
             <button
+              type="button"
               onClick={onSelectOutputDir}
               className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-[#262932] hover:bg-[#303440] text-[#eceef2] text-[11px] font-medium border border-white/[0.08] active:scale-[0.97] transition-[transform,background-color] duration-150 shrink-0 cursor-pointer"
             >

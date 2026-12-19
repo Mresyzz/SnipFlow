@@ -6,21 +6,45 @@ use crate::error::{Result, SnipFlowError};
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
 
-/// Windows creation flag to prevent child console windows from flashing
 #[cfg(target_os = "windows")]
-const CREATE_NO_WINDOW: u32 = 0x08000000;
+const CREATE_NO_WINDOW: u32 = 0x08000000; // Suppress child console flash on Windows GUI launches
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct AudioStreamInfo {
     pub stream_index: usize,
     pub track_index: usize,
     pub codec: String,
     pub channels: u32,
     pub title: Option<String>,
+    #[serde(default)]
+    pub language: Option<String>,
 }
 
-/// Parses a duration string from either floating-point seconds (`"125.45"`)
-/// or Matroska/WebM tag format (`"00:02:05.450000000"`).
+fn extract_stream_tag(tags: Option<&serde_json::Value>, key: &str) -> Option<String> {
+    let tags_obj = tags?.as_object()?;
+    let direct = tags_obj
+        .get(key)
+        .or_else(|| {
+            tags_obj
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                .map(|(_, v)| v)
+        })
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    Some(direct.to_string())
+}
+
+fn extract_language_tag(tags: Option<&serde_json::Value>) -> Option<String> {
+    let lang = extract_stream_tag(tags, "language")?;
+    if lang.eq_ignore_ascii_case("und") || lang.eq_ignore_ascii_case("unknown") {
+        None
+    } else {
+        Some(lang)
+    }
+}
+
 pub fn parse_duration_tag_str(raw: &str) -> Option<f64> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("n/a") {
@@ -48,9 +72,7 @@ pub fn parse_duration_tag_str(raw: &str) -> Option<f64> {
     None
 }
 
-/// Resolves the absolute path for an FFmpeg multimedia binary.
 pub fn find_binary(binary_name: &str) -> Result<PathBuf> {
-    // 1. Check custom environment override (e.g. SNIPFLOW_FFMPEG or FFMPEG_PATH)
     let env_key = format!("SNIPFLOW_{}", binary_name.to_uppercase());
     if let Ok(custom_path) = std::env::var(&env_key) {
         let path = PathBuf::from(custom_path);
@@ -67,7 +89,6 @@ pub fn find_binary(binary_name: &str) -> Result<PathBuf> {
         }
     }
 
-    // 2. Check application directory / sibling bin directory
     if let Ok(current_exe) = std::env::current_exe() {
         if let Some(parent) = current_exe.parent() {
             let direct_candidate = parent.join(format_exe_name(binary_name));
@@ -81,7 +102,6 @@ pub fn find_binary(binary_name: &str) -> Result<PathBuf> {
         }
     }
 
-    // 3. Check ~/.snipflow/bin or %APPDATA%/SnipFlow/bin
     if let Ok(user_home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
         let home_bin = PathBuf::from(user_home)
             .join(".snipflow")
@@ -102,7 +122,6 @@ pub fn find_binary(binary_name: &str) -> Result<PathBuf> {
         }
     }
 
-    // 4. Resolve absolute path from system PATH environment variable
     let exe_name = format_exe_name(binary_name);
     if let Ok(path_var) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path_var) {
@@ -113,7 +132,6 @@ pub fn find_binary(binary_name: &str) -> Result<PathBuf> {
         }
     }
 
-    // 5. Final fallback probe
     let mut probe_cmd = Command::new(&exe_name);
     probe_cmd.arg("-version");
     apply_platform_flags(&mut probe_cmd);
@@ -126,7 +144,6 @@ pub fn find_binary(binary_name: &str) -> Result<PathBuf> {
     }
 }
 
-/// Formats the binary name based on the host operating system.
 pub fn format_exe_name(base: &str) -> String {
     if cfg!(target_os = "windows") && !base.ends_with(".exe") {
         format!("{base}.exe")
@@ -135,7 +152,6 @@ pub fn format_exe_name(base: &str) -> String {
     }
 }
 
-/// Returns the default internal binary directory for auto-provisioning
 pub fn get_internal_bin_dir() -> PathBuf {
     if let Ok(appdata) = std::env::var("APPDATA") {
         return PathBuf::from(appdata).join("SnipFlow").join("bin");
@@ -146,7 +162,6 @@ pub fn get_internal_bin_dir() -> PathBuf {
     PathBuf::from("bin")
 }
 
-/// Applies system-specific background process flags.
 pub fn apply_platform_flags(command: &mut Command) {
     #[cfg(target_os = "windows")]
     {
@@ -154,7 +169,6 @@ pub fn apply_platform_flags(command: &mut Command) {
     }
 }
 
-/// Executes a multimedia command and checks for non-zero exit status.
 pub fn run_command(command: &mut Command, desc: &str) -> Result<Output> {
     apply_platform_flags(command);
 
@@ -202,8 +216,6 @@ pub fn run_command(command: &mut Command, desc: &str) -> Result<Output> {
     Ok(output)
 }
 
-/// Queries container or stream duration in seconds using ffprobe with multi-tier fallback
-/// (format.duration -> stream.duration -> MKV stream tags.DURATION).
 pub fn get_duration(video_path: &Path) -> Result<f64> {
     let validation = validate_media_file(video_path)?;
     if validation.duration > 0.0 {
@@ -247,14 +259,13 @@ struct FFprobeOutput {
     streams: Option<Vec<FFprobeStream>>,
 }
 
-/// Extracts all audio tracks and metadata from the media container
 pub fn get_audio_streams(video_path: &Path) -> Result<Vec<AudioStreamInfo>> {
     let ffprobe_path = find_binary("ffprobe")?;
     let mut cmd = Command::new(ffprobe_path);
     cmd.args([
         "-v", "error",
         "-select_streams", "a",
-        "-show_entries", "stream=index,codec_name,channels:stream_tags=title",
+        "-show_entries", "stream=index,codec_name,channels:stream_tags=title,language",
         "-of", "json",
     ]);
     cmd.arg(video_path);
@@ -268,9 +279,8 @@ pub fn get_audio_streams(video_path: &Path) -> Result<Vec<AudioStreamInfo>> {
     let mut tracks = Vec::new();
     if let Some(streams) = parsed.streams {
         for (track_idx, s) in streams.into_iter().enumerate() {
-            let title = s.tags.and_then(|t| {
-                t.get("title").and_then(|v| v.as_str().map(|s| s.to_string()))
-            });
+            let title = extract_stream_tag(s.tags.as_ref(), "title");
+            let language = extract_language_tag(s.tags.as_ref());
 
             tracks.push(AudioStreamInfo {
                 stream_index: s.index,
@@ -278,6 +288,7 @@ pub fn get_audio_streams(video_path: &Path) -> Result<Vec<AudioStreamInfo>> {
                 codec: s.codec_name.unwrap_or_else(|| "unknown".to_string()),
                 channels: s.channels.unwrap_or(2),
                 title,
+                language,
             });
         }
     }
@@ -333,7 +344,6 @@ struct FFprobeValidationJson {
     streams: Option<Vec<FFprobeStreamSection>>,
 }
 
-/// Parses an FFprobe frame rate string (e.g. `"30000/1001"` or `"29.97"`) into fps.
 pub fn parse_frame_rate(raw: &str) -> Option<f64> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("n/a") {
@@ -358,7 +368,6 @@ pub fn parse_frame_rate(raw: &str) -> Option<f64> {
     }
 }
 
-/// Parses an FFprobe stream time_base string (e.g. `"1/15360"`) into its timescale denominator.
 pub fn parse_time_base_den(raw: &str) -> Option<u32> {
     let trimmed = raw.trim();
     let (num_str, den_str) = trimmed.split_once('/')?;
@@ -389,7 +398,6 @@ fn invalid_validation(msg: impl Into<String>) -> MediaContainerValidation {
     }
 }
 
-/// Probes container metadata, video parameters, and all audio streams in a single ffprobe invocation.
 pub fn probe_media_summary(video_path: &Path) -> Result<(MediaContainerValidation, Vec<AudioStreamInfo>)> {
     if !video_path.exists() {
         return Ok((
@@ -504,10 +512,8 @@ pub fn probe_media_summary(video_path: &Path) -> Result<(MediaContainerValidatio
                 }
                 Some("audio") => {
                     let codec = s.codec_name.clone().unwrap_or_else(|| "unknown".to_string());
-                    let title = s.tags.and_then(|t| {
-                        t.get("title")
-                            .and_then(|v| v.as_str().map(|val| val.to_string()))
-                    });
+                    let title = extract_stream_tag(s.tags.as_ref(), "title");
+                    let language = extract_language_tag(s.tags.as_ref());
 
                     if !has_audio {
                         has_audio = true;
@@ -520,6 +526,7 @@ pub fn probe_media_summary(video_path: &Path) -> Result<(MediaContainerValidatio
                         codec,
                         channels: s.channels.unwrap_or(2),
                         title,
+                        language,
                     });
                 }
                 _ => {}
@@ -550,7 +557,6 @@ pub fn probe_media_summary(video_path: &Path) -> Result<(MediaContainerValidatio
     Ok((validation, audio_tracks))
 }
 
-/// Validates container readability and reads basic stream metadata via ffprobe.
 pub fn validate_media_file(video_path: &Path) -> Result<MediaContainerValidation> {
     Ok(probe_media_summary(video_path)?.0)
 }

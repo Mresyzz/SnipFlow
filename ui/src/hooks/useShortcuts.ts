@@ -13,6 +13,8 @@ interface ShortcutActions {
   seekNextKeyframe?: () => void;
   sliceAtPlayhead?: () => void;
   toggleSkipSilencePreview?: () => void;
+  toggleLoopSelection?: () => void;
+  toggleMute?: () => void;
   cyclePlaybackSpeed?: () => void;
   rewindShuttle?: () => void;
   zoomIn?: () => void;
@@ -24,6 +26,8 @@ interface ShortcutActions {
   toggleInspector?: () => void;
   toggleLogs?: () => void;
   deleteCurrentClip?: () => void;
+  selectPrevClip?: () => void;
+  selectNextClip?: () => void;
 }
 
 export function useShortcuts({
@@ -39,6 +43,8 @@ export function useShortcuts({
   seekNextKeyframe,
   sliceAtPlayhead,
   toggleSkipSilencePreview,
+  toggleLoopSelection,
+  toggleMute,
   cyclePlaybackSpeed,
   rewindShuttle,
   zoomIn,
@@ -50,18 +56,39 @@ export function useShortcuts({
   toggleInspector,
   toggleLogs,
   deleteCurrentClip,
+  selectPrevClip,
+  selectNextClip,
 }: ShortcutActions) {
   useEffect(() => {
     if (!enabled) return;
 
     const handleKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
-      if (
-        target &&
-        (["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName) ||
-          target.isContentEditable)
-      ) {
-        return;
+      if (target) {
+        if (target.isContentEditable || target.tagName === "TEXTAREA" || target.tagName === "SELECT") {
+          return;
+        }
+        if (target.tagName === "INPUT") {
+          const inputType = ((target as HTMLInputElement).type || "text").toLowerCase();
+          const nonTextTypes = new Set([
+            "range",
+            "checkbox",
+            "radio",
+            "button",
+            "submit",
+            "reset",
+            "file",
+          ]);
+          if (!nonTextTypes.has(inputType)) {
+            return;
+          }
+          if (
+            inputType === "range" &&
+            ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"].includes(e.code)
+          ) {
+            return;
+          }
+        }
       }
 
       if ((e.ctrlKey || e.metaKey) && e.code === "KeyZ") {
@@ -148,6 +175,18 @@ export function useShortcuts({
             toggleSkipSilencePreview();
           }
           break;
+        case "KeyR":
+          if (toggleLoopSelection) {
+            e.preventDefault();
+            toggleLoopSelection();
+          }
+          break;
+        case "KeyM":
+          if (toggleMute) {
+            e.preventDefault();
+            toggleMute();
+          }
+          break;
         case "KeyH":
           if (onNextHighlight) {
             e.preventDefault();
@@ -176,6 +215,18 @@ export function useShortcuts({
           if (deleteCurrentClip) {
             e.preventDefault();
             deleteCurrentClip();
+          }
+          break;
+        case "BracketLeft":
+          if (selectPrevClip) {
+            e.preventDefault();
+            selectPrevClip();
+          }
+          break;
+        case "BracketRight":
+          if (selectNextClip) {
+            e.preventDefault();
+            selectNextClip();
           }
           break;
         case "ArrowRight":
@@ -226,6 +277,8 @@ export function useShortcuts({
     seekNextKeyframe,
     sliceAtPlayhead,
     toggleSkipSilencePreview,
+    toggleLoopSelection,
+    toggleMute,
     cyclePlaybackSpeed,
     rewindShuttle,
     zoomIn,
@@ -237,5 +290,7 @@ export function useShortcuts({
     toggleInspector,
     toggleLogs,
     deleteCurrentClip,
+    selectPrevClip,
+    selectNextClip,
   ]);
 }

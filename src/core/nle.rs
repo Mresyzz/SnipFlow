@@ -1,7 +1,6 @@
 use std::path::Path;
 use crate::error::{Result, SnipFlowError};
 
-/// Converts seconds into standard SMPTE non-drop timecode `HH:MM:SS:FF`.
 pub fn seconds_to_smpte(sec: f64, fps: u32) -> String {
     let safe_fps = fps.max(1);
     let total_frames = (sec.max(0.0) * (safe_fps as f64)).round() as u64;
@@ -14,7 +13,6 @@ pub fn seconds_to_smpte(sec: f64, fps: u32) -> String {
     format!("{hh:02}:{mm:02}:{ss:02}:{ff:02}")
 }
 
-/// Escapes characters reserved in XML attribute values.
 fn escape_xml_attr(input: &str) -> String {
     let mut escaped = String::with_capacity(input.len());
     for ch in input.chars() {
@@ -30,8 +28,22 @@ fn escape_xml_attr(input: &str) -> String {
     escaped
 }
 
-/// Generates a CMX 3600 Edit Decision List (`.edl`) string
-/// compatible with DaVinci Resolve, Adobe Premiere Pro, and Avid Media Composer.
+fn percent_encode_uri_path(path_slash: &str) -> String {
+    let mut encoded = String::with_capacity(path_slash.len());
+    for &b in path_slash.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' | b':' => {
+                encoded.push(b as char);
+            }
+            _ => {
+                use std::fmt::Write;
+                let _ = write!(encoded, "%{b:02X}");
+            }
+        }
+    }
+    encoded
+}
+
 pub fn generate_cmx3600_edl_string(
     clip_name: &str,
     segments: &[(f64, f64)],
@@ -44,16 +56,18 @@ pub fn generate_cmx3600_edl_string(
     lines.push(String::new());
 
     let mut record_timeline_pos = 0.0_f64;
+    let mut event_idx = 0usize;
 
-    for (idx, &(src_in, src_out)) in segments.iter().enumerate() {
+    for &(src_in, src_out) in segments {
         if src_out <= src_in {
             continue;
         }
+        event_idx += 1;
         let seg_dur = src_out - src_in;
         let rec_in = record_timeline_pos;
         let rec_out = record_timeline_pos + seg_dur;
 
-        let event_num = format!("{:03}", (idx + 1).min(999));
+        let event_num = format!("{:03}", event_idx.min(999));
         let tc_src_in = seconds_to_smpte(src_in, safe_fps);
         let tc_src_out = seconds_to_smpte(src_out, safe_fps);
         let tc_rec_in = seconds_to_smpte(rec_in, safe_fps);
@@ -71,7 +85,6 @@ pub fn generate_cmx3600_edl_string(
     lines.join("\n")
 }
 
-/// Exports active segments as a CMX 3600 `.edl` timeline project file.
 pub fn export_cmx3600_edl(
     video_path: &Path,
     segments: &[(f64, f64)],
@@ -115,7 +128,6 @@ fn format_fcpxml_frame_duration(fps: f64) -> (String, u32) {
     }
 }
 
-/// Generates an FCPXML v1.9 timeline string using explicit resolution and frame rate metadata.
 pub fn generate_fcpxml_string_with_meta(
     video_path: &Path,
     segments: &[(f64, f64)],
@@ -130,10 +142,11 @@ pub fn generate_fcpxml_string_with_meta(
         .unwrap_or_else(|| "source.mp4".to_string());
 
     let raw_path = video_path.to_string_lossy().replace('\\', "/");
-    let file_uri = if raw_path.starts_with('/') {
-        format!("file://{raw_path}")
+    let encoded_path = percent_encode_uri_path(&raw_path);
+    let file_uri = if encoded_path.starts_with('/') {
+        format!("file://{encoded_path}")
     } else {
-        format!("file:///{raw_path}")
+        format!("file:///{encoded_path}")
     };
 
     let escaped_clip_name = escape_xml_attr(&clip_name);
@@ -144,9 +157,7 @@ pub fn generate_fcpxml_string_with_meta(
     let (frame_duration, fps_label) = format_fcpxml_frame_duration(fps);
     let format_name = format!("FFVideoFormat{safe_height}p{fps_label}");
 
-    let total_kept: f64 = segments.iter().map(|(s, e)| (e - s).max(0.0)).sum();
     let total_ms = (total_duration.max(1.0) * 1000.0).round() as u64;
-    let kept_ms = (total_kept.max(0.1) * 1000.0).round() as u64;
 
     let mut spine_items = Vec::new();
     let mut offset_ms: u64 = 0;
@@ -163,6 +174,7 @@ pub fn generate_fcpxml_string_with_meta(
         ));
         offset_ms += dur_ms;
     }
+    let sequence_ms = offset_ms.max(100);
 
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -175,7 +187,7 @@ pub fn generate_fcpxml_string_with_meta(
   <library>
     <event name="SnipFlow Rough Cut">
       <project name="SnipFlow_{escaped_clip_name}">
-        <sequence format="r1" duration="{kept_ms}/1000s">
+        <sequence format="r1" duration="{sequence_ms}/1000s">
           <spine>
 {}
           </spine>
@@ -189,7 +201,6 @@ pub fn generate_fcpxml_string_with_meta(
     )
 }
 
-/// Generates an FCPXML v1.9 timeline string compatible with Final Cut Pro, DaVinci Resolve, and Premiere.
 pub fn generate_fcpxml_string(
     video_path: &Path,
     segments: &[(f64, f64)],
@@ -198,7 +209,6 @@ pub fn generate_fcpxml_string(
     generate_fcpxml_string_with_meta(video_path, segments, total_duration, 1920, 1080, 30.0)
 }
 
-/// Exports active segments as an FCPXML v1.9 (`.fcpxml`) timeline file with explicit media metadata.
 pub fn export_fcpxml_with_meta(
     video_path: &Path,
     segments: &[(f64, f64)],
@@ -230,7 +240,6 @@ pub fn export_fcpxml_with_meta(
     Ok(())
 }
 
-/// Exports active segments as an FCPXML v1.9 (`.fcpxml`) timeline file.
 pub fn export_fcpxml(
     video_path: &Path,
     segments: &[(f64, f64)],

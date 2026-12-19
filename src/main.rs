@@ -421,18 +421,14 @@ fn main() {
         }
     }
 
-    // Launch Tauri desktop application
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             commands::media::check_environment_cmd,
             commands::media::select_video_file_cmd,
             commands::media::select_output_directory_cmd,
             commands::media::reveal_in_folder_cmd,
-            commands::media::validate_media_container_cmd,
             commands::media::inspect_media_cmd,
             commands::media::calibrate_silence_threshold_cmd,
-            commands::media::check_keyframe_alignment_cmd,
-            commands::media::find_nearest_keyframe_cmd,
             commands::media::rescan_silence_cmd,
             commands::media::extract_track_waveform_cmd,
             commands::media::scan_peak_highlights_cmd,

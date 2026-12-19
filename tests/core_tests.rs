@@ -1,5 +1,6 @@
 use snipflow::{
-    build_highlight_segments, check_keyframe_alignment, clear_logs, find_nearest_keyframe,
+    build_highlight_segments, check_keyframe_alignment, clear_logs,
+    compute_waveform_peaks_from_pcm_s16le, find_nearest_keyframe,
     find_next_gop_boundary, format_utc_timestamp, generate_cmx3600_edl_string,
     generate_fcpxml_string, generate_fcpxml_string_with_meta, get_logs_snapshot, init_logging,
     invert_silence, invert_silence_with_padding, invert_silence_with_padding_and_filter,
@@ -7,7 +8,7 @@ use snipflow::{
     parse_frame_rate, parse_keyframe_frames_compact, parse_keyframe_packets_compact,
     parse_showinfo_scene_peaks, parse_silencedetect_logs, parse_time_base_den,
     parse_volumedetect_output, record_log, resolve_log_file_path, seconds_to_smpte,
-    unique_output_path, CutMode,
+    unique_output_path, AudioStreamInfo, CutMode,
 };
 use std::path::Path;
 use std::time::{Duration, UNIX_EPOCH};
@@ -389,4 +390,84 @@ fn test_logger_timestamp_and_file_ops() {
 
     std::env::remove_var("SNIPFLOW_LOG_DIR");
     let _ = std::fs::remove_dir_all(&tmp_log_dir);
+}
+
+#[test]
+fn test_audio_stream_info_language_serde_compat() {
+    let legacy_json = r#"{"stream_index":1,"track_index":0,"codec":"aac","channels":2,"title":null}"#;
+    let legacy: AudioStreamInfo = serde_json::from_str(legacy_json).expect("legacy json should parse");
+    assert_eq!(legacy.language, None);
+
+    let full = AudioStreamInfo {
+        stream_index: 2,
+        track_index: 1,
+        codec: "opus".to_string(),
+        channels: 2,
+        title: Some("Commentary".to_string()),
+        language: Some("chi".to_string()),
+    };
+    let roundtrip: AudioStreamInfo = serde_json::from_str(
+        &serde_json::to_string(&full).expect("serialize should succeed"),
+    )
+    .expect("deserialize should succeed");
+    assert_eq!(roundtrip, full);
+}
+
+#[test]
+fn test_unique_output_path_and_nle_non_overwrite() {
+    let unique_suffix = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let tmp_dir = std::env::temp_dir().join(format!("snipflow_unique_test_{unique_suffix}"));
+    std::fs::create_dir_all(&tmp_dir).expect("create temp test dir");
+
+    let base_edl = tmp_dir.join("demo_timeline.edl");
+    assert_eq!(unique_output_path(&base_edl), base_edl);
+
+    std::fs::write(&base_edl, "TITLE: FIRST\n").expect("write base edl");
+    let second_edl = unique_output_path(&base_edl);
+    assert_eq!(second_edl, tmp_dir.join("demo_timeline_2.edl"));
+
+    std::fs::write(&second_edl, "TITLE: SECOND\n").expect("write second edl");
+    let third_edl = unique_output_path(&base_edl);
+    assert_eq!(third_edl, tmp_dir.join("demo_timeline_3.edl"));
+
+    let base_clip = tmp_dir.join("clip_001.mp4");
+    std::fs::write(&base_clip, b"fake").expect("write base clip");
+    assert_eq!(unique_output_path(&base_clip), tmp_dir.join("clip_001_2.mp4"));
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_waveform_short_audio_fills_full_timeline() {
+    let mut raw = Vec::with_capacity(20);
+    for _ in 0..10 {
+        raw.extend_from_slice(&16384i16.to_le_bytes());
+    }
+    let peaks = compute_waveform_peaks_from_pcm_s16le(&raw, 50);
+    assert_eq!(peaks.len(), 50);
+    assert!(peaks[0] > 0.9, "first bucket should be active, got {}", peaks[0]);
+    assert!(peaks[49] > 0.9, "last bucket should not be zeroed, got {}", peaks[49]);
+}
+
+#[test]
+fn test_nle_fcpxml_uri_encoding_and_sequence_duration() {
+    let path = Path::new(r#"D:\测试 目录\my clip #1.mp4"#);
+    let segments = vec![(0.0, 1.3334), (2.0, 3.3334), (4.5, 5.8334)];
+    let xml = generate_fcpxml_string_with_meta(path, &segments, 10.0, 1920, 1080, 30.0);
+
+    assert!(xml.contains("file:///D:/%E6%B5%8B%E8%AF%95%20%E7%9B%AE%E5%BD%95/my%20clip%20%231.mp4"));
+    assert!(xml.contains("<sequence format=\"r1\" duration=\"3999/1000s\">"));
+    assert!(xml.contains("offset=\"2666/1000s\" start=\"4500/1000s\" duration=\"1333/1000s\""));
+}
+
+#[test]
+fn test_edl_skips_invalid_segments_without_numbering_gap() {
+    let segments = vec![(0.0, 1.0), (5.0, 5.0), (6.0, 7.0)];
+    let edl = generate_cmx3600_edl_string("demo.mp4", &segments, 30);
+    assert!(edl.contains("001  AX"));
+    assert!(edl.contains("002  AX"));
+    assert!(!edl.contains("003  AX"));
 }

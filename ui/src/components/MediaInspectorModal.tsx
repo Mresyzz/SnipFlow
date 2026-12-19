@@ -1,7 +1,8 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { X, Film, Volume2, Layers, CheckCircle2, Copy, Check } from "lucide-react";
 import { MediaInspection, AudioVolumeProfile } from "../types";
 import { useI18n } from "../i18n";
+import { copyTextToClipboard } from "../utils/clipboard";
 
 interface MediaInspectorModalProps {
   isOpen: boolean;
@@ -29,6 +30,15 @@ export const MediaInspectorModal: React.FC<MediaInspectorModalProps> = ({
   const { t } = useI18n();
   const [copied, setCopied] = useState(false);
   const [mounted, setMounted] = useState(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) {
+        clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!isOpen || !inspection) {
@@ -59,12 +69,17 @@ export const MediaInspectorModal: React.FC<MediaInspectorModalProps> = ({
   const avgGopSec = keyframeCount > 1 ? (duration / keyframeCount).toFixed(2) : "--";
   const savedPercent = duration > 0 ? ((savedSec / duration) * 100).toFixed(1) : "0";
 
-  const handleCopyPath = () => {
-    if (inspection.path) {
-      navigator.clipboard.writeText(inspection.path).catch(() => {});
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1800);
+  const handleCopyPath = async () => {
+    if (!inspection.path) return;
+    if (!(await copyTextToClipboard(inspection.path))) return;
+    if (copyTimerRef.current) {
+      clearTimeout(copyTimerRef.current);
     }
+    setCopied(true);
+    copyTimerRef.current = setTimeout(() => {
+      setCopied(false);
+      copyTimerRef.current = null;
+    }, 1800);
   };
 
   const formatTime = (sec: number) => {
@@ -87,7 +102,6 @@ export const MediaInspectorModal: React.FC<MediaInspectorModalProps> = ({
         aria-modal="true"
         aria-labelledby="media-info-title"
       >
-        {/* Header */}
         <div className="flex items-center justify-between px-5 py-3.5 border-b border-white/[0.07]">
           <div className="flex items-center gap-2.5">
             <Film className="w-4 h-4 text-[#a1a6b4]" />
@@ -111,9 +125,7 @@ export const MediaInspectorModal: React.FC<MediaInspectorModalProps> = ({
           </button>
         </div>
 
-        {/* Content Body */}
         <div className="p-5 space-y-4 overflow-y-auto text-xs text-[#c9cdd8]">
-          {/* Source File Path */}
           <div className="p-3 rounded-lg bg-[#16171b] border border-white/[0.06] flex items-center justify-between gap-3">
             <div className="truncate min-w-0">
               <div className="text-[10px] font-medium text-[#6e7485] mb-0.5">
@@ -141,7 +153,6 @@ export const MediaInspectorModal: React.FC<MediaInspectorModalProps> = ({
             </button>
           </div>
 
-          {/* Video & Audio Details */}
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
             <div className="p-4 rounded-lg bg-[#16171b] border border-white/[0.06] space-y-2.5">
               <div className="flex items-center gap-2 text-[#eceef2] font-medium pb-2 border-b border-white/[0.06]">
@@ -230,7 +241,6 @@ export const MediaInspectorModal: React.FC<MediaInspectorModalProps> = ({
             </div>
           </div>
 
-          {/* Silence Summary */}
           <div className="p-4 rounded-lg bg-[#16171b] border border-white/[0.06] space-y-3">
             <div className="flex items-center gap-2 text-[#eceef2] font-medium pb-2 border-b border-white/[0.06]">
               <Layers className="w-3.5 h-3.5 text-[#a1a6b4]" />
@@ -267,7 +277,6 @@ export const MediaInspectorModal: React.FC<MediaInspectorModalProps> = ({
           </div>
         </div>
 
-        {/* Footer */}
         <div className="px-5 py-3 border-t border-white/[0.07] bg-[#16171b] flex items-center justify-between">
           <div className="flex items-center gap-1.5 text-[#a1a6b4] text-[11px]">
             <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />

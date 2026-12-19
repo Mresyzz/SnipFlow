@@ -30,7 +30,6 @@ interface TimelineCanvasProps {
 
 type DragTarget = "playhead" | "in" | "out" | null;
 
-// Four non-overlapping horizontal tracks (total height: 140px)
 const RULER_TOP = 0;
 const RULER_HEIGHT = 22;
 const KF_TOP = RULER_TOP + RULER_HEIGHT;
@@ -140,6 +139,7 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const silencePatternRef = useRef<CanvasPattern | null>(null);
   const zoomAnchorRef = useRef<{ time: number; viewportOffsetX: number } | null>(null);
+  const scrollRafRef = useRef<number | null>(null);
 
   const [dragTarget, setDragTarget] = useState<DragTarget>(null);
   const [hoverTarget, setHoverTarget] = useState<"in" | "out" | null>(null);
@@ -148,15 +148,15 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
   const [hoverClipIndex, setHoverClipIndex] = useState<number | null>(null);
   const [hoverClipDeleteIndex, setHoverClipDeleteIndex] = useState<number | null>(null);
   const [containerBaseWidth, setContainerBaseWidth] = useState<number>(1000);
+  const [scrollLeft, setScrollLeft] = useState<number>(0);
 
-  // Observe container width changes accurately
   useEffect(() => {
     const container = scrollContainerRef.current;
     if (!container) return;
 
     const updateSize = () => {
       if (scrollContainerRef.current) {
-        setContainerBaseWidth(scrollContainerRef.current.clientWidth);
+        setContainerBaseWidth(Math.max(1, scrollContainerRef.current.clientWidth));
       }
     };
     updateSize();
@@ -171,21 +171,52 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
     return () => window.removeEventListener("resize", updateSize);
   }, []);
 
-  const totalWidth = Math.max(containerBaseWidth, Math.round(containerBaseWidth * zoomLevel));
+  useEffect(() => {
+    return () => {
+      if (scrollRafRef.current !== null) {
+        cancelAnimationFrame(scrollRafRef.current);
+      }
+    };
+  }, []);
+
+  const viewportWidth = Math.max(1, containerBaseWidth);
+  const totalWidth = Math.max(viewportWidth, Math.round(viewportWidth * zoomLevel));
   const safeDuration = duration > 0 ? duration : 1;
 
-  // Keep cursor time anchored horizontally after wheel zoom
+  const handleScroll = useCallback(() => {
+    if (scrollRafRef.current !== null) return;
+    scrollRafRef.current = requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      const el = scrollContainerRef.current;
+      if (el) {
+        setScrollLeft(el.scrollLeft);
+      }
+    });
+  }, []);
+
   useEffect(() => {
     const anchor = zoomAnchorRef.current;
     const container = scrollContainerRef.current;
-    if (!anchor || !container || duration <= 0) return;
+    if (!container) return;
 
-    const newAnchorX = (anchor.time / duration) * totalWidth;
-    container.scrollLeft = Math.max(0, newAnchorX - anchor.viewportOffsetX);
-    zoomAnchorRef.current = null;
-  }, [zoomLevel, totalWidth, duration]);
+    if (anchor && duration > 0) {
+      const newAnchorX = (anchor.time / duration) * totalWidth;
+      const nextScroll = Math.max(
+        0,
+        Math.min(totalWidth - viewportWidth, newAnchorX - anchor.viewportOffsetX)
+      );
+      container.scrollLeft = nextScroll;
+      setScrollLeft(container.scrollLeft);
+      zoomAnchorRef.current = null;
+    } else if (zoomLevel <= 1 && container.scrollLeft !== 0) {
+      container.scrollLeft = 0;
+      setScrollLeft(0);
+    } else {
+      setScrollLeft(container.scrollLeft);
+    }
+  }, [zoomLevel, totalWidth, viewportWidth, duration]);
 
-  // Native non-passive wheel listener for smooth zoom & horizontal scroll
+  // Non-passive wheel listener to prevent browser scroll/zoom conflict
   useEffect(() => {
     const container = scrollContainerRef.current;
     if (!container) return;
@@ -199,6 +230,7 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
       if (e.shiftKey && !isPinchOrCtrl && Math.abs(e.deltaY) > 0) {
         e.preventDefault();
         container.scrollLeft += e.deltaY;
+        setScrollLeft(container.scrollLeft);
         return;
       }
 
@@ -223,52 +255,70 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
     return () => container.removeEventListener("wheel", handleNativeWheel);
   }, [onWheelZoom, safeDuration, totalWidth]);
 
-  // Auto-scroll viewport to follow playhead when zoomed in
   useEffect(() => {
+    if (dragTarget !== null) return;
     if (zoomLevel > 1 && scrollContainerRef.current && duration > 0) {
       const container = scrollContainerRef.current;
       const playheadX = (currentTime / duration) * totalWidth;
-      const scrollLeft = container.scrollLeft;
-      const visibleWidth = container.clientWidth;
+      const curScroll = container.scrollLeft;
+      const visibleW = container.clientWidth;
 
-      if (playheadX < scrollLeft + 36 || playheadX > scrollLeft + visibleWidth - 36) {
-        container.scrollTo({
-          left: Math.max(0, playheadX - visibleWidth / 2),
-          behavior: dragTarget !== null ? "auto" : "smooth",
-        });
+      if (playheadX < curScroll + 36 || playheadX > curScroll + visibleW - 36) {
+        container.scrollLeft = Math.max(
+          0,
+          Math.min(totalWidth - visibleW, playheadX - visibleW / 2)
+        );
+        setScrollLeft(container.scrollLeft);
       }
     }
   }, [currentTime, zoomLevel, duration, totalWidth, dragTarget]);
 
-  const calculateTargetTime = useCallback(
-    (clientX: number, rect: DOMRect) => {
-      const offsetX = Math.max(0, Math.min(clientX - rect.left, rect.width));
-      const rawTime = (offsetX / rect.width) * safeDuration;
-      return isMagneticSnapEnabled ? snapToKeyframe(rawTime, keyframes, 0.25 / zoomLevel) : rawTime;
+  const toContentCoords = useCallback(
+    (clientX: number, clientY: number) => {
+      const container = scrollContainerRef.current;
+      const canvas = canvasRef.current;
+      const containerRect = container?.getBoundingClientRect() ?? canvas?.getBoundingClientRect();
+      if (!containerRect) {
+        return { localX: 0, offsetY: 0, contentX: 0 };
+      }
+      const localX = Math.max(0, Math.min(clientX - containerRect.left, containerRect.width));
+      const offsetY = clientY - containerRect.top;
+      const curScroll = container?.scrollLeft ?? 0;
+      const contentX = Math.max(0, Math.min(totalWidth, localX + curScroll));
+      return { localX, offsetY, contentX };
     },
-    [safeDuration, isMagneticSnapEnabled, keyframes, zoomLevel]
+    [totalWidth]
   );
 
-  // Hit-test clips in the bottom clip track
+  const calculateTargetTime = useCallback(
+    (contentX: number) => {
+      const rawTime = Math.max(0, Math.min(safeDuration, (contentX / totalWidth) * safeDuration));
+      return isMagneticSnapEnabled
+        ? snapToKeyframe(rawTime, keyframes, 0.25 / zoomLevel)
+        : rawTime;
+    },
+    [safeDuration, totalWidth, isMagneticSnapEnabled, keyframes, zoomLevel]
+  );
+
   const hitTestClipTrack = useCallback(
-    (offsetX: number, offsetY: number, width: number) => {
+    (contentX: number, offsetY: number) => {
       if (offsetY < CLIP_TOP || offsetY > CANVAS_HEIGHT) {
         return { clipIndex: null as number | null, isDelete: false };
       }
 
       for (let idx = 0; idx < activeSegments.length; idx++) {
         const [s, e] = activeSegments[idx];
-        const x0 = (s / safeDuration) * width;
-        const x1 = (e / safeDuration) * width;
+        const x0 = (s / safeDuration) * totalWidth;
+        const x1 = (e / safeDuration) * totalWidth;
         const segW = Math.max(4, x1 - x0 - 1);
 
-        if (offsetX >= x0 && offsetX <= x0 + segW) {
+        if (contentX >= x0 && contentX <= x0 + segW) {
           const canShowDelete = segW >= 40 && (idx === hoverClipIndex || idx === selectedClipIndex);
           const deleteCenterX = x0 + segW - 10;
           const deleteCenterY = CLIP_TOP + CLIP_HEIGHT / 2;
           const isDelete =
             canShowDelete &&
-            Math.abs(offsetX - deleteCenterX) <= 8 &&
+            Math.abs(contentX - deleteCenterX) <= 8 &&
             Math.abs(offsetY - deleteCenterY) <= 8;
           return { clipIndex: idx, isDelete };
         }
@@ -276,16 +326,16 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
 
       return { clipIndex: null as number | null, isDelete: false };
     },
-    [activeSegments, safeDuration, hoverClipIndex, selectedClipIndex]
+    [activeSegments, safeDuration, totalWidth, hoverClipIndex, selectedClipIndex]
   );
 
-  // Main 4-track Canvas renderer
+  // Render visible viewport slice only so 16x zoom on HiDPI never hits Canvas pixel caps
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
 
     const dpr = window.devicePixelRatio || 1;
-    const width = totalWidth;
+    const width = viewportWidth;
     const height = CANVAS_HEIGHT;
     const pixelWidth = Math.round(width * dpr);
     const pixelHeight = Math.round(height * dpr);
@@ -299,13 +349,12 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
 
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
+
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-    const timeToX = (t: number) => (t / safeDuration) * width;
+    const viewLeft = Math.max(0, Math.min(totalWidth - width, scrollLeft));
+    const timeToX = (t: number) => (t / safeDuration) * totalWidth - viewLeft;
 
-    // ------------------------------------------------------------------
-    // Track backgrounds
-    // ------------------------------------------------------------------
     ctx.fillStyle = "#16171b";
     ctx.fillRect(0, RULER_TOP, width, RULER_HEIGHT);
 
@@ -318,7 +367,6 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
     ctx.fillStyle = "#131418";
     ctx.fillRect(0, CLIP_TOP, width, CLIP_HEIGHT);
 
-    // Subtle track dividers
     ctx.strokeStyle = "rgba(255, 255, 255, 0.07)";
     ctx.lineWidth = 1;
     ctx.beginPath();
@@ -330,27 +378,28 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
     ctx.lineTo(width, CLIP_TOP + 0.5);
     ctx.stroke();
 
-    // Center axis hairline inside waveform track
     ctx.strokeStyle = "rgba(255, 255, 255, 0.04)";
     ctx.beginPath();
     ctx.moveTo(0, WAVE_CENTER_Y + 0.5);
     ctx.lineTo(width, WAVE_CENTER_Y + 0.5);
     ctx.stroke();
 
-    // ------------------------------------------------------------------
-    // Layer 1: Timecode Ruler (0..22px)
-    // ------------------------------------------------------------------
     const majorStep =
-      RULER_STEPS.find((step) => (step / safeDuration) * width >= 72) ??
+      RULER_STEPS.find((step) => (step / safeDuration) * totalWidth >= 72) ??
       RULER_STEPS[RULER_STEPS.length - 1];
     const minorStep = majorStep / 4;
     const useSubSecond = majorStep < 1;
+    const viewStartTime = Math.max(0, ((viewLeft - 60) / totalWidth) * safeDuration);
+    const viewEndTime = Math.min(safeDuration, ((viewLeft + width + 60) / totalWidth) * safeDuration);
 
     ctx.strokeStyle = "rgba(255, 255, 255, 0.14)";
     ctx.lineWidth = 1;
-    for (let t = 0; t <= safeDuration + minorStep * 0.5; t += minorStep) {
+    const firstMinorIdx = Math.max(0, Math.floor(viewStartTime / minorStep));
+    for (let idx = firstMinorIdx; ; idx++) {
+      const t = idx * minorStep;
+      if (t > viewEndTime + 1e-6) break;
       const x = Math.round(timeToX(t)) + 0.5;
-      if (x > width) break;
+      if (x < -2 || x > width + 2) continue;
       ctx.beginPath();
       ctx.moveTo(x, RULER_HEIGHT - 3);
       ctx.lineTo(x, RULER_HEIGHT);
@@ -363,35 +412,33 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
     ctx.textAlign = "left";
     ctx.textBaseline = "top";
 
-    for (let t = 0; t <= safeDuration + 1e-6; t += majorStep) {
-      const x = Math.round(timeToX(t)) + 0.5;
-      if (x > width) break;
+    const firstMajorIdx = Math.max(0, Math.floor(viewStartTime / majorStep));
+    for (let idx = firstMajorIdx; ; idx++) {
+      const t = idx * majorStep;
+      if (t > viewEndTime + 1e-6) break;
+      const globalX = (t / safeDuration) * totalWidth;
+      const x = Math.round(globalX - viewLeft) + 0.5;
+      if (x < -48 || x > width + 2) continue;
       ctx.beginPath();
       ctx.moveTo(x, RULER_HEIGHT - 7);
       ctx.lineTo(x, RULER_HEIGHT);
       ctx.stroke();
 
-      if (x < width - 28) {
+      if (globalX < totalWidth - 28 && x + 4 < width - 20) {
         ctx.fillText(formatRulerTick(t, useSubSecond), x + 4, 4);
       }
     }
 
-    // ------------------------------------------------------------------
-    // Layer 2: Dedicated I-Frame Keyframe Track (22..32px)
-    // ------------------------------------------------------------------
     ctx.fillStyle = "rgba(56, 189, 248, 0.72)";
     let lastKfPx = -10;
     for (const kf of keyframes) {
       const x = timeToX(kf);
+      if (x < -4 || x > width + 4) continue;
       if (Math.abs(x - lastKfPx) < 1.8) continue;
       lastKfPx = x;
       ctx.fillRect(Math.round(x), KF_TOP + 2, 1, KF_HEIGHT - 4);
     }
 
-    // ------------------------------------------------------------------
-    // Layer 3: Waveform & Trim Track (32..112px)
-    // ------------------------------------------------------------------
-    // 3a. Silence intervals with translucent crimson fill + 45deg hatch
     if (silenceIntervals.length > 0) {
       if (!silencePatternRef.current) {
         silencePatternRef.current = createSilenceHatchPattern(ctx);
@@ -401,21 +448,46 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
         const x0 = timeToX(start);
         const x1 = timeToX(end);
         const w = Math.max(2, x1 - x0);
-        ctx.fillRect(x0, WAVE_TOP + 1, w, WAVE_HEIGHT - 2);
+        if (x0 + w < 0 || x0 > width) continue;
+        const drawX0 = Math.max(0, x0);
+        const drawX1 = Math.min(width, x0 + w);
+        if (drawX1 > drawX0) {
+          ctx.fillRect(drawX0, WAVE_TOP + 1, drawX1 - drawX0, WAVE_HEIGHT - 2);
+        }
       }
     }
 
-    // 3b. High-density waveform bars with semantic color hierarchy
     if (waveformPeaks.length > 0) {
       const binCount = waveformPeaks.length;
-      const targetBars = Math.min(binCount, Math.max(260, Math.floor(width / 2.2)));
+      const targetBars = Math.min(binCount, Math.max(260, Math.floor(totalWidth / 2.2)));
       const step = binCount / targetBars;
-      const barWidth = width / targetBars;
+      const barWidth = totalWidth / targetBars;
+      const barRenderW = Math.max(1, barWidth - 0.8);
 
       const selStart = inPoint !== null && outPoint !== null ? Math.min(inPoint, outPoint) : -1;
       const selEnd = inPoint !== null && outPoint !== null ? Math.max(inPoint, outPoint) : -1;
 
-      for (let i = 0; i < targetBars; i++) {
+      const sortedSegs =
+        activeSegments.length > 0
+          ? [...activeSegments].sort((a, b) => a[0] - b[0])
+          : [];
+      let segPtr = 0;
+
+      const selGrad = ctx.createLinearGradient(0, WAVE_TOP + 4, 0, WAVE_TOP + WAVE_HEIGHT - 4);
+      selGrad.addColorStop(0, "#cbd5e1");
+      selGrad.addColorStop(0.5, "#f8fafc");
+      selGrad.addColorStop(1, "#cbd5e1");
+
+      const activeGrad = ctx.createLinearGradient(0, WAVE_TOP + 4, 0, WAVE_TOP + WAVE_HEIGHT - 4);
+      activeGrad.addColorStop(0, "#3b82f6");
+      activeGrad.addColorStop(0.5, "#93c5fd");
+      activeGrad.addColorStop(1, "#3b82f6");
+
+      let lastColorMode: "" | "sel" | "active" | "muted" = "";
+      const firstBar = Math.max(0, Math.floor(viewLeft / barWidth) - 1);
+      const lastBar = Math.min(targetBars - 1, Math.ceil((viewLeft + width) / barWidth) + 1);
+
+      for (let i = firstBar; i <= lastBar; i++) {
         const startBin = Math.floor(i * step);
         const endBin = Math.max(startBin + 1, Math.min(binCount, Math.floor((i + 1) * step)));
         let localPeak = 0;
@@ -424,27 +496,33 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
         }
 
         const barTime = ((i + 0.5) / targetBars) * safeDuration;
+        while (segPtr < sortedSegs.length && sortedSegs[segPtr][1] < barTime) {
+          segPtr++;
+        }
+
         const inSelection = selStart >= 0 && barTime >= selStart && barTime <= selEnd;
-        const inActiveClip = activeSegments.some(([s, e]) => barTime >= s && barTime <= e);
+        const inActiveClip =
+          segPtr < sortedSegs.length &&
+          barTime >= sortedSegs[segPtr][0] &&
+          barTime <= sortedSegs[segPtr][1];
 
-        ctx.fillStyle = inSelection
-          ? "#e2e8f0"
+        const nextMode: "sel" | "active" | "muted" = inSelection
+          ? "sel"
           : inActiveClip
-          ? "#60a5fa"
-          : "#334155";
+          ? "active"
+          : "muted";
+        if (nextMode !== lastColorMode) {
+          ctx.fillStyle =
+            nextMode === "sel" ? selGrad : nextMode === "active" ? activeGrad : "#334155";
+          lastColorMode = nextMode;
+        }
 
-        const bx = i * barWidth;
+        const bx = i * barWidth - viewLeft;
         const barHeight = Math.max(2, localPeak * WAVE_MAX_AMP * 2);
-        ctx.fillRect(
-          bx,
-          WAVE_CENTER_Y - barHeight / 2,
-          Math.max(1, barWidth - 0.8),
-          barHeight
-        );
+        ctx.fillRect(bx, WAVE_CENTER_Y - barHeight / 2, barRenderW, barHeight);
       }
     }
 
-    // 3c. Silence threshold reference dashed lines (tracks noiseDb live)
     if (waveformPeaks.length > 0 && typeof noiseDb === "number") {
       const dbClamped = Math.max(-60, Math.min(-10, noiseDb));
       const thresholdNorm = Math.pow(10, (dbClamped + 45) / 35);
@@ -467,10 +545,10 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
       ctx.restore();
     }
 
-    // 3d. Peak highlight diamond markers
     if (peakHighlights.length > 0) {
       for (const peak of peakHighlights) {
         const x = timeToX(peak);
+        if (x < -8 || x > width + 8) continue;
 
         ctx.strokeStyle = "rgba(251, 146, 60, 0.32)";
         ctx.lineWidth = 1;
@@ -490,7 +568,6 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
       }
     }
 
-    // 3e. Amber In/Out Trim Selection Box & [ ] Handles (waveform track only)
     if (inPoint !== null && outPoint !== null) {
       const rawInX = timeToX(inPoint);
       const rawOutX = timeToX(outPoint);
@@ -498,42 +575,46 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
       const xOut = Math.max(rawInX, rawOutX);
       const selW = Math.max(1, xOut - xIn);
 
-      // Subtle dimming outside active trim selection
       ctx.fillStyle = "rgba(0, 0, 0, 0.34)";
-      if (xIn > 0) ctx.fillRect(0, WAVE_TOP, xIn, WAVE_HEIGHT);
-      if (xOut < width) ctx.fillRect(xOut, WAVE_TOP, width - xOut, WAVE_HEIGHT);
+      if (xIn > 0) ctx.fillRect(0, WAVE_TOP, Math.min(width, xIn), WAVE_HEIGHT);
+      if (xOut < width) {
+        const maskStart = Math.max(0, xOut);
+        ctx.fillRect(maskStart, WAVE_TOP, width - maskStart, WAVE_HEIGHT);
+      }
 
-      // Amber top & bottom selection rails
-      ctx.fillStyle = "#f59e0b";
-      ctx.fillRect(xIn, WAVE_TOP, selW, 2);
-      ctx.fillRect(xIn, WAVE_TOP + WAVE_HEIGHT - 2, selW, 2);
+      const barLeft = Math.max(0, xIn);
+      const barRight = Math.min(width, xIn + selW);
+      if (barRight > barLeft) {
+        ctx.fillStyle = "#f59e0b";
+        ctx.fillRect(barLeft, WAVE_TOP, barRight - barLeft, 2);
+        ctx.fillRect(barLeft, WAVE_TOP + WAVE_HEIGHT - 2, barRight - barLeft, 2);
+      }
 
-      // Left [ handle
-      const inHot = hoverTarget === "in" || dragTarget === "in";
-      ctx.fillStyle = inHot ? "#fbbf24" : "#f59e0b";
-      ctx.fillRect(xIn - 1, WAVE_TOP, 3, WAVE_HEIGHT);
-      ctx.fillRect(xIn, WAVE_TOP, 8, 2.5);
-      ctx.fillRect(xIn, WAVE_TOP + WAVE_HEIGHT - 2.5, 8, 2.5);
-      drawRoundedRect(ctx, xIn - 4, WAVE_CENTER_Y - 12, 8, 24, 2.5);
-      ctx.fill();
-      ctx.fillStyle = "#0f1012";
-      ctx.fillRect(xIn - 0.75, WAVE_CENTER_Y - 5, 1.5, 10);
+      if (xIn >= -12 && xIn <= width + 12) {
+        const inHot = hoverTarget === "in" || dragTarget === "in";
+        ctx.fillStyle = inHot ? "#fbbf24" : "#f59e0b";
+        ctx.fillRect(xIn - 1, WAVE_TOP, 3, WAVE_HEIGHT);
+        ctx.fillRect(xIn, WAVE_TOP, 8, 2.5);
+        ctx.fillRect(xIn, WAVE_TOP + WAVE_HEIGHT - 2.5, 8, 2.5);
+        drawRoundedRect(ctx, xIn - 4, WAVE_CENTER_Y - 12, 8, 24, 2.5);
+        ctx.fill();
+        ctx.fillStyle = "#0f1012";
+        ctx.fillRect(xIn - 0.75, WAVE_CENTER_Y - 5, 1.5, 10);
+      }
 
-      // Right ] handle
-      const outHot = hoverTarget === "out" || dragTarget === "out";
-      ctx.fillStyle = outHot ? "#fbbf24" : "#f59e0b";
-      ctx.fillRect(xOut - 2, WAVE_TOP, 3, WAVE_HEIGHT);
-      ctx.fillRect(xOut - 8, WAVE_TOP, 8, 2.5);
-      ctx.fillRect(xOut - 8, WAVE_TOP + WAVE_HEIGHT - 2.5, 8, 2.5);
-      drawRoundedRect(ctx, xOut - 4, WAVE_CENTER_Y - 12, 8, 24, 2.5);
-      ctx.fill();
-      ctx.fillStyle = "#0f1012";
-      ctx.fillRect(xOut - 0.75, WAVE_CENTER_Y - 5, 1.5, 10);
+      if (xOut >= -12 && xOut <= width + 12) {
+        const outHot = hoverTarget === "out" || dragTarget === "out";
+        ctx.fillStyle = outHot ? "#fbbf24" : "#f59e0b";
+        ctx.fillRect(xOut - 2, WAVE_TOP, 3, WAVE_HEIGHT);
+        ctx.fillRect(xOut - 8, WAVE_TOP, 8, 2.5);
+        ctx.fillRect(xOut - 8, WAVE_TOP + WAVE_HEIGHT - 2.5, 8, 2.5);
+        drawRoundedRect(ctx, xOut - 4, WAVE_CENTER_Y - 12, 8, 24, 2.5);
+        ctx.fill();
+        ctx.fillStyle = "#0f1012";
+        ctx.fillRect(xOut - 0.75, WAVE_CENTER_Y - 5, 1.5, 10);
+      }
     }
 
-    // ------------------------------------------------------------------
-    // Layer 4: Dedicated Clip Track (112..140px)
-    // ------------------------------------------------------------------
     const clipY = CLIP_TOP + 4;
     const clipH = CLIP_HEIGHT - 8;
 
@@ -542,6 +623,8 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
       const x0 = timeToX(s);
       const x1 = timeToX(e);
       const segW = Math.max(3, x1 - x0 - 1);
+      if (x0 + segW < -8 || x0 > width + 8) continue;
+
       const isSelected = selectedClipIndex === idx;
       const isHovered = hoverClipIndex === idx;
 
@@ -561,7 +644,6 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
       ctx.lineWidth = 1;
       ctx.stroke();
 
-      // Label inside clip block
       const showDeleteBtn = segW >= 40 && (isSelected || isHovered);
       const textRightPad = showDeleteBtn ? 22 : 5;
 
@@ -582,7 +664,6 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
         ctx.restore();
       }
 
-      // Close (x) hotspot on right side of selected/hovered clip
       if (showDeleteBtn) {
         const cx = x0 + segW - 10;
         const cy = clipY + clipH / 2;
@@ -610,50 +691,46 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
       }
     }
 
-    // ------------------------------------------------------------------
-    // Hover crosshair guide
-    // ------------------------------------------------------------------
     if (hoverTime !== null) {
       const hx = Math.round(timeToX(hoverTime)) + 0.5;
-      ctx.strokeStyle = "rgba(255, 255, 255, 0.2)";
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.moveTo(hx, 0);
-      ctx.lineTo(hx, CLIP_TOP);
-      ctx.stroke();
+      if (hx >= -2 && hx <= width + 2) {
+        ctx.strokeStyle = "rgba(255, 255, 255, 0.2)";
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(hx, 0);
+        ctx.lineTo(hx, CLIP_TOP);
+        ctx.stroke();
+      }
     }
 
-    // ------------------------------------------------------------------
-    // High-contrast Playhead Needle & Top Handle
-    // ------------------------------------------------------------------
     const px = timeToX(currentTime);
+    if (px >= -8 && px <= width + 8) {
+      ctx.save();
+      ctx.strokeStyle = "rgba(0, 0, 0, 0.55)";
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(px, 8);
+      ctx.lineTo(px, height);
+      ctx.stroke();
 
-    ctx.save();
-    ctx.strokeStyle = "rgba(0, 0, 0, 0.55)";
-    ctx.lineWidth = 3;
-    ctx.beginPath();
-    ctx.moveTo(px, 8);
-    ctx.lineTo(px, height);
-    ctx.stroke();
+      ctx.strokeStyle = "#fafafa";
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(px, 8);
+      ctx.lineTo(px, height);
+      ctx.stroke();
 
-    ctx.strokeStyle = "#fafafa";
-    ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    ctx.moveTo(px, 8);
-    ctx.lineTo(px, height);
-    ctx.stroke();
-
-    // Pentagon top grip cap
-    ctx.fillStyle = "#fafafa";
-    ctx.beginPath();
-    ctx.moveTo(px - 5, 0);
-    ctx.lineTo(px + 5, 0);
-    ctx.lineTo(px + 5, 6);
-    ctx.lineTo(px, 11);
-    ctx.lineTo(px - 5, 6);
-    ctx.closePath();
-    ctx.fill();
-    ctx.restore();
+      ctx.fillStyle = "#fafafa";
+      ctx.beginPath();
+      ctx.moveTo(px - 5, 0);
+      ctx.lineTo(px + 5, 0);
+      ctx.lineTo(px + 5, 6);
+      ctx.lineTo(px, 11);
+      ctx.lineTo(px - 5, 6);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    }
   }, [
     duration,
     safeDuration,
@@ -667,24 +744,25 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
     peakHighlights,
     waveformPeaks,
     noiseDb,
-    hoverTime,
     hoverTarget,
+    hoverTime,
     hoverClipIndex,
     hoverClipDeleteIndex,
     dragTarget,
     zoomLevel,
+    viewportWidth,
     totalWidth,
+    scrollLeft,
   ]);
 
-  const detectTrimTarget = (clientX: number, rect: DOMRect): "in" | "out" | "playhead" => {
-    const offsetX = clientX - rect.left;
+  const detectTrimTarget = (contentX: number): "in" | "out" | "playhead" => {
     if (inPoint !== null) {
-      const xIn = (inPoint / safeDuration) * rect.width;
-      if (Math.abs(offsetX - xIn) <= 8) return "in";
+      const xIn = (inPoint / safeDuration) * totalWidth;
+      if (Math.abs(contentX - xIn) <= 8) return "in";
     }
     if (outPoint !== null) {
-      const xOut = (outPoint / safeDuration) * rect.width;
-      if (Math.abs(offsetX - xOut) <= 8) return "out";
+      const xOut = (outPoint / safeDuration) * totalWidth;
+      if (Math.abs(contentX - xOut) <= 8) return "out";
     }
     return "playhead";
   };
@@ -708,13 +786,10 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (e.button !== 0) return;
 
-    const rect = e.currentTarget.getBoundingClientRect();
-    const offsetX = e.clientX - rect.left;
-    const offsetY = e.clientY - rect.top;
+    const { offsetY, contentX } = toContentCoords(e.clientX, e.clientY);
 
-    // Single-click clip track interaction
     if (offsetY >= CLIP_TOP) {
-      const hitClip = hitTestClipTrack(offsetX, offsetY, rect.width);
+      const hitClip = hitTestClipTrack(contentX, offsetY);
       if (hitClip.clipIndex !== null) {
         if (hitClip.isDelete && onRemoveSegment) {
           onRemoveSegment(hitClip.clipIndex);
@@ -730,7 +805,7 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
 
     const hit =
       offsetY >= KF_TOP && offsetY < CLIP_TOP
-        ? detectTrimTarget(e.clientX, rect)
+        ? detectTrimTarget(contentX)
         : "playhead";
 
     setDragTarget(hit);
@@ -740,21 +815,15 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
     if (onDragStart) onDragStart();
 
     e.currentTarget.setPointerCapture(e.pointerId);
-    const targetTime = calculateTargetTime(e.clientX, rect);
+    const targetTime = calculateTargetTime(contentX);
     applyDragAction(hit, targetTime);
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    const rect = e.currentTarget.getBoundingClientRect();
-    const offsetX = e.clientX - rect.left;
-    const offsetY = e.clientY - rect.top;
-    const targetTime = calculateTargetTime(e.clientX, rect);
+    const { localX, offsetY, contentX } = toContentCoords(e.clientX, e.clientY);
+    const targetTime = calculateTargetTime(contentX);
     setHoverTime(targetTime);
-
-    const containerRect = scrollContainerRef.current?.getBoundingClientRect();
-    if (containerRect) {
-      setHoverViewportX(e.clientX - containerRect.left);
-    }
+    setHoverViewportX(localX);
 
     if (dragTarget !== null) {
       applyDragAction(dragTarget, targetTime);
@@ -762,7 +831,7 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
     }
 
     if (offsetY >= CLIP_TOP) {
-      const hitClip = hitTestClipTrack(offsetX, offsetY, rect.width);
+      const hitClip = hitTestClipTrack(contentX, offsetY);
       setHoverClipIndex(hitClip.clipIndex);
       setHoverClipDeleteIndex(hitClip.isDelete ? hitClip.clipIndex : null);
       setHoverTarget(null);
@@ -770,7 +839,7 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
       setHoverClipIndex(null);
       setHoverClipDeleteIndex(null);
       if (offsetY >= KF_TOP) {
-        const hit = detectTrimTarget(e.clientX, rect);
+        const hit = detectTrimTarget(contentX);
         setHoverTarget(hit === "in" || hit === "out" ? hit : null);
       } else {
         setHoverTarget(null);
@@ -789,12 +858,10 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
   };
 
   const handleContextMenu = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    const rect = e.currentTarget.getBoundingClientRect();
-    const offsetX = e.clientX - rect.left;
-    const offsetY = e.clientY - rect.top;
+    const { offsetY, contentX } = toContentCoords(e.clientX, e.clientY);
 
     if (offsetY >= CLIP_TOP && onRemoveSegment) {
-      const hitClip = hitTestClipTrack(offsetX, offsetY, rect.width);
+      const hitClip = hitTestClipTrack(contentX, offsetY);
       if (hitClip.clipIndex !== null) {
         e.preventDefault();
         onRemoveSegment(hitClip.clipIndex);
@@ -804,10 +871,9 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
 
   const handleDoubleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
     if (!onDoubleClickTime) return;
-    const rect = e.currentTarget.getBoundingClientRect();
-    const offsetY = e.clientY - rect.top;
+    const { offsetY, contentX } = toContentCoords(e.clientX, e.clientY);
     if (offsetY >= CLIP_TOP) return;
-    const targetTime = calculateTargetTime(e.clientX, rect);
+    const targetTime = calculateTargetTime(contentX);
     onDoubleClickTime(targetTime);
   };
 
@@ -820,12 +886,11 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
 
   const clampedTooltipX =
     hoverViewportX !== null
-      ? Math.max(46, Math.min(containerBaseWidth - 46, hoverViewportX))
+      ? Math.max(46, Math.min(viewportWidth - 46, hoverViewportX))
       : null;
 
   return (
     <div className="relative w-full bg-[#0f1012] select-none">
-      {/* Sticky threshold dB badge on visible right edge of waveform track */}
       {waveformPeaks.length > 0 && typeof noiseDb === "number" && (
         <div
           aria-hidden="true"
@@ -835,7 +900,6 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
         </div>
       )}
 
-      {/* Floating hover time tooltip aligned inside the top ruler */}
       {hoverTime !== null && clampedTooltipX !== null && (
         <div
           aria-hidden="true"
@@ -849,26 +913,30 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
 
       <div
         ref={scrollContainerRef}
+        onScroll={handleScroll}
         className="w-full overflow-x-auto overflow-y-hidden"
         title={translate("timeline.title")}
       >
-        <canvas
-          ref={canvasRef}
-          onPointerDown={handlePointerDown}
-          onPointerMove={handlePointerMove}
-          onPointerUp={finishDrag}
-          onPointerCancel={finishDrag}
-          onContextMenu={handleContextMenu}
-          onDoubleClick={handleDoubleClick}
-          onPointerLeave={() => {
-            setHoverTime(null);
-            setHoverViewportX(null);
-            setHoverTarget(null);
-            setHoverClipIndex(null);
-            setHoverClipDeleteIndex(null);
-          }}
-          className={`block ${cursorClass}`}
-        />
+        <div style={{ width: `${totalWidth}px`, height: `${CANVAS_HEIGHT}px` }} className="relative">
+          <canvas
+            ref={canvasRef}
+            onPointerDown={handlePointerDown}
+            onPointerMove={handlePointerMove}
+            onPointerUp={finishDrag}
+            onPointerCancel={finishDrag}
+            onContextMenu={handleContextMenu}
+            onDoubleClick={handleDoubleClick}
+            onPointerLeave={() => {
+              setHoverTime(null);
+              setHoverViewportX(null);
+              setHoverTarget(null);
+              setHoverClipIndex(null);
+              setHoverClipDeleteIndex(null);
+            }}
+            style={{ position: "sticky", left: 0 }}
+            className={`block ${cursorClass}`}
+          />
+        </div>
       </div>
     </div>
   );

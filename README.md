@@ -5,7 +5,7 @@
 <h1 align="center">SnipFlow</h1>
 
 <p align="center">
-  A local desktop and CLI video trimmer for lossless cutting, silence removal, and NLE timeline export, built with Rust, Tauri, and FFmpeg.
+  Local video trimmer for lossless cuts, silence removal, and NLE timeline export. Built with Rust, Tauri, and FFmpeg.
   <br />
   <a href="README.zh-CN.md">简体中文</a>
 </p>
@@ -21,127 +21,104 @@
   <img src="assets/demo.gif" alt="SnipFlow Screenshot" width="90%" />
 </p>
 
-## Features
+## What It Does
 
-- **Three Cut Modes**:
-  - **Smart Cut (`smart_copy`)**: Re-encodes only the partial leading GOP up to the first keyframe when the In point is between keyframes, then stream-copies the remainder.
-  - **Lossless (`stream_copy`)**: Direct `-c copy` demux/remux with keyframe snapping and drift indicators.
-  - **Exact (`exact_frame`)**: Fast `libx264` (`-preset ultrafast -crf 18`) re-encode for frame-accurate boundaries or damaged VFR streams.
-- **Silence Detection & Removal**:
-  - Uses FFmpeg `highpass=f=85,lowpass=f=7800` before `silencedetect` and `volumedetect` to reduce low-frequency rumble during detection without altering the exported audio stream.
-  - Adds 60ms padding around speech boundaries and filters out sub-0.2s noise bursts.
-  - Includes an **Auto** threshold probe (`volumedetect`), live **Skip Silence** playback preview, and multi-track audio selection.
-- **Highlight Detection**:
-  - Combines band-filtered EBU R128 loudness peaks (`120Hz–6000Hz`) with keyframe scene-change detection (`-skip_frame nokey`) to mark candidate moments and optionally build a highlight clip list.
-- **NLE Timeline & Media Export**:
-  - Export **CMX 3600 `.edl`** and **FCPXML v1.9 `.fcpxml`** files for DaVinci Resolve, Premiere Pro, or Final Cut Pro.
-  - Batch export separate clips, merge kept clips into one file, extract audio tracks (`.m4a`/`.mp3`/`.wav` via CLI or `.m4a` in GUI), and capture frame snapshots (`.jpg`).
-  - Preserves video, audio, and subtitle streams (`-map 0:v:0? -map 0:a? -map 0:s?`) while ignoring incompatible camera metadata streams.
+- **Cut Modes**:
+  - **Smart Cut (`smart_copy`)**: Re-encodes only the leading partial GOP up to the next keyframe, then stream-copies the rest.
+  - **Lossless (`stream_copy`)**: Direct `-c copy` cut with keyframe snapping.
+  - **Exact (`exact_frame`)**: Fast `libx264` (`-crf 18`) or `libvpx-vp9` (WebM) re-encode for frame-exact cuts or quirky VFR files.
+- **Silence Removal**:
+  - Runs `silencedetect` and `volumedetect` through an `85Hz–7800Hz` voice bandpass without touching the exported audio.
+  - Keeps 60ms breath padding around speech and filters out sub-0.2s noise spikes.
+  - Supports **Auto** threshold calibration, live **Skip Silence** preview, **Loop** selection preview, and audio track switching.
+- **Highlight Detection & NLE Export**:
+  - Combines EBU R128 loudness peaks (`120Hz–6000Hz`) and keyframe scene cuts (`-skip_frame nokey`) to jump or generate highlight clips.
+  - Exports **CMX 3600 `.edl`** and **FCPXML v1.9 `.fcpxml`** timelines, merges or batch-exports segments in parallel, extracts audio (`.m4a`/`.mp3`/`.wav`), and saves frame snapshots (`.jpg`).
 
----
-
-## Installation
+## Install
 
 ### Pre-built Binaries
 
-Download standalone archives from [Releases](https://github.com/Mresyzz/SnipFlow/releases):
+Download from [Releases](https://github.com/Mresyzz/SnipFlow/releases):
 
 - **Windows**: `snipflow-v*-x86_64-pc-windows-msvc.zip` (bundles `ffmpeg.exe` and `ffprobe.exe`)
-- **macOS (Apple Silicon)**: `snipflow-v*-aarch64-apple-darwin.tar.gz`
-- **macOS (Intel)**: `snipflow-v*-x86_64-apple-darwin.tar.gz`
+- **macOS (Apple Silicon / Intel)**: `snipflow-v*-{aarch64,x86_64}-apple-darwin.tar.gz`
 - **Linux (`x86_64`)**: `snipflow-v*-x86_64-unknown-linux-gnu.tar.gz`
 
 ### Install Script (Linux & macOS)
-
-Installs the release binary into `~/.local/bin` and checks for `ffmpeg`:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Mresyzz/SnipFlow/main/install.sh | bash
 ```
 
-### Cargo (crates.io)
+### Cargo
 
-Requires Rust and runtime `ffmpeg` / `ffprobe` in `PATH`:
+Requires Rust and `ffmpeg` / `ffprobe` in `PATH`:
 
 ```bash
 cargo install snipflow
 ```
 
----
-
 ## CLI Usage
 
 ```bash
-# Launch desktop GUI
-snipflow
-
-# Trim silences from a single video using Smart Cut
-snipflow --cli input.mp4 output.mp4
-
-# Batch process a directory or file list with custom silence threshold and NLE export
-snipflow --batch ./recordings --out-dir ./cleaned --db -32 --min-silence 0.5 --mode smart --nle
-
-# Extract a frame snapshot at 12.5 seconds
+snipflow                                                          # Launch GUI
+snipflow --cli input.mp4 output.mp4                               # Strip silences with Smart Cut
+snipflow --batch ./raw --out-dir ./out --db -32 --mode smart --nle
 snipflow --snapshot input.mp4 12.5 frame.jpg
-
-# Extract audio stream losslessly (.m4a) or transcode (.mp3 / .wav)
 snipflow --audio input.mp4 audio.m4a
 ```
 
----
-
-## Keyboard Shortcuts
+## Shortcuts
 
 | Shortcut | Action |
 | :--- | :--- |
 | `Space` / `K` | Play / Pause |
-| `J` | Rewind 2 seconds |
-| `L` | Cycle playback speed (`1x` / `1.5x` / `2x` / `4x`) |
-| `←` / `→` | Step backward / forward 1 frame (`0.04s`) |
+| `J` | Rewind 2s |
+| `L` | Playback speed (`1x` / `1.5x` / `2x` / `4x`) |
+| `←` / `→` | Step 1 frame back / forward |
 | `Shift + ←` / `→` | Jump to previous / next I-frame |
-| `S` | Toggle live skip-silence preview |
-| `I` / `O` | Set In / Out point at playhead |
+| `S` | Toggle skip-silence preview |
+| `R` | Toggle In/Out selection loop |
+| `M` | Mute / Unmute |
+| `I` / `O` | Set In / Out point |
 | `X` | Split active clip at playhead |
 | `Delete` / `Backspace` | Remove selected clip |
-| `H` | Jump to next detected highlight peak |
-| `+` / `-` | Zoom timeline in / out |
-| `Ctrl + Z` / `Ctrl + Y` (or `Ctrl + Shift + Z`) | Undo / Redo clip edit |
-| `Ctrl + O` | Open or switch video file |
-| `Ctrl + I` | Toggle Media Info modal |
-| `P` | Save frame snapshot (`.jpg`) |
-| `Enter` | Export selected range |
+| `[` / `]` | Select previous / next active clip |
+| `H` | Next highlight peak |
+| `+` / `-` | Zoom timeline |
+| `Ctrl + Z` / `Ctrl + Y` | Undo / Redo clip edit |
+| `Ctrl + O` | Open video |
+| `Ctrl + I` | Toggle Media Info |
+| `Ctrl + Shift + L` | Toggle Application Logs |
+| `P` | Save frame snapshot |
+| `Enter` | Export selection |
 
----
+## Logs
 
-## Building from Source
+Persistent logs rotate at 2 MiB (`snipflow.log` and `snipflow.log.1`), stored at `%LOCALAPPDATA%\SnipFlow\logs\snipflow.log` (Windows), `~/Library/Logs/SnipFlow/snipflow.log` (macOS), or `~/.local/share/snipflow/logs/snipflow.log` (Linux; respects `$XDG_STATE_HOME`). Override directory with `SNIPFLOW_LOG_DIR`; set `SNIPFLOW_LOG=debug` for verbose command tracing.
 
-Prerequisites: Rust toolchain, Node.js 18+, and `ffmpeg` / `ffprobe` available in `PATH` (Linux also requires WebKitGTK / GTK3 development headers for Tauri).
+## Build from Source
+
+Requires Rust, Node.js 18+, and `ffmpeg` / `ffprobe` in `PATH` (plus WebKitGTK / GTK3 dev headers on Linux).
 
 ```bash
-# Build frontend assets and release binary
 npm --prefix ui install
 npm --prefix ui run build
 cargo build --release
 ```
 
-For local frontend hot-reload development:
+Dev hot-reload:
 
 ```bash
-# Terminal 1: start Vite dev server on http://localhost:5173
 npm --prefix ui run dev
-
-# Terminal 2: run Tauri in dev mode (without bundled custom-protocol assets)
 cargo run --no-default-features
 ```
 
----
-
 ## License
 
-Licensed under the [GNU General Public License v3.0 (GPL-3.0-or-later)](LICENSE).
-
----
+[GNU General Public License v3.0 (GPL-3.0-or-later)](LICENSE).
 
 ## Note
 
-Parts of this project (code and documentation) were written with AI assistance. While core workflows have been tested, edge cases and platform-specific issues may still exist. Please keep backups of important source footage, and feel free to open an issue if you run into any bugs.
+Parts of the code and docs were written with AI assistance. Back up important footage before editing, and open an issue if you hit a bug.

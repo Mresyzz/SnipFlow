@@ -1,6 +1,6 @@
 [package]
 name = "snipflow"
-version = "0.7.9"
+version = "0.8.0"
 edition = "2021"
 authors = ["Mresyzz <dev@snipflow.org>"]
 description = "A desktop and CLI video trimmer with lossless cutting and silence removal, built with Rust, Tauri, and FFmpeg."
@@ -39,26 +39,13 @@ name = "snipflow"
 path = "src/main.rs"
 
 [dependencies]
-# Error handling
 thiserror = "1.0"
-
-# Regular expressions for parsing FFmpeg/FFprobe output
 regex = "1.10"
-
-# Logging
 log = "0.4"
-
-# Serialization
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-
-# Async runtime for non-blocking task offloading
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros"] }
-
-# Tauri v2 Framework
 tauri = { version = "2.0", features = ["protocol-asset"] }
-
-# Native platform file dialogs
 rfd = "0.15"
 
 [build-dependencies]

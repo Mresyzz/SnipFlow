@@ -32,5 +32,7 @@ pub use crate::core::silence::{
     detect_silence, detect_silence_track, detect_silence_track_with_duration,
     parse_silencedetect_logs, parse_volumedetect_output, probe_audio_volume, AudioVolumeProfile,
 };
-pub use crate::core::waveform::generate_waveform_peaks;
+pub use crate::core::waveform::{
+    compute_waveform_peaks_from_pcm_s16le, generate_waveform_peaks,
+};
 pub use crate::error::{Result, SnipFlowError};

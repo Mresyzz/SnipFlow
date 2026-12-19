@@ -48,7 +48,6 @@ fn store() -> &'static Mutex<LogStore> {
     LOG_STORE.get_or_init(|| Mutex::new(LogStore::new()))
 }
 
-/// Converts a `SystemTime` into an ISO-8601-like UTC timestamp string (`YYYY-MM-DD HH:MM:SS.mmmZ`).
 pub fn format_utc_timestamp(time: SystemTime) -> String {
     let dur = time.duration_since(UNIX_EPOCH).unwrap_or_default();
     let total_secs = dur.as_secs() as i64;
@@ -75,7 +74,6 @@ pub fn format_utc_timestamp(time: SystemTime) -> String {
     format!("{year:04}-{m:02}-{d:02} {hour:02}:{minute:02}:{second:02}.{millis:03}Z")
 }
 
-/// Resolves the platform-specific persistent log file path (`snipflow.log`).
 pub fn resolve_log_file_path() -> PathBuf {
     if let Ok(custom_dir) = std::env::var("SNIPFLOW_LOG_DIR") {
         let trimmed = custom_dir.trim();
@@ -196,7 +194,6 @@ fn parse_standard_log_line(line: &str) -> Option<(String, String, String, String
     Some((timestamp.to_string(), level, target, message))
 }
 
-/// Parses formatted log lines (including multiline continuations) into bounded `LogEntry` items.
 pub fn parse_log_entries_from_str(content: &str, max_entries: usize) -> Vec<LogEntry> {
     if max_entries == 0 {
         return Vec::new();
@@ -304,7 +301,6 @@ impl Log for SnipFlowLogger {
     fn flush(&self) {}
 }
 
-/// Initializes global logging (in-memory ring buffer + rotating file sink) and panic capture.
 pub fn init_logging() {
     let log_path = resolve_log_file_path();
     if let Some(parent) = log_path.parent() {
@@ -352,7 +348,6 @@ pub fn init_logging() {
     });
 }
 
-/// Appends a single log entry to both the in-memory ring buffer and the persistent log file.
 pub fn record_log(level: &str, target: &str, message: &str) {
     let norm_level = normalize_level(level);
     let clean_target = target.trim();
@@ -392,7 +387,6 @@ pub fn record_log(level: &str, target: &str, message: &str) {
     }
 }
 
-/// Returns the current log file path and buffered entries.
 pub fn get_logs_snapshot() -> LogsSnapshot {
     let log_path = resolve_log_file_path();
     let guard = store().lock().unwrap_or_else(|e| e.into_inner());
@@ -402,7 +396,6 @@ pub fn get_logs_snapshot() -> LogsSnapshot {
     }
 }
 
-/// Clears buffered log entries and truncates the active log file.
 pub fn clear_logs() -> std::io::Result<()> {
     let log_path = resolve_log_file_path();
     let backup_path = rotated_backup_path(&log_path);

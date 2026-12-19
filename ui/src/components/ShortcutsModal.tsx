@@ -27,6 +27,8 @@ const SHORTCUT_GROUPS: ShortcutGroup[] = [
       { keys: ["←", "→"], labelKey: "shortcuts.item.stepFrame" },
       { keys: ["Shift", "← / →"], labelKey: "shortcuts.item.jumpKeyframe" },
       { keys: ["S"], labelKey: "shortcuts.item.skipSilence" },
+      { keys: ["R"], labelKey: "shortcuts.item.loopSelection" },
+      { keys: ["M"], labelKey: "shortcuts.item.mute" },
     ],
   },
   {
@@ -36,6 +38,7 @@ const SHORTCUT_GROUPS: ShortcutGroup[] = [
       { keys: ["O"], labelKey: "shortcuts.item.markOut" },
       { keys: ["X"], labelKey: "shortcuts.item.split" },
       { keys: ["Del", "⌫"], labelKey: "shortcuts.item.removeClip" },
+      { keys: ["[", "]"], labelKey: "shortcuts.item.jumpClip" },
       { keys: ["H"], labelKey: "shortcuts.item.nextHighlight" },
       { keys: ["+", "-"], labelKey: "shortcuts.item.zoom" },
       { keys: ["Ctrl+Z", "Ctrl+Y"], labelKey: "shortcuts.item.undoRedo" },
@@ -137,7 +140,7 @@ export const ShortcutsModal: React.FC<ShortcutsModalProps> = ({ isOpen, onClose 
         </div>
 
         <div className="px-4 py-2.5 border-t border-white/[0.07] bg-[#16171b] flex items-center justify-between text-[11px] text-[#6e7485]">
-          <span className="font-mono">SnipFlow v0.7.9</span>
+          <span className="font-mono">SnipFlow v0.8.0</span>
           <span>{t("shortcuts.footerHint")}</span>
         </div>
       </div>

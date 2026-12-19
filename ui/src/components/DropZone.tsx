@@ -1,15 +1,13 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Loader2, FolderOpen, Film } from "lucide-react";
 import { useI18n } from "../i18n";
+import { invokeTauri, isTauriRuntime } from "../utils/tauri";
 
 interface DropZoneProps {
   onFileSelected: (filePath: string, fileBlobUrl?: string) => void;
   isLoading: boolean;
   onDialogError?: (message: string) => void;
 }
-
-const isTauriRuntime = () =>
-  typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
 export const DropZone: React.FC<DropZoneProps> = ({
   onFileSelected,
@@ -54,8 +52,7 @@ export const DropZone: React.FC<DropZoneProps> = ({
 
     if (isTauri) {
       try {
-        const { invoke } = await import("@tauri-apps/api/core");
-        const selected = await invoke<string | null>("select_video_file_cmd");
+        const selected = await invokeTauri<string | null>("select_video_file_cmd");
         if (selected) {
           onFileSelected(selected);
         }
@@ -111,7 +108,6 @@ export const DropZone: React.FC<DropZoneProps> = ({
       onDrop={handleDrop}
       className="relative flex-1 w-full h-full flex flex-col items-center justify-center bg-[#0f1012] select-none overflow-hidden"
     >
-      {/* Full-workspace drop feedback frame */}
       <div
         aria-hidden="true"
         className={`pointer-events-none absolute inset-4 rounded-xl border transition-[border-color,background-color] duration-150 ${
@@ -143,7 +139,11 @@ export const DropZone: React.FC<DropZoneProps> = ({
           </div>
         </div>
       ) : (
-        <div className="relative z-10 flex flex-col items-center text-center max-w-md px-6">
+        <div
+          className={`relative z-10 flex flex-col items-center text-center max-w-md w-full mx-4 px-9 py-8 rounded-2xl border bg-[#14151a]/75 shadow-[0_16px_48px_rgba(0,0,0,0.35)] transition-colors duration-150 ${
+            isDragOver ? "border-amber-400/45" : "border-white/[0.06]"
+          }`}
+        >
           <div
             className={`w-12 h-12 rounded-xl flex items-center justify-center mb-5 border transition-[background-color,border-color,color] duration-150 ${
               isDragOver

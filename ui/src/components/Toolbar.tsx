@@ -13,6 +13,7 @@ import {
   SlidersHorizontal,
 } from "lucide-react";
 import { AudioStreamInfo } from "../types";
+import { findNearestKeyframe } from "../hooks/useMagneticSnap";
 import { useI18n } from "../i18n";
 
 interface ToolbarProps {
@@ -86,39 +87,40 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   onBuildHighlightReel,
 }) => {
   const { t } = useI18n();
+  const formatTrackLabel = (track: AudioStreamInfo) => {
+    if (track.title) return track.title;
+    const base = t("toolbar.trackFallback", { num: track.track_index + 1 });
+    return track.language
+      ? `${base} · ${track.language.toUpperCase()} (${track.channels}ch)`
+      : `${base} (${track.channels}ch)`;
+  };
   const selectionDuration =
     inPoint !== null && outPoint !== null ? Math.max(0, outPoint - inPoint) : null;
 
-  let nearestKf: number | null = null;
+  const nearestKf =
+    inPoint !== null ? findNearestKeyframe(inPoint, keyframes) : null;
   let driftMs: number | null = null;
   let isKeyframeAligned = false;
 
-  if (inPoint !== null && keyframes.length > 0) {
-    let minDiff = Infinity;
-    for (const kf of keyframes) {
-      const diff = Math.abs(kf - inPoint);
-      if (diff < minDiff) {
-        minDiff = diff;
-        nearestKf = kf;
-      }
-    }
-    if (nearestKf !== null) {
-      driftMs = (inPoint - nearestKf) * 1000.0;
-      isKeyframeAligned = Math.abs(driftMs) < 18.0;
-    }
+  if (inPoint !== null && nearestKf !== null) {
+    driftMs = (inPoint - nearestKf) * 1000.0;
+    isKeyframeAligned = Math.abs(driftMs) < 18.0;
   }
 
   const formatSec = (s: number | null) => (s !== null ? `${s.toFixed(2)}s` : "--");
   const formattedDrift =
     driftMs !== null ? `${driftMs > 0 ? "+" : ""}${driftMs.toFixed(0)}ms` : "";
+  const sliderPct = Math.max(0, Math.min(100, ((noiseDb - -50) / 35) * 100));
 
   return (
     <div className="min-h-9 px-2 py-1 bg-[#16171b] border-b border-white/[0.07] flex flex-wrap items-center justify-between gap-x-1.5 gap-y-1.5 text-xs select-none">
-      {/* Left Group: History, Split, Snap, In/Out & I-Frame Alignment */}
       <div className="flex items-center gap-1">
         <button
           type="button"
-          onClick={onUndo}
+          onClick={(e) => {
+            if (e.detail > 0) e.currentTarget.blur();
+            onUndo();
+          }}
           disabled={undoCount === 0}
           aria-label={t("toolbar.undoAria")}
           title={`${t("toolbar.undoTitle")}${undoCount > 0 ? ` · ${undoCount}` : ""}`}
@@ -128,7 +130,10 @@ export const Toolbar: React.FC<ToolbarProps> = ({
         </button>
         <button
           type="button"
-          onClick={onRedo}
+          onClick={(e) => {
+            if (e.detail > 0) e.currentTarget.blur();
+            onRedo();
+          }}
           disabled={redoCount === 0}
           aria-label={t("toolbar.redoAria")}
           title={`${t("toolbar.redoTitle")}${redoCount > 0 ? ` · ${redoCount}` : ""}`}
@@ -141,7 +146,10 @@ export const Toolbar: React.FC<ToolbarProps> = ({
 
         <button
           type="button"
-          onClick={onSliceAtPlayhead}
+          onClick={(e) => {
+            if (e.detail > 0) e.currentTarget.blur();
+            onSliceAtPlayhead();
+          }}
           className="inline-flex items-center gap-1 px-1.5 py-1 rounded-md text-[#d8dce6] hover:text-white hover:bg-[#262932] whitespace-nowrap active:scale-[0.97] transition-[transform,color,background-color] duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-400/70 cursor-pointer"
           title={t("toolbar.splitTitle")}
         >
@@ -151,7 +159,10 @@ export const Toolbar: React.FC<ToolbarProps> = ({
 
         <button
           type="button"
-          onClick={onToggleMagneticSnap}
+          onClick={(e) => {
+            if (e.detail > 0) e.currentTarget.blur();
+            onToggleMagneticSnap();
+          }}
           aria-pressed={isMagneticSnapEnabled}
           className={`inline-flex items-center gap-1 px-1.5 py-1 rounded-md border whitespace-nowrap active:scale-[0.97] transition-[transform,background-color,border-color,color] duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-sky-400/70 cursor-pointer ${
             isMagneticSnapEnabled
@@ -168,7 +179,10 @@ export const Toolbar: React.FC<ToolbarProps> = ({
 
         <button
           type="button"
-          onClick={onMarkIn}
+          onClick={(e) => {
+            if (e.detail > 0) e.currentTarget.blur();
+            onMarkIn();
+          }}
           className="inline-flex items-center gap-1 px-1.5 py-1 rounded-md bg-[#1e2026] hover:bg-[#262932] border border-white/[0.07] font-mono text-[11px] tabular-nums whitespace-nowrap active:scale-[0.97] transition-[transform,background-color] duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-400/70 cursor-pointer"
           title={t("toolbar.inTitle")}
         >
@@ -178,7 +192,10 @@ export const Toolbar: React.FC<ToolbarProps> = ({
 
         <button
           type="button"
-          onClick={onMarkOut}
+          onClick={(e) => {
+            if (e.detail > 0) e.currentTarget.blur();
+            onMarkOut();
+          }}
           className="inline-flex items-center gap-1 px-1.5 py-1 rounded-md bg-[#1e2026] hover:bg-[#262932] border border-white/[0.07] font-mono text-[11px] tabular-nums whitespace-nowrap active:scale-[0.97] transition-[transform,background-color] duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-400/70 cursor-pointer"
           title={t("toolbar.outTitle")}
         >
@@ -187,7 +204,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
         </button>
 
         {selectionDuration !== null && (
-          <span className="text-[11px] text-[#6e7485] font-mono tabular-nums whitespace-nowrap">
+          <span className="text-[11px] text-[#a1a6b4] font-mono tabular-nums whitespace-nowrap px-1.5 py-0.5 rounded bg-white/[0.04]">
             {selectionDuration.toFixed(2)}s
           </span>
         )}
@@ -195,7 +212,10 @@ export const Toolbar: React.FC<ToolbarProps> = ({
         {inPoint !== null && keyframes.length > 0 && driftMs !== null && (
           <button
             type="button"
-            onClick={onSnapInToKeyframe}
+            onClick={(e) => {
+              if (e.detail > 0) e.currentTarget.blur();
+              onSnapInToKeyframe();
+            }}
             className={`inline-flex items-center gap-1 px-1.5 py-1 rounded-md font-mono text-[10px] border whitespace-nowrap active:scale-[0.97] transition-[transform,background-color,border-color,color] duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-400/70 cursor-pointer ${
               isKeyframeAligned
                 ? "bg-emerald-500/10 border-emerald-500/25 text-emerald-300"
@@ -221,7 +241,6 @@ export const Toolbar: React.FC<ToolbarProps> = ({
         )}
       </div>
 
-      {/* Center Group: Audio Track, Silence Controls & Highlights */}
       <div className="flex items-center gap-1.5 flex-wrap">
         {audioTracks.length > 1 && (
           <div className="inline-flex items-center gap-1 bg-[#1e2026] px-1.5 py-1 rounded-md border border-white/[0.07] text-[11px] text-[#d8dce6]">
@@ -232,12 +251,15 @@ export const Toolbar: React.FC<ToolbarProps> = ({
               aria-label={t("toolbar.audioTrackAria")}
               title={t("toolbar.audioTrackTitle")}
               value={selectedTrackIndex}
-              onChange={(e) => onSelectTrack(Number(e.target.value))}
-              className="bg-transparent text-[#eceef2] text-[11px] focus:outline-none cursor-pointer max-w-[84px]"
+              onChange={(e) => {
+                onSelectTrack(Number(e.target.value));
+                e.currentTarget.blur();
+              }}
+              className="bg-transparent text-[#eceef2] text-[11px] focus:outline-none cursor-pointer max-w-[120px]"
             >
               {audioTracks.map((track) => (
                 <option key={track.track_index} value={track.track_index} className="bg-[#1e2026]">
-                  {track.title ? track.title : t("toolbar.trackFallback", { num: track.track_index + 1 })}
+                  {formatTrackLabel(track)}
                 </option>
               ))}
             </select>
@@ -255,6 +277,8 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             step="1"
             value={noiseDb}
             onChange={(e) => onNoiseDbChange(Number(e.target.value))}
+            onPointerUp={(e) => e.currentTarget.blur()}
+            style={{ ["--slider-pct" as string]: `${sliderPct}%` }}
             aria-label={t("toolbar.silenceThresholdAria")}
             title={t("toolbar.silenceThresholdTitle", { db: noiseDb })}
             className="nle-slider w-14"
@@ -268,7 +292,10 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             name="minSilenceDuration"
             aria-label={t("toolbar.minSilenceAria")}
             value={minSilenceDuration}
-            onChange={(e) => onMinSilenceDurationChange(Number(e.target.value))}
+            onChange={(e) => {
+              onMinSilenceDurationChange(Number(e.target.value));
+              e.currentTarget.blur();
+            }}
             className="bg-[#1e2026] hover:bg-[#262932] text-[#d8dce6] border border-white/[0.07] rounded-md px-1 py-1 text-[11px] font-mono focus:outline-none focus-visible:ring-1 focus-visible:ring-amber-400/70 transition-colors duration-150 cursor-pointer"
             title={t("toolbar.minSilenceTitle")}
           >
@@ -280,7 +307,10 @@ export const Toolbar: React.FC<ToolbarProps> = ({
 
           <button
             type="button"
-            onClick={onAutoCalibrateNoiseFloor}
+            onClick={(e) => {
+              if (e.detail > 0) e.currentTarget.blur();
+              onAutoCalibrateNoiseFloor();
+            }}
             disabled={isCalibrating}
             className="inline-flex items-center gap-1 px-1.5 py-1 rounded-md bg-[#1e2026] hover:bg-[#262932] text-[#d8dce6] border border-white/[0.07] text-[11px] whitespace-nowrap disabled:opacity-40 active:scale-[0.97] transition-[transform,background-color] duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-400/70 cursor-pointer"
             title={t("toolbar.autoTitle")}
@@ -293,7 +323,10 @@ export const Toolbar: React.FC<ToolbarProps> = ({
 
           <button
             type="button"
-            onClick={onStripSilence}
+            onClick={(e) => {
+              if (e.detail > 0) e.currentTarget.blur();
+              onStripSilence();
+            }}
             className="inline-flex items-center gap-1 px-1.5 py-1 rounded-md bg-[#1e2026] hover:bg-[#262932] text-[#eceef2] border border-white/[0.07] text-[11px] whitespace-nowrap active:scale-[0.97] transition-[transform,background-color] duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-400/70 cursor-pointer"
             title={t("toolbar.stripTitle")}
           >
@@ -309,7 +342,10 @@ export const Toolbar: React.FC<ToolbarProps> = ({
           <div className="inline-flex items-center gap-1 pl-1 border-l border-white/[0.08]">
             <button
               type="button"
-              onClick={onNextHighlight}
+              onClick={(e) => {
+                if (e.detail > 0) e.currentTarget.blur();
+                onNextHighlight();
+              }}
               className="inline-flex items-center gap-1 px-1.5 py-1 rounded-md hover:bg-[#262932] text-[#d8dce6] text-[11px] whitespace-nowrap active:scale-[0.97] transition-[transform,background-color] duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-400/70 cursor-pointer"
               title={t("toolbar.nextHighlightTitle")}
             >
@@ -318,7 +354,10 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             </button>
             <button
               type="button"
-              onClick={onBuildHighlightReel}
+              onClick={(e) => {
+                if (e.detail > 0) e.currentTarget.blur();
+                onBuildHighlightReel();
+              }}
               className="inline-flex items-center gap-1 px-1.5 py-1 rounded-md bg-orange-500/15 hover:bg-orange-500/25 border border-orange-400/30 text-orange-300 font-medium text-[11px] whitespace-nowrap active:scale-[0.97] transition-[transform,background-color] duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-orange-400/70 cursor-pointer"
               title={t("toolbar.reelTitle")}
             >
@@ -329,7 +368,6 @@ export const Toolbar: React.FC<ToolbarProps> = ({
         )}
       </div>
 
-      {/* Right Group: Duration Summary & Timeline Zoom */}
       <div className="flex items-center gap-1.5">
         <div className="flex items-center gap-1.5 text-[11px] whitespace-nowrap">
           <span className="text-[#6e7485]">
@@ -352,7 +390,10 @@ export const Toolbar: React.FC<ToolbarProps> = ({
         <div className="flex items-center gap-0.5">
           <button
             type="button"
-            onClick={onZoomOut}
+            onClick={(e) => {
+              if (e.detail > 0) e.currentTarget.blur();
+              onZoomOut();
+            }}
             disabled={zoomLevel <= 1}
             aria-label={t("toolbar.zoomOutAria")}
             className="p-1 rounded-md text-[#a1a6b4] hover:text-[#eceef2] hover:bg-[#262932] disabled:opacity-30 active:scale-[0.95] transition-[transform,color,background-color] duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-400/70 cursor-pointer disabled:cursor-default"
@@ -365,7 +406,10 @@ export const Toolbar: React.FC<ToolbarProps> = ({
           </span>
           <button
             type="button"
-            onClick={onZoomIn}
+            onClick={(e) => {
+              if (e.detail > 0) e.currentTarget.blur();
+              onZoomIn();
+            }}
             disabled={zoomLevel >= 16}
             aria-label={t("toolbar.zoomInAria")}
             className="p-1 rounded-md text-[#a1a6b4] hover:text-[#eceef2] hover:bg-[#262932] disabled:opacity-30 active:scale-[0.95] transition-[transform,color,background-color] duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-400/70 cursor-pointer disabled:cursor-default"

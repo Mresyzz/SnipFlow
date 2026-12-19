@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import { LogEntry } from "../types";
 import { useI18n } from "../i18n";
+import { copyTextToClipboard } from "../utils/clipboard";
 
 interface LogsModalProps {
   isOpen: boolean;
@@ -148,30 +149,8 @@ export const LogsModal: React.FC<LogsModalProps> = ({
     const text = filteredEntries
       .map((e) => `[${e.timestamp}] [${e.level}] [${e.target}] ${e.message}`)
       .join("\n");
-    if (!text) return;
-
-    try {
-      await navigator.clipboard.writeText(text);
+    if (await copyTextToClipboard(text)) {
       markCopied();
-      return;
-    } catch {
-      // Fallback for restricted clipboard contexts
-    }
-
-    try {
-      const ta = document.createElement("textarea");
-      ta.value = text;
-      ta.setAttribute("readonly", "");
-      ta.style.cssText = "position:fixed;opacity:0;pointer-events:none;";
-      document.body.appendChild(ta);
-      ta.select();
-      const ok = document.execCommand("copy");
-      document.body.removeChild(ta);
-      if (ok) {
-        markCopied();
-      }
-    } catch {
-      // Clipboard unavailable
     }
   };
 
@@ -196,7 +175,6 @@ export const LogsModal: React.FC<LogsModalProps> = ({
         aria-labelledby="logs-modal-title"
         className="modal-panel w-full max-w-3xl bg-[#1e2026] border border-white/[0.1] rounded-xl shadow-[0_24px_60px_rgba(0,0,0,0.65)] overflow-hidden flex flex-col max-h-[84vh]"
       >
-        {/* Header */}
         <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b border-white/[0.07]">
           <div className="flex items-center gap-2">
             <ScrollText className="w-4 h-4 text-[#a1a6b4]" />
@@ -269,7 +247,6 @@ export const LogsModal: React.FC<LogsModalProps> = ({
           </div>
         </div>
 
-        {/* Search Bar */}
         <div className="px-4 py-1.5 bg-[#16171b] border-b border-white/[0.06] flex items-center gap-2 shrink-0">
           <Search className="w-3.5 h-3.5 text-[#6e7485] shrink-0" />
           <input
@@ -294,7 +271,6 @@ export const LogsModal: React.FC<LogsModalProps> = ({
           )}
         </div>
 
-        {/* Log Content */}
         <div
           ref={listRef}
           className="flex-1 min-h-[260px] overflow-y-auto bg-[#0f1012] p-3 font-mono text-[11px] leading-relaxed select-text space-y-1"
@@ -333,7 +309,6 @@ export const LogsModal: React.FC<LogsModalProps> = ({
           )}
         </div>
 
-        {/* Footer */}
         <div className="px-4 py-2.5 border-t border-white/[0.07] bg-[#16171b] flex flex-wrap items-center justify-between gap-2 text-xs">
           <div className="flex items-center gap-2 min-w-0 flex-1">
             <span className="text-[11px] text-[#6e7485] shrink-0">{t("logs.logFile")}:</span>

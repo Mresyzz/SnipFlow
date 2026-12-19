@@ -7,7 +7,6 @@ use crate::error::{Result, SnipFlowError};
 
 static TEMP_DIR_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// RAII guard that removes a temporary scratch workspace on scope exit.
 struct TempDirGuard(PathBuf);
 
 impl TempDirGuard {
@@ -34,6 +33,89 @@ impl Drop for TempDirGuard {
     }
 }
 
+fn run_parallel_jobs<T, F>(jobs: &[T], worker_fn: F) -> Result<()>
+where
+    T: Sync,
+    F: Fn(&T) -> Result<()> + Sync,
+{
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    if jobs.is_empty() {
+        return Ok(());
+    }
+    if jobs.len() == 1 {
+        return worker_fn(&jobs[0]);
+    }
+
+    let max_workers = std::thread::available_parallelism()
+        .map(|n| (n.get() / 2).clamp(1, 4))
+        .unwrap_or(2)
+        .min(jobs.len());
+
+    let next_idx = AtomicUsize::new(0);
+    let cancelled = AtomicBool::new(false);
+    let first_err: Mutex<Option<SnipFlowError>> = Mutex::new(None);
+
+    std::thread::scope(|s| {
+        for _ in 0..max_workers {
+            s.spawn(|| {
+                while !cancelled.load(Ordering::Relaxed) {
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if idx >= jobs.len() {
+                        break;
+                    }
+                    if let Err(err) = worker_fn(&jobs[idx]) {
+                        cancelled.store(true, Ordering::Relaxed);
+                        let mut guard = first_err.lock().unwrap_or_else(|e| e.into_inner());
+                        if guard.is_none() {
+                            *guard = Some(err);
+                        }
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    if let Some(err) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn export_single_segment_with_mode(
+    video_path: &Path,
+    start: f64,
+    end: f64,
+    output_path: &Path,
+    mode: CutMode,
+    cached_keyframes: &[f64],
+    meta: CutMediaMeta<'_>,
+) -> Result<()> {
+    match mode {
+        CutMode::StreamCopy => execute_single_cut_with_meta(
+            video_path,
+            start,
+            end,
+            output_path,
+            false,
+            CutMediaMeta::default(),
+        ),
+        CutMode::SmartCopy => execute_hybrid_smart_cut_with_meta(
+            video_path,
+            start,
+            end,
+            output_path,
+            cached_keyframes,
+            meta,
+        ),
+        CutMode::ExactFrame => {
+            execute_single_cut_with_meta(video_path, start, end, output_path, true, meta)
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CutMode {
     #[serde(rename = "stream_copy")]
@@ -50,7 +132,6 @@ impl Default for CutMode {
     }
 }
 
-/// Checks if output path points to the exact same file as input path to prevent source truncation.
 fn ensure_distinct_paths(video_path: &Path, output_path: &Path) -> Result<()> {
     if video_path == output_path {
         return Err(SnipFlowError::ParseError(
@@ -76,7 +157,6 @@ fn ensure_distinct_paths(video_path: &Path, output_path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Resolves a potentially relative path against the process current working directory.
 fn resolve_abs_path(path: &Path) -> PathBuf {
     if path.is_absolute() {
         path.to_path_buf()
@@ -87,7 +167,6 @@ fn resolve_abs_path(path: &Path) -> PathBuf {
     }
 }
 
-/// Returns `path` if it does not exist, or `<stem>_2.<ext>`, `<stem>_3.<ext>`, etc.
 pub fn unique_output_path(path: &Path) -> PathBuf {
     if !path.exists() {
         return path.to_path_buf();
@@ -132,7 +211,6 @@ fn output_ext_lower(path: &Path) -> String {
         .unwrap_or_else(|| "mp4".to_string())
 }
 
-/// Checks whether the target container extension belongs to the MP4/MOV family supporting `+faststart`.
 fn is_mp4_family_container(path: &Path) -> bool {
     matches!(output_ext_lower(path).as_str(), "mp4" | "mov" | "m4v")
 }
@@ -196,7 +274,6 @@ fn is_m4a_audio_copy_compatible(codec: Option<&str>) -> bool {
     }
 }
 
-/// Finds the first keyframe strictly after `start_sec` (beyond 1 frame margin) and before `end_sec`.
 pub fn find_next_gop_boundary(keyframes: &[f64], start_sec: f64, end_sec: f64) -> Option<f64> {
     let min_head = start_sec + 0.025;
     let max_head = end_sec - 0.100;
@@ -210,7 +287,6 @@ pub fn find_next_gop_boundary(keyframes: &[f64], start_sec: f64, end_sec: f64) -
         .find(|&kf| kf >= min_head && kf <= max_head)
 }
 
-/// Executes a single-pass stream copy or exact re-encode segment export with container-aware codecs.
 fn execute_single_cut_with_meta(
     video_path: &Path,
     start: f64,
@@ -302,8 +378,7 @@ fn execute_single_cut_with_meta(
     Ok(())
 }
 
-/// Executes GOP smart cutting for H.264 streams (outside WebM) and falls back to stream copy
-/// for non-H.264 codecs where libx264 head concatenation would mismatch the stream codec.
+// Smart-GOP head re-encode is H.264-only (outside WebM); fall back to stream copy otherwise.
 fn execute_hybrid_smart_cut_with_meta(
     video_path: &Path,
     start: f64,
@@ -369,7 +444,7 @@ fn execute_hybrid_smart_cut_with_meta(
     let copy_subs = supports_subtitle_copy(&abs_output_path);
 
     let step_result = (|| -> Result<()> {
-        // 1. Micro-render the partial leading GOP [start -> next_kf]
+        // Re-encode boundary head only [start -> next_kf], then stream-copy the body
         execute_single_cut_with_meta(
             video_path,
             start,
@@ -379,7 +454,6 @@ fn execute_hybrid_smart_cut_with_meta(
             meta,
         )?;
 
-        // 2. Stream copy the remaining body [next_kf -> end]
         execute_single_cut_with_meta(
             video_path,
             next_kf,
@@ -389,7 +463,6 @@ fn execute_hybrid_smart_cut_with_meta(
             meta,
         )?;
 
-        // 3. Stitch head and body via concat demuxer
         let concat_list = format!("file '{head_name}'\nfile '{body_name}'\n");
         std::fs::write(&concat_list_path, concat_list)?;
 
@@ -440,7 +513,6 @@ fn execute_hybrid_smart_cut_with_meta(
     Ok(())
 }
 
-/// Executes a media stream cut with StreamCopy, SmartCopy, or ExactFrame.
 pub fn lossless_cut_with_mode(
     video_path: &Path,
     start: f64,
@@ -496,7 +568,6 @@ pub fn lossless_cut_with_mode(
     }
 }
 
-/// Exports a segment using stream copy without re-encoding.
 pub fn lossless_cut(
     video_path: &Path,
     start: f64,
@@ -506,13 +577,10 @@ pub fn lossless_cut(
     lossless_cut_with_mode(video_path, start, end, output_path, CutMode::StreamCopy)
 }
 
-/// Computes active segments by inverting silence intervals over total duration.
 pub fn invert_silence(silence_intervals: &[(f64, f64)], total_duration: f64) -> Vec<(f64, f64)> {
     invert_silence_with_padding(silence_intervals, total_duration, 0.0)
 }
 
-/// Computes active speech spans while retaining natural breath padding (`padding_sec`) and
-/// filtering out micro-noise pops and breath spikes shorter than `min_clip_duration_sec`.
 pub fn invert_silence_with_padding_and_filter(
     silence_intervals: &[(f64, f64)],
     total_duration: f64,
@@ -537,7 +605,6 @@ pub fn invert_silence_with_padding_and_filter(
         };
 
         if eff_end <= eff_start {
-            // Pause is narrower than 2 * padding_sec; bridge speech seamlessly
             continue;
         }
 
@@ -561,8 +628,6 @@ pub fn invert_silence_with_padding_and_filter(
         .collect()
 }
 
-/// Computes active speech spans while retaining a natural breath padding (`padding_sec`) around
-/// vocal boundaries to prevent abrupt consonant clipping.
 pub fn invert_silence_with_padding(
     silence_intervals: &[(f64, f64)],
     total_duration: f64,
@@ -571,7 +636,6 @@ pub fn invert_silence_with_padding(
     invert_silence_with_padding_and_filter(silence_intervals, total_duration, padding_sec, 0.0)
 }
 
-/// Merges multiple time intervals from source media into a single continuous file with specified cut mode.
 pub fn seamless_merge_with_mode(
     video_path: &Path,
     segments: &[(f64, f64)],
@@ -616,8 +680,8 @@ pub fn seamless_merge_with_mode(
         .to_string_lossy();
     let ext_str = if extension.is_empty() { "mp4" } else { &extension };
 
-    let mut tmp_clips = Vec::new();
-    let mut concat_entries = Vec::new();
+    let mut jobs: Vec<(f64, f64, PathBuf)> = Vec::new();
+    let mut concat_entries: Vec<String> = Vec::new();
 
     for (idx, &(s, e)) in segments.iter().enumerate() {
         if e <= s {
@@ -625,40 +689,25 @@ pub fn seamless_merge_with_mode(
         }
         let clip_file_name = format!("chunk_{:03}.{}", idx, ext_str);
         let clip_path = tmp_dir.join(&clip_file_name);
-
-        let cut_res = match mode {
-            CutMode::StreamCopy => {
-                execute_single_cut_with_meta(video_path, s, e, &clip_path, false, CutMediaMeta::default())
-            }
-            CutMode::SmartCopy => execute_hybrid_smart_cut_with_meta(
-                video_path,
-                s,
-                e,
-                &clip_path,
-                &cached_keyframes,
-                meta,
-            ),
-            CutMode::ExactFrame => execute_single_cut_with_meta(
-                video_path,
-                s,
-                e,
-                &clip_path,
-                true,
-                meta,
-            ),
-        };
-
-        if let Err(err) = cut_res {
-            return Err(err);
-        }
-
-        tmp_clips.push(clip_path);
+        jobs.push((s, e, clip_path));
         concat_entries.push(format!("file '{clip_file_name}'"));
     }
 
-    if tmp_clips.is_empty() {
+    if jobs.is_empty() {
         return Err(SnipFlowError::InvalidTimeRange { start: 0.0, end: 0.0 });
     }
+
+    run_parallel_jobs(&jobs, |&(s, e, ref clip_path)| {
+        export_single_segment_with_mode(
+            video_path,
+            s,
+            e,
+            clip_path,
+            mode,
+            &cached_keyframes,
+            meta,
+        )
+    })?;
 
     let concat_list_path = tmp_dir.join("concat_list.txt");
     std::fs::write(&concat_list_path, concat_entries.join("\n"))?;
@@ -700,7 +749,6 @@ pub fn seamless_merge_with_mode(
     Ok(())
 }
 
-/// Merges multiple time intervals from source media into a single continuous file with zero re-encoding.
 pub fn seamless_merge(
     video_path: &Path,
     segments: &[(f64, f64)],
@@ -709,7 +757,6 @@ pub fn seamless_merge(
     seamless_merge_with_mode(video_path, segments, output_path, CutMode::StreamCopy)
 }
 
-/// Extracts a single full-resolution video frame at `timestamp_sec` to an image file (PNG or JPEG).
 pub fn extract_frame_snapshot(
     video_path: &Path,
     timestamp_sec: f64,
@@ -753,8 +800,6 @@ pub fn extract_frame_snapshot(
     Ok(())
 }
 
-/// Exports multiple distinct time intervals from source media into separate files in target directory.
-/// Pre-extracts keyframe metadata once when using SmartCopy to avoid redundant ffprobe invocations.
 pub fn batch_export_segments_with_mode(
     video_path: &Path,
     segments: &[(f64, f64)],
@@ -785,51 +830,42 @@ pub fn batch_export_segments_with_mode(
     };
     let meta = CutMediaMeta::from_validation(validation.as_ref());
 
-    let mut created_paths = Vec::with_capacity(segments.len());
-
-    for (idx, &(start, end)) in segments.iter().enumerate() {
+    let mut reserved = std::collections::HashSet::with_capacity(segments.len());
+    let mut jobs: Vec<(f64, f64, PathBuf)> = Vec::with_capacity(segments.len());
+    for &(start, end) in segments {
         if end <= start {
             continue;
         }
-
-        let clip_filename = format!("{}_{:03}.{}", prefix, idx + 1, container_ext);
-        let clip_path = output_dir.join(clip_filename);
-
-        match mode {
-            CutMode::StreamCopy => execute_single_cut_with_meta(
-                video_path,
-                start,
-                end,
-                &clip_path,
-                false,
-                CutMediaMeta::default(),
-            )?,
-            CutMode::SmartCopy => execute_hybrid_smart_cut_with_meta(
-                video_path,
-                start,
-                end,
-                &clip_path,
-                &cached_keyframes,
-                meta,
-            )?,
-            CutMode::ExactFrame => execute_single_cut_with_meta(
-                video_path,
-                start,
-                end,
-                &clip_path,
-                true,
-                meta,
-            )?,
+        let clip_no = jobs.len() + 1;
+        let raw_path = output_dir.join(format!("{}_{:03}.{}", prefix, clip_no, container_ext));
+        let mut candidate = unique_output_path(&raw_path);
+        let mut bump = 2usize;
+        while reserved.contains(&candidate) {
+            candidate = output_dir.join(format!(
+                "{}_{:03}_{}.{}",
+                prefix, clip_no, bump, container_ext
+            ));
+            bump += 1;
         }
-
-        created_paths.push(clip_path);
+        reserved.insert(candidate.clone());
+        jobs.push((start, end, candidate));
     }
 
-    Ok(created_paths)
+    run_parallel_jobs(&jobs, |&(start, end, ref clip_path)| {
+        export_single_segment_with_mode(
+            video_path,
+            start,
+            end,
+            clip_path,
+            mode,
+            &cached_keyframes,
+            meta,
+        )
+    })?;
+
+    Ok(jobs.into_iter().map(|(_, _, path)| path).collect())
 }
 
-/// Extracts audio stream from video file with optional time range and track selection.
-/// Copies the audio stream for compatible containers or transcodes for .mp3/.wav.
 pub fn extract_audio_stream(
     video_path: &Path,
     start: Option<f64>,

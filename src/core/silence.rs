@@ -1,9 +1,15 @@
 use std::path::Path;
 use std::process::Command;
+use std::sync::OnceLock;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use crate::core::ffmpeg::{find_binary, get_audio_streams, get_duration, run_command};
 use crate::error::{Result, SnipFlowError};
+
+static RE_MEAN_VOLUME: OnceLock<Regex> = OnceLock::new();
+static RE_MAX_VOLUME: OnceLock<Regex> = OnceLock::new();
+static RE_SILENCE_START: OnceLock<Regex> = OnceLock::new();
+static RE_SILENCE_END: OnceLock<Regex> = OnceLock::new();
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AudioVolumeProfile {
@@ -12,12 +18,13 @@ pub struct AudioVolumeProfile {
     pub recommended_silence_db: f64,
 }
 
-/// Parses volumedetect logs from FFmpeg stderr to compute audio profile and recommended noise floor.
 pub fn parse_volumedetect_output(stderr: &str) -> Result<AudioVolumeProfile> {
-    let re_mean = Regex::new(r"mean_volume:\s*(-?[0-9]+(?:\.[0-9]+)?)\s*dB")
-        .map_err(|e| SnipFlowError::ParseError(e.to_string()))?;
-    let re_max = Regex::new(r"max_volume:\s*(-?[0-9]+(?:\.[0-9]+)?)\s*dB")
-        .map_err(|e| SnipFlowError::ParseError(e.to_string()))?;
+    let re_mean = RE_MEAN_VOLUME.get_or_init(|| {
+        Regex::new(r"mean_volume:\s*(-?[0-9]+(?:\.[0-9]+)?)\s*dB").expect("valid mean_volume regex")
+    });
+    let re_max = RE_MAX_VOLUME.get_or_init(|| {
+        Regex::new(r"max_volume:\s*(-?[0-9]+(?:\.[0-9]+)?)\s*dB").expect("valid max_volume regex")
+    });
 
     let mean_db = re_mean
         .captures(stderr)
@@ -44,7 +51,6 @@ pub fn parse_volumedetect_output(stderr: &str) -> Result<AudioVolumeProfile> {
     })
 }
 
-/// Analyzes vocal band volume distribution using 85Hz-7800Hz bandpass + volumedetect filter.
 pub fn probe_audio_volume(
     video_path: &Path,
     track_index: Option<usize>,
@@ -89,8 +95,6 @@ pub fn probe_audio_volume(
     parse_volumedetect_output(&stderr)
 }
 
-/// Detects silent intervals on a specific audio track using an 85Hz-7800Hz bandpass filter.
-/// When `known_duration` is provided, skips redundant ffprobe stream and duration queries.
 pub fn detect_silence_track_with_duration(
     video_path: &Path,
     noise_db: f64,
@@ -109,7 +113,7 @@ pub fn detect_silence_track_with_duration(
         });
     }
 
-    let total_duration = if let Some(d) = known_duration {
+    let total_duration = if let Some(d) = known_duration.filter(|d| d.is_finite() && *d > 0.0) {
         Some(d)
     } else {
         let tracks = get_audio_streams(video_path)?;
@@ -128,7 +132,6 @@ pub fn detect_silence_track_with_duration(
         normalized_db, min_duration
     );
 
-    // Bypass video processing (-vn)
     cmd.args([
         "-nostats",
         "-hide_banner",
@@ -154,8 +157,6 @@ pub fn detect_silence_track_with_duration(
     parse_silencedetect_logs(&stderr, total_duration)
 }
 
-/// Detects silent intervals on a specific audio track using an 85Hz-7800Hz bandpass filter.
-/// The exported audio stream itself is not modified.
 pub fn detect_silence_track(
     video_path: &Path,
     noise_db: f64,
@@ -165,7 +166,6 @@ pub fn detect_silence_track(
     detect_silence_track_with_duration(video_path, noise_db, min_duration, track_index, None)
 }
 
-/// Detects silent intervals on the primary audio track.
 pub fn detect_silence(
     video_path: &Path,
     noise_db: f64,
@@ -174,15 +174,16 @@ pub fn detect_silence(
     detect_silence_track(video_path, noise_db, min_duration, None)
 }
 
-/// Parses silencedetect logs from FFmpeg stderr and pairs intervals.
 pub fn parse_silencedetect_logs(
     stderr: &str,
     fallback_duration: Option<f64>,
 ) -> Result<Vec<(f64, f64)>> {
-    let re_start = Regex::new(r"silence_start:\s*([0-9]+(?:\.[0-9]+)?)")
-        .map_err(|e| SnipFlowError::ParseError(e.to_string()))?;
-    let re_end = Regex::new(r"silence_end:\s*([0-9]+(?:\.[0-9]+)?)")
-        .map_err(|e| SnipFlowError::ParseError(e.to_string()))?;
+    let re_start = RE_SILENCE_START.get_or_init(|| {
+        Regex::new(r"silence_start:\s*([0-9]+(?:\.[0-9]+)?)").expect("valid silence_start regex")
+    });
+    let re_end = RE_SILENCE_END.get_or_init(|| {
+        Regex::new(r"silence_end:\s*([0-9]+(?:\.[0-9]+)?)").expect("valid silence_end regex")
+    });
 
     let mut intervals = Vec::new();
     let mut pending_start: Option<f64> = None;

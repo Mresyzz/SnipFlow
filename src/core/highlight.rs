@@ -1,10 +1,13 @@
 use std::path::Path;
 use std::process::Command;
+use std::sync::OnceLock;
 use regex::Regex;
 use crate::core::ffmpeg::{find_binary, get_audio_streams, run_command};
 use crate::error::{Result, SnipFlowError};
 
-/// Scans audio loudness (EBU R128) and keyframe scene changes concurrently to find highlight timestamps.
+static RE_EBUR128_PEAK: OnceLock<Regex> = OnceLock::new();
+static RE_SHOWINFO_PTS: OnceLock<Regex> = OnceLock::new();
+
 pub fn detect_peak_highlights(
     video_path: &Path,
     peak_threshold_lufs: f64,
@@ -43,8 +46,7 @@ pub fn detect_peak_highlights(
     Ok(merge_and_dedup_peaks(&mut combined_peaks, 3.0))
 }
 
-/// Scans audio stream for momentary loudness spikes while attenuating keyboard click noise (>6kHz)
-/// and desk thumps (<120Hz).
+// Bandpass 120Hz-6kHz suppresses desk thumps and keyboard clicks before EBU R128 scan.
 fn detect_audio_ebur128_peaks(video_path: &Path, peak_threshold_lufs: f64) -> Result<Vec<f64>> {
     let ffmpeg_path = find_binary("ffmpeg")?;
     let mut cmd = Command::new(ffmpeg_path);
@@ -70,7 +72,6 @@ fn detect_audio_ebur128_peaks(video_path: &Path, peak_threshold_lufs: f64) -> Re
     parse_ebur128_peaks(&stderr, peak_threshold_lufs)
 }
 
-/// Scans I-frames only (`-skip_frame nokey`) for visual scene transitions (`scene > threshold`).
 pub fn detect_visual_scene_highlights(video_path: &Path, scene_threshold: f64) -> Result<Vec<f64>> {
     let ffmpeg_path = find_binary("ffmpeg")?;
     let mut cmd = Command::new(ffmpeg_path);
@@ -99,10 +100,10 @@ pub fn detect_visual_scene_highlights(video_path: &Path, scene_threshold: f64) -
     parse_showinfo_scene_peaks(&stderr)
 }
 
-/// Parses EBU R128 momentary loudness records from FFmpeg output.
 pub fn parse_ebur128_peaks(stderr: &str, threshold_lufs: f64) -> Result<Vec<f64>> {
-    let re_record = Regex::new(r"t:\s*([0-9.]+)\s+TARGET:.*M:\s*([-\w.]+)")
-        .map_err(|e| SnipFlowError::ParseError(e.to_string()))?;
+    let re_record = RE_EBUR128_PEAK.get_or_init(|| {
+        Regex::new(r"t:\s*([0-9.]+)\s+TARGET:.*M:\s*([-\w.]+)").expect("valid ebur128 regex")
+    });
 
     let mut peaks = Vec::new();
     let mut last_peak_time: f64 = -10.0;
@@ -124,10 +125,10 @@ pub fn parse_ebur128_peaks(stderr: &str, threshold_lufs: f64) -> Result<Vec<f64>
     Ok(peaks)
 }
 
-/// Parses `showinfo` filter timestamps (`pts_time:12.345`) from FFmpeg stderr.
 pub fn parse_showinfo_scene_peaks(stderr: &str) -> Result<Vec<f64>> {
-    let re_pts = Regex::new(r"pts_time:\s*([0-9]+(?:\.[0-9]+)?)")
-        .map_err(|e| SnipFlowError::ParseError(e.to_string()))?;
+    let re_pts = RE_SHOWINFO_PTS.get_or_init(|| {
+        Regex::new(r"pts_time:\s*([0-9]+(?:\.[0-9]+)?)").expect("valid showinfo regex")
+    });
 
     let mut peaks = Vec::new();
     for line in stderr.lines() {
@@ -145,7 +146,6 @@ pub fn parse_showinfo_scene_peaks(stderr: &str) -> Result<Vec<f64>> {
     Ok(peaks)
 }
 
-/// Sorts and deduplicates peak timestamps with a minimum spacing window.
 pub fn merge_and_dedup_peaks(peaks: &mut [f64], min_cooldown_sec: f64) -> Vec<f64> {
     peaks.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
 
@@ -162,8 +162,6 @@ pub fn merge_and_dedup_peaks(peaks: &mut [f64], min_cooldown_sec: f64) -> Vec<f6
     result
 }
 
-/// Converts discrete highlight timestamps into non-overlapping active clip intervals
-/// `[peak - pre_roll, peak + post_roll]` clamped to `[0.0, total_duration]`.
 pub fn build_highlight_segments(
     peaks: &[f64],
     total_duration: f64,

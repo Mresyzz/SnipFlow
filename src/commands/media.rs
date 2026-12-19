@@ -2,12 +2,10 @@ use std::path::PathBuf;
 use serde::Serialize;
 use tauri::command;
 use snipflow::{
-    check_keyframe_alignment, detect_peak_highlights, detect_silence_track,
-    detect_silence_track_with_duration, find_binary, find_nearest_keyframe,
-    generate_waveform_peaks, get_audio_streams, get_internal_bin_dir, get_keyframes,
+    detect_peak_highlights, detect_silence_track, detect_silence_track_with_duration,
+    find_binary, generate_waveform_peaks, get_audio_streams, get_internal_bin_dir, get_keyframes,
     invert_silence_with_padding_and_filter, probe_audio_volume, probe_media_summary,
-    validate_media_file, AudioStreamInfo, AudioVolumeProfile, KeyframeAlignment,
-    MediaContainerValidation,
+    AudioStreamInfo, AudioVolumeProfile, MediaContainerValidation,
 };
 
 #[derive(Serialize, Clone, Debug)]
@@ -204,16 +202,6 @@ pub fn check_environment_cmd() -> EnvironmentStatus {
 }
 
 #[command]
-pub async fn validate_media_container_cmd(file_path: String) -> Result<MediaContainerValidation, String> {
-    tokio::task::spawn_blocking(move || {
-        let path = PathBuf::from(&file_path);
-        validate_media_file(&path).map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| format!("Validation task failed: {e}"))?
-}
-
-#[command]
 pub async fn inspect_media_cmd(
     file_path: String,
     noise_db: Option<f64>,
@@ -242,6 +230,13 @@ pub async fn inspect_media_cmd(
 
         let probed_duration = validation.duration;
         let has_audio = !audio_tracks.is_empty();
+        let effective_track = if has_audio {
+            Some(track_index.filter(|&i| i < audio_tracks.len()).unwrap_or(0))
+        } else {
+            None
+        };
+        let known_dur_arg = (probed_duration.is_finite() && probed_duration > 0.0)
+            .then_some(probed_duration);
         let db = noise_db.unwrap_or(-30.0);
         let min_dur = min_silence_duration.unwrap_or(0.5);
 
@@ -254,8 +249,8 @@ pub async fn inspect_media_cmd(
                         &path,
                         db,
                         min_dur,
-                        track_index,
-                        Some(probed_duration),
+                        effective_track,
+                        known_dur_arg,
                     )
                     .unwrap_or_default()
                 } else {
@@ -264,7 +259,7 @@ pub async fn inspect_media_cmd(
             });
             let wave_handle = s.spawn(|| {
                 if has_audio {
-                    generate_waveform_peaks(&path, 1200, track_index).unwrap_or_default()
+                    generate_waveform_peaks(&path, 1200, effective_track).unwrap_or_default()
                 } else {
                     Vec::new()
                 }
@@ -348,32 +343,27 @@ pub async fn calibrate_silence_threshold_cmd(
 }
 
 #[command]
-pub fn check_keyframe_alignment_cmd(
-    keyframes: Vec<f64>,
-    target_sec: f64,
-) -> Option<KeyframeAlignment> {
-    check_keyframe_alignment(&keyframes, target_sec)
-}
-
-#[command]
-pub fn find_nearest_keyframe_cmd(
-    keyframes: Vec<f64>,
-    target_sec: f64,
-) -> Option<f64> {
-    find_nearest_keyframe(&keyframes, target_sec)
-}
-
-#[command]
 pub async fn rescan_silence_cmd(
     file_path: String,
     noise_db: f64,
     min_silence_duration: f64,
     track_index: Option<usize>,
+    known_duration: Option<f64>,
 ) -> Result<Vec<(f64, f64)>, String> {
     tokio::task::spawn_blocking(move || {
         let path = PathBuf::from(&file_path);
         if !path.exists() {
             return Err(format!("File does not exist: {file_path}"));
+        }
+        if let Some(dur) = known_duration.filter(|d| d.is_finite() && *d > 0.0) {
+            return detect_silence_track_with_duration(
+                &path,
+                noise_db,
+                min_silence_duration,
+                track_index,
+                Some(dur),
+            )
+            .map_err(|e| e.to_string());
         }
         let audio_tracks = get_audio_streams(&path).unwrap_or_default();
         if audio_tracks.is_empty() {

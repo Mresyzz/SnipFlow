@@ -12,7 +12,6 @@ pub struct KeyframeAlignment {
     pub is_aligned: bool,
 }
 
-/// Finds the nearest keyframe PTS using binary search on a sorted keyframe slice.
 pub fn find_nearest_keyframe(keyframes: &[f64], target_sec: f64) -> Option<f64> {
     if keyframes.is_empty() {
         return None;
@@ -38,11 +37,9 @@ pub fn find_nearest_keyframe(keyframes: &[f64], target_sec: f64) -> Option<f64> 
     }
 }
 
-/// Checks keyframe alignment for a proposed cut timestamp and reports drift in milliseconds.
 pub fn check_keyframe_alignment(keyframes: &[f64], target_sec: f64) -> Option<KeyframeAlignment> {
     let nearest = find_nearest_keyframe(keyframes, target_sec)?;
     let diff_ms = (target_sec - nearest) * 1000.0;
-    // Considered aligned if within 1 frame boundary (approx 18ms for 60fps)
     let is_aligned = diff_ms.abs() < 18.0;
 
     Some(KeyframeAlignment {
@@ -67,7 +64,6 @@ fn finalize_keyframe_timestamps(mut timestamps: Vec<f64>) -> Vec<f64> {
     timestamps
 }
 
-/// Parses keyframe presentation timestamps from `ffprobe -show_entries packet=pts_time,dts_time,flags -of compact=p=0`.
 pub fn parse_keyframe_packets_compact(stdout: &str) -> Vec<f64> {
     let mut timestamps = Vec::new();
     for line in stdout.lines() {
@@ -105,7 +101,6 @@ pub fn parse_keyframe_packets_compact(stdout: &str) -> Vec<f64> {
     finalize_keyframe_timestamps(timestamps)
 }
 
-/// Parses keyframe presentation timestamps from `ffprobe -skip_frame nokey -show_entries frame=pts_time,best_effort_timestamp_time,key_frame -of compact=p=0`.
 pub fn parse_keyframe_frames_compact(stdout: &str) -> Vec<f64> {
     let mut timestamps = Vec::new();
     for line in stdout.lines() {
@@ -143,9 +138,7 @@ pub fn parse_keyframe_frames_compact(stdout: &str) -> Vec<f64> {
     finalize_keyframe_timestamps(timestamps)
 }
 
-/// Extracts all I-frame (keyframe) presentation timestamps (PTS) in seconds.
-///
-/// Inspects packet keyframe flags first without decoding, with frame-level fallback for raw bitstreams.
+// Probe packet keyframes first without decoding; fall back to frame-level scan for raw streams.
 pub fn get_keyframes(video_path: &Path) -> Result<Vec<f64>> {
     if !video_path.exists() {
         return Err(SnipFlowError::FileNotFound(video_path.to_path_buf()));

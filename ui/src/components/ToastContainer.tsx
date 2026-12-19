@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { CheckCircle2, AlertCircle, Info, AlertTriangle, X, Copy, Check, FolderOpen } from "lucide-react";
 import { useI18n } from "../i18n";
+import { copyTextToClipboard } from "../utils/clipboard";
 
 export type ToastVariant = "success" | "error" | "info" | "warning";
 
@@ -35,6 +36,15 @@ const ToastItem: React.FC<{
   const remainingRef = useRef<number>(defaultDuration);
   const startedAtRef = useRef<number>(Date.now());
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) {
+        clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     const raf = requestAnimationFrame(() => setVisible(true));
@@ -65,11 +75,17 @@ const ToastItem: React.FC<{
     };
   }, [paused, toast.id, onDismiss]);
 
-  const handleCopyPath = () => {
+  const handleCopyPath = async () => {
     if (!toast.filePath) return;
-    navigator.clipboard.writeText(toast.filePath).catch(() => {});
+    if (!(await copyTextToClipboard(toast.filePath))) return;
+    if (copyTimerRef.current) {
+      clearTimeout(copyTimerRef.current);
+    }
     setCopied(true);
-    setTimeout(() => setCopied(false), 1800);
+    copyTimerRef.current = setTimeout(() => {
+      setCopied(false);
+      copyTimerRef.current = null;
+    }, 1800);
   };
 
   const icon =

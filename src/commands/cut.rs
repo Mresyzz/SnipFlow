@@ -244,8 +244,8 @@ pub async fn export_nle_timeline_cmd(
 
         std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
 
-        let edl_path = out_dir.join(format!("{stem}_timeline.edl"));
-        let fcpxml_path = out_dir.join(format!("{stem}_timeline.fcpxml"));
+        let edl_path = unique_output_path(&out_dir.join(format!("{stem}_timeline.edl")));
+        let fcpxml_path = unique_output_path(&out_dir.join(format!("{stem}_timeline.fcpxml")));
 
         let target_fps = fps.filter(|f| f.is_finite() && *f > 0.0).unwrap_or(30.0);
         let edl_fps = target_fps.round().clamp(1.0, 240.0) as u32;

@@ -1,12 +1,8 @@
-/**
- * Binary search to snap to nearest keyframe within a threshold
- */
-export function snapToKeyframe(
+export function findNearestKeyframe(
   time: number,
-  keyframes: number[],
-  thresholdSec = 0.2
-): number {
-  if (keyframes.length === 0) return time;
+  keyframes: number[]
+): number | null {
+  if (keyframes.length === 0) return null;
 
   let left = 0;
   let right = keyframes.length - 1;
@@ -21,20 +17,28 @@ export function snapToKeyframe(
     }
   }
 
-  const candidates: number[] = [];
-  if (right >= 0) candidates.push(keyframes[right]);
-  if (left < keyframes.length) candidates.push(keyframes[left]);
+  const clampIdx = (idx: number) => Math.max(0, Math.min(keyframes.length - 1, idx));
+  let closest = keyframes[clampIdx(left)];
+  let minDiff = Math.abs(closest - time);
 
-  let closest = time;
-  let minDiff = Infinity;
-
-  for (const kf of candidates) {
-    const diff = Math.abs(kf - time);
+  if (right >= 0) {
+    const cand = keyframes[right];
+    const diff = Math.abs(cand - time);
     if (diff < minDiff) {
       minDiff = diff;
-      closest = kf;
+      closest = cand;
     }
   }
 
-  return minDiff <= thresholdSec ? closest : time;
+  return closest;
+}
+
+export function snapToKeyframe(
+  time: number,
+  keyframes: number[],
+  thresholdSec = 0.2
+): number {
+  const closest = findNearestKeyframe(time, keyframes);
+  if (closest === null) return time;
+  return Math.abs(closest - time) <= thresholdSec ? closest : time;
 }
