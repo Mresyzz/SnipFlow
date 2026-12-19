@@ -194,6 +194,7 @@ export const fr: Record<TranslationKey, string> = {
   "logs.cleared": "Effacé",
   "logs.empty": "Aucune entrée pour le moment.",
   "logs.emptyFiltered": "Aucune entrée correspondante.",
+  "logs.searchPlaceholder": "Filtrer par mot-clé, module ou heure...",
   "logs.logFile": "Fichier journal",
   "logs.openFolder": "Ouvrir dossier",
   "logs.browserOnlyPath": "Journal en mémoire (aperçu navigateur)",

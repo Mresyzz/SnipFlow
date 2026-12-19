@@ -192,6 +192,7 @@ export const zhCN: Record<TranslationKey, string> = {
   "logs.cleared": "已清空",
   "logs.empty": "暂无日志记录。",
   "logs.emptyFiltered": "当前筛选条件下无日志。",
+  "logs.searchPlaceholder": "按关键词、模块或时间搜索日志...",
   "logs.logFile": "日志文件",
   "logs.openFolder": "打开目录",
   "logs.browserOnlyPath": "浏览器预览模式（仅内存会话日志）",

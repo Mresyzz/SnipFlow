@@ -194,6 +194,7 @@ export const es: Record<TranslationKey, string> = {
   "logs.cleared": "Limpio",
   "logs.empty": "Aún no hay registros.",
   "logs.emptyFiltered": "Sin registros para este filtro.",
+  "logs.searchPlaceholder": "Filtrar por palabra clave, módulo o hora...",
   "logs.logFile": "Archivo de log",
   "logs.openFolder": "Abrir carpeta",
   "logs.browserOnlyPath": "Registros en memoria (vista previa)",

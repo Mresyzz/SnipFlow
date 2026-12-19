@@ -192,6 +192,7 @@ export const en = {
   "logs.cleared": "Cleared",
   "logs.empty": "No log entries yet.",
   "logs.emptyFiltered": "No matching log entries.",
+  "logs.searchPlaceholder": "Filter logs by keyword, module, or timestamp...",
   "logs.logFile": "Log File",
   "logs.openFolder": "Open Folder",
   "logs.browserOnlyPath": "In-memory session logs (browser preview)",

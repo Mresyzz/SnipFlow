@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 const MAX_MEMORY_LOGS: usize = 500;
 const MAX_LOG_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_COLD_LOAD_BYTES: usize = 512 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LogEntry {
@@ -149,16 +150,110 @@ fn normalize_level(level: &str) -> &'static str {
     }
 }
 
+fn rotated_backup_path(path: &Path) -> PathBuf {
+    let mut backup_os = path.as_os_str().to_os_string();
+    backup_os.push(".1");
+    PathBuf::from(backup_os)
+}
+
 fn rotate_if_needed(path: &Path) {
     if let Ok(meta) = fs::metadata(path) {
         if meta.len() >= MAX_LOG_FILE_BYTES {
-            let mut backup_os = path.as_os_str().to_os_string();
-            backup_os.push(".1");
-            let backup_path = PathBuf::from(backup_os);
+            let backup_path = rotated_backup_path(path);
             let _ = fs::remove_file(&backup_path);
             let _ = fs::rename(path, &backup_path);
         }
     }
+}
+
+fn parse_standard_log_line(line: &str) -> Option<(String, String, String, String)> {
+    let trimmed = line.strip_prefix('[')?;
+    let ts_end = trimmed.find(']')?;
+    let timestamp = &trimmed[..ts_end];
+    if timestamp.len() != 24
+        || !timestamp.ends_with('Z')
+        || timestamp.as_bytes().get(4) != Some(&b'-')
+        || timestamp.as_bytes().get(10) != Some(&b' ')
+    {
+        return None;
+    }
+
+    let rest = trimmed[ts_end + 1..].strip_prefix(" [")?;
+    let lvl_end = rest.find(']')?;
+    let level = normalize_level(&rest[..lvl_end]).to_string();
+
+    let rest = rest[lvl_end + 1..].strip_prefix(" [")?;
+    let tgt_end = rest.find(']')?;
+    let raw_target = rest[..tgt_end].trim();
+    let target = if raw_target.is_empty() {
+        "app".to_string()
+    } else {
+        raw_target.to_string()
+    };
+
+    let msg_part = &rest[tgt_end + 1..];
+    let message = msg_part.strip_prefix(' ').unwrap_or(msg_part).to_string();
+    Some((timestamp.to_string(), level, target, message))
+}
+
+/// Parses formatted log lines (including multiline continuations) into bounded `LogEntry` items.
+pub fn parse_log_entries_from_str(content: &str, max_entries: usize) -> Vec<LogEntry> {
+    if max_entries == 0 {
+        return Vec::new();
+    }
+
+    let mut parsed: VecDeque<LogEntry> = VecDeque::with_capacity(max_entries.min(MAX_MEMORY_LOGS));
+    for raw_line in content.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if let Some((timestamp, level, target, message)) = parse_standard_log_line(line) {
+            if parsed.len() >= max_entries {
+                parsed.pop_front();
+            }
+            parsed.push_back(LogEntry {
+                id: 0,
+                timestamp,
+                level,
+                target,
+                message,
+            });
+        } else if !line.trim().is_empty() {
+            if let Some(last) = parsed.back_mut() {
+                if !last.message.is_empty() {
+                    last.message.push('\n');
+                }
+                last.message.push_str(line);
+            }
+        }
+    }
+
+    let mut out: Vec<LogEntry> = parsed.into_iter().collect();
+    for (idx, entry) in out.iter_mut().enumerate() {
+        entry.id = (idx as u64) + 1;
+    }
+    out
+}
+
+fn read_log_tail(path: &Path, max_bytes: usize) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut file = fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len() as usize;
+    if len == 0 {
+        return None;
+    }
+    if len > max_bytes {
+        let _ = file.seek(SeekFrom::Start((len - max_bytes) as u64));
+    }
+
+    let mut buf = Vec::with_capacity(len.min(max_bytes));
+    file.read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    if len > max_bytes {
+        if let Some(nl) = text.find('\n') {
+            return Some(text[nl + 1..].to_string());
+        }
+    }
+    Some(text.into_owned())
 }
 
 fn is_debug_enabled() -> bool {
@@ -176,6 +271,8 @@ fn is_allowed_target(target: &str) -> bool {
 }
 
 struct SnipFlowLogger;
+
+static LOGGER: SnipFlowLogger = SnipFlowLogger;
 
 impl Log for SnipFlowLogger {
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
@@ -215,7 +312,19 @@ pub fn init_logging() {
     }
 
     LOGGER_INIT.get_or_init(|| {
-        let _ = log::set_boxed_logger(Box::new(SnipFlowLogger));
+        if let Some(tail) = read_log_tail(&log_path, MAX_COLD_LOAD_BYTES) {
+            let history = parse_log_entries_from_str(&tail, MAX_MEMORY_LOGS);
+            if !history.is_empty() {
+                let mut guard = store().lock().unwrap_or_else(|e| e.into_inner());
+                if guard.entries.is_empty() {
+                    let next_id = (history.len() as u64) + 1;
+                    guard.entries.extend(history);
+                    guard.next_id = guard.next_id.max(next_id);
+                }
+            }
+        }
+
+        let _ = log::set_logger(&LOGGER);
         log::set_max_level(if is_debug_enabled() {
             LevelFilter::Debug
         } else {
@@ -296,6 +405,7 @@ pub fn get_logs_snapshot() -> LogsSnapshot {
 /// Clears buffered log entries and truncates the active log file.
 pub fn clear_logs() -> std::io::Result<()> {
     let log_path = resolve_log_file_path();
+    let backup_path = rotated_backup_path(&log_path);
     let mut guard = store().lock().unwrap_or_else(|e| e.into_inner());
     guard.entries.clear();
     if log_path.exists() {
@@ -303,6 +413,9 @@ pub fn clear_logs() -> std::io::Result<()> {
             .write(true)
             .truncate(true)
             .open(&log_path)?;
+    }
+    if backup_path.exists() {
+        let _ = fs::remove_file(&backup_path);
     }
     Ok(())
 }

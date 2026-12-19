@@ -1,6 +1,6 @@
 [package]
 name = "snipflow"
-version = "0.7.8"
+version = "0.7.9"
 edition = "2021"
 authors = ["Mresyzz <dev@snipflow.org>"]
 description = "A desktop and CLI video trimmer with lossless cutting and silence removal, built with Rust, Tauri, and FFmpeg."
@@ -46,7 +46,6 @@ thiserror = "1.0"
 regex = "1.10"
 
 # Logging
-env_logger = { version = "0.11", default-features = false }
 log = "0.4"
 
 # Serialization

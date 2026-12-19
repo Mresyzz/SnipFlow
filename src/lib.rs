@@ -21,8 +21,8 @@ pub use crate::core::keyframe::{
     parse_keyframe_packets_compact, KeyframeAlignment,
 };
 pub use crate::core::logger::{
-    clear_logs, format_utc_timestamp, get_logs_snapshot, init_logging, record_log,
-    resolve_log_file_path, LogEntry, LogsSnapshot,
+    clear_logs, format_utc_timestamp, get_logs_snapshot, init_logging, parse_log_entries_from_str,
+    record_log, resolve_log_file_path, LogEntry, LogsSnapshot,
 };
 pub use crate::core::nle::{
     export_cmx3600_edl, export_fcpxml, export_fcpxml_with_meta, generate_cmx3600_edl_string,

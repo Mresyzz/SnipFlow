@@ -7,6 +7,7 @@ import {
   Check,
   Trash2,
   FolderOpen,
+  Search,
 } from "lucide-react";
 import { LogEntry } from "../types";
 import { useI18n } from "../i18n";
@@ -56,12 +57,26 @@ export const LogsModal: React.FC<LogsModalProps> = ({
   const { t } = useI18n();
   const [mounted, setMounted] = useState(false);
   const [filter, setFilter] = useState<LogFilterLevel>("ALL");
+  const [searchQuery, setSearchQuery] = useState("");
   const [copiedAll, setCopiedAll] = useState(false);
   const listRef = useRef<HTMLDivElement | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const searchQueryRef = useRef("");
+  searchQueryRef.current = searchQuery;
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) {
+        clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!isOpen) {
       setMounted(false);
+      setSearchQuery("");
+      setCopiedAll(false);
       return;
     }
 
@@ -69,7 +84,11 @@ export const LogsModal: React.FC<LogsModalProps> = ({
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
-        onClose();
+        if (searchQueryRef.current.trim().length > 0) {
+          setSearchQuery("");
+        } else {
+          onClose();
+        }
       }
     };
     window.addEventListener("keydown", handleKeyDown);
@@ -79,10 +98,32 @@ export const LogsModal: React.FC<LogsModalProps> = ({
     };
   }, [isOpen, onClose]);
 
+  const levelCounts = useMemo(() => {
+    let warn = 0;
+    let error = 0;
+    for (const entry of entries) {
+      const upper = entry.level.toUpperCase();
+      if (upper === "WARN") warn += 1;
+      else if (upper === "ERROR") error += 1;
+    }
+    return { WARN: warn, ERROR: error };
+  }, [entries]);
+
   const filteredEntries = useMemo(() => {
-    if (filter === "ALL") return entries;
-    return entries.filter((entry) => entry.level.toUpperCase() === filter);
-  }, [entries, filter]);
+    const q = searchQuery.trim().toLowerCase();
+    return entries.filter((entry) => {
+      if (filter !== "ALL" && entry.level.toUpperCase() !== filter) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        entry.message.toLowerCase().includes(q) ||
+        entry.target.toLowerCase().includes(q) ||
+        entry.timestamp.toLowerCase().includes(q) ||
+        entry.level.toLowerCase().includes(q)
+      );
+    });
+  }, [entries, filter, searchQuery]);
 
   useEffect(() => {
     if (isOpen && listRef.current) {
@@ -92,14 +133,46 @@ export const LogsModal: React.FC<LogsModalProps> = ({
 
   if (!isOpen) return null;
 
-  const handleCopyAll = () => {
+  const markCopied = () => {
+    if (copyTimerRef.current) {
+      clearTimeout(copyTimerRef.current);
+    }
+    setCopiedAll(true);
+    copyTimerRef.current = setTimeout(() => {
+      setCopiedAll(false);
+      copyTimerRef.current = null;
+    }, 1800);
+  };
+
+  const handleCopyAll = async () => {
     const text = filteredEntries
       .map((e) => `[${e.timestamp}] [${e.level}] [${e.target}] ${e.message}`)
       .join("\n");
     if (!text) return;
-    navigator.clipboard.writeText(text).catch(() => {});
-    setCopiedAll(true);
-    setTimeout(() => setCopiedAll(false), 1800);
+
+    try {
+      await navigator.clipboard.writeText(text);
+      markCopied();
+      return;
+    } catch {
+      // Fallback for restricted clipboard contexts
+    }
+
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.cssText = "position:fixed;opacity:0;pointer-events:none;";
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand("copy");
+      document.body.removeChild(ta);
+      if (ok) {
+        markCopied();
+      }
+    } catch {
+      // Clipboard unavailable
+    }
   };
 
   const filterOptions: { value: LogFilterLevel; label: string }[] = [
@@ -139,6 +212,12 @@ export const LogsModal: React.FC<LogsModalProps> = ({
             <div className="inline-flex items-center p-0.5 rounded-lg bg-[#0f1012] border border-white/[0.07] text-[11px]">
               {filterOptions.map((opt) => {
                 const active = filter === opt.value;
+                const countBadge =
+                  opt.value === "WARN" && levelCounts.WARN > 0
+                    ? levelCounts.WARN
+                    : opt.value === "ERROR" && levelCounts.ERROR > 0
+                    ? levelCounts.ERROR
+                    : 0;
                 return (
                   <button
                     key={opt.value}
@@ -150,7 +229,18 @@ export const LogsModal: React.FC<LogsModalProps> = ({
                         : "text-[#6e7485] hover:text-[#c9cdd8]"
                     }`}
                   >
-                    {opt.label}
+                    <span className="inline-flex items-center gap-1">
+                      <span>{opt.label}</span>
+                      {countBadge > 0 && (
+                        <span
+                          className={`tabular-nums text-[10px] font-semibold ${
+                            opt.value === "ERROR" ? "text-red-400" : "text-amber-400"
+                          }`}
+                        >
+                          {countBadge}
+                        </span>
+                      )}
+                    </span>
                   </button>
                 );
               })}
@@ -179,6 +269,31 @@ export const LogsModal: React.FC<LogsModalProps> = ({
           </div>
         </div>
 
+        {/* Search Bar */}
+        <div className="px-4 py-1.5 bg-[#16171b] border-b border-white/[0.06] flex items-center gap-2 shrink-0">
+          <Search className="w-3.5 h-3.5 text-[#6e7485] shrink-0" />
+          <input
+            id="logs-search-input"
+            name="logsSearch"
+            type="text"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder={t("logs.searchPlaceholder")}
+            aria-label={t("logs.searchPlaceholder")}
+            className="flex-1 min-w-0 bg-transparent text-[11px] text-[#eceef2] placeholder:text-[#6e7485] focus:outline-none"
+          />
+          {searchQuery && (
+            <button
+              type="button"
+              onClick={() => setSearchQuery("")}
+              aria-label={t("logs.clear")}
+              className="p-0.5 rounded text-[#6e7485] hover:text-[#eceef2] hover:bg-white/[0.07] transition-colors duration-100 cursor-pointer"
+            >
+              <X className="w-3 h-3" />
+            </button>
+          )}
+        </div>
+
         {/* Log Content */}
         <div
           ref={listRef}
@@ -201,7 +316,7 @@ export const LogsModal: React.FC<LogsModalProps> = ({
                   {formatShortTime(entry.timestamp)}
                 </span>
                 <span
-                  className={`inline-flex items-center justify-center min-w-[44px] px-1 py-0.2 rounded border text-[9px] font-semibold uppercase tracking-wide shrink-0 ${levelBadgeStyle(
+                  className={`inline-flex items-center justify-center min-w-[44px] px-1 py-[1px] rounded border text-[9px] font-semibold uppercase tracking-wide shrink-0 ${levelBadgeStyle(
                     entry.level
                   )}`}
                 >

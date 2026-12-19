@@ -194,6 +194,7 @@ export const de: Record<TranslationKey, string> = {
   "logs.cleared": "Geleert",
   "logs.empty": "Noch keine Protokolleinträge.",
   "logs.emptyFiltered": "Keine passenden Einträge.",
+  "logs.searchPlaceholder": "Nach Stichwort, Modul oder Zeit filtern...",
   "logs.logFile": "Protokolldatei",
   "logs.openFolder": "Ordner öffnen",
   "logs.browserOnlyPath": "Sitzungsprotokoll im Speicher (Browservorschau)",

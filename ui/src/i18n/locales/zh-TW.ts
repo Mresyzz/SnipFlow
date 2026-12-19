@@ -192,6 +192,7 @@ export const zhTW: Record<TranslationKey, string> = {
   "logs.cleared": "已清空",
   "logs.empty": "目前尚無日誌記錄。",
   "logs.emptyFiltered": "目前篩選條件下無符合日誌。",
+  "logs.searchPlaceholder": "依關鍵字、模組或時間搜尋日誌...",
   "logs.logFile": "日誌檔案",
   "logs.openFolder": "開啟資料夾",
   "logs.browserOnlyPath": "瀏覽器預覽模式（僅記憶體工作階段日誌）",

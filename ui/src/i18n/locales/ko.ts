@@ -192,6 +192,7 @@ export const ko: Record<TranslationKey, string> = {
   "logs.cleared": "비워짐",
   "logs.empty": "아직 로그 항목이 없습니다.",
   "logs.emptyFiltered": "일치하는 로그 항목이 없습니다.",
+  "logs.searchPlaceholder": "키워드, 모듈 또는 시간으로 필터링...",
   "logs.logFile": "로그 파일",
   "logs.openFolder": "폴더 열기",
   "logs.browserOnlyPath": "브라우저 미리보기 모드 (메모리 세션 로그)",

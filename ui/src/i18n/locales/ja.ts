@@ -192,6 +192,7 @@ export const ja: Record<TranslationKey, string> = {
   "logs.cleared": "消去済",
   "logs.empty": "ログ記録はまだありません。",
   "logs.emptyFiltered": "条件に一致するログはありません。",
+  "logs.searchPlaceholder": "キーワード・モジュール・時刻で絞り込み...",
   "logs.logFile": "ログファイル",
   "logs.openFolder": "フォルダーを開く",
   "logs.browserOnlyPath": "ブラウザプレビュー中（メモリ内セッションログ）",

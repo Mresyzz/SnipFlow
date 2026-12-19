@@ -5,6 +5,35 @@ use crate::core::ffmpeg::{find_binary, probe_media_summary, run_command, MediaCo
 use crate::core::keyframe::get_keyframes;
 use crate::error::{Result, SnipFlowError};
 
+static TEMP_DIR_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// RAII guard that removes a temporary scratch workspace on scope exit.
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn create(prefix: &str) -> std::io::Result<Self> {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let pid = std::process::id();
+        let seq = TEMP_DIR_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("{prefix}_{pid}_{ts}_{seq}"));
+        std::fs::create_dir_all(&path)?;
+        Ok(Self(path))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CutMode {
     #[serde(rename = "stream_copy")]
@@ -324,12 +353,8 @@ fn execute_hybrid_smart_cut_with_meta(
         );
     };
 
-    let timestamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let tmp_dir = std::env::temp_dir().join(format!("snipflow_smartgop_{timestamp}"));
-    std::fs::create_dir_all(&tmp_dir)?;
+    let tmp_guard = TempDirGuard::create("snipflow_smartgop")?;
+    let tmp_dir = tmp_guard.path();
 
     let extension = output_path.extension().unwrap_or_default().to_string_lossy();
     let ext_str = if extension.is_empty() { "mp4" } else { &extension };
@@ -392,7 +417,7 @@ fn execute_hybrid_smart_cut_with_meta(
         Ok(())
     })();
 
-    let _ = std::fs::remove_dir_all(&tmp_dir);
+    drop(tmp_guard);
 
     let valid_output = step_result.is_ok()
         && abs_output_path.is_file()
@@ -581,12 +606,8 @@ pub fn seamless_merge_with_mode(
     };
     let meta = CutMediaMeta::from_validation(validation.as_ref());
 
-    let timestamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let tmp_dir = std::env::temp_dir().join(format!("snipflow_concat_{timestamp}"));
-    std::fs::create_dir_all(&tmp_dir)?;
+    let tmp_guard = TempDirGuard::create("snipflow_concat")?;
+    let tmp_dir = tmp_guard.path();
 
     let extension = output_path
         .extension()
@@ -628,7 +649,6 @@ pub fn seamless_merge_with_mode(
         };
 
         if let Err(err) = cut_res {
-            let _ = std::fs::remove_dir_all(&tmp_dir);
             return Err(err);
         }
 
@@ -637,7 +657,6 @@ pub fn seamless_merge_with_mode(
     }
 
     if tmp_clips.is_empty() {
-        let _ = std::fs::remove_dir_all(&tmp_dir);
         return Err(SnipFlowError::InvalidTimeRange { start: 0.0, end: 0.0 });
     }
 
@@ -675,8 +694,7 @@ pub fn seamless_merge_with_mode(
     cmd.arg(&abs_output_path);
 
     let res = run_command(&mut cmd, "ffmpeg seamless concat");
-
-    let _ = std::fs::remove_dir_all(&tmp_dir);
+    drop(tmp_guard);
 
     res?;
     Ok(())

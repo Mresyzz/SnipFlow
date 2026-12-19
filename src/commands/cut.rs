@@ -116,7 +116,7 @@ pub async fn batch_export_segments_cmd(
 
         let src_ext = src.extension().unwrap_or_default().to_string_lossy().to_string();
         let ext_str = match container_format.as_deref() {
-            Some("mp4" | "mkv" | "mov") => container_format.unwrap(),
+            Some(ext @ ("mp4" | "mkv" | "mov")) => ext.to_string(),
             _ if !src_ext.is_empty() => src_ext,
             _ => "mp4".to_string(),
         };

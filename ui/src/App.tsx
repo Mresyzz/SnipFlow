@@ -367,10 +367,20 @@ export const App: React.FC = () => {
       localLogsRef.current = [...localLogsRef.current.slice(-499), nextEntry];
 
       if (isTauriRuntime()) {
+        if (isLogsOpenRef.current) {
+          setLogEntries((prev) => [...prev.slice(-499), nextEntry]);
+        }
         void import("@tauri-apps/api/core")
-          .then(({ invoke }) =>
-            invoke("append_frontend_log_cmd", { level, target, message: clean })
-          )
+          .then(async ({ invoke }) => {
+            await invoke("append_frontend_log_cmd", { level, target, message: clean });
+            if (isLogsOpenRef.current) {
+              const snap = await invoke<LogsSnapshot>("get_logs_cmd");
+              if (isLogsOpenRef.current) {
+                setLogEntries(snap.entries);
+                setLogFilePath(snap.log_file_path);
+              }
+            }
+          })
           .catch(() => {});
       } else if (isLogsOpenRef.current) {
         setLogEntries([...localLogsRef.current]);
@@ -567,12 +577,12 @@ export const App: React.FC = () => {
           const status = await invoke<EnvironmentStatus>("check_environment_cmd");
           setEnvStatus(status);
         } catch (e) {
-          console.error("Environment check error:", e);
+          logUiEvent("ERROR", "ui", `Environment check error: ${String(e)}`);
         }
       }
     }
     checkEnv();
-  }, []);
+  }, [logUiEvent]);
 
   // Load and inspect media file via Tauri IPC
   const handleFileSelected = useCallback(
@@ -673,7 +683,6 @@ export const App: React.FC = () => {
         }
       } catch (err) {
         if (reqId !== loadReqIdRef.current) return;
-        console.error("Failed to inspect media:", err);
         const message = String(err);
         setStatusKey("status.analyzeFailed");
         setStatusTone("error");
@@ -701,12 +710,12 @@ export const App: React.FC = () => {
           handleFileSelected(selected);
         }
       } catch (e) {
-        console.error("Open file dialog error:", e);
+        logUiEvent("ERROR", "ui", `Open file dialog error: ${String(e)}`);
       }
     } else {
       browserFileInputRef.current?.click();
     }
-  }, [handleFileSelected]);
+  }, [handleFileSelected, logUiEvent]);
 
   // Listen for native OS window drag-drop events
   useEffect(() => {
@@ -775,10 +784,10 @@ export const App: React.FC = () => {
           });
         }
       } catch (e) {
-        console.error("Directory dialog error:", e);
+        logUiEvent("ERROR", "ui", `Directory dialog error: ${String(e)}`);
       }
     }
-  }, [pushToast, setStatusKey, t]);
+  }, [pushToast, setStatusKey, logUiEvent, t]);
 
   const handleClearOutputDir = useCallback(() => {
     setCustomOutputDir(null);
@@ -869,12 +878,12 @@ export const App: React.FC = () => {
           }
         }
       } catch (e) {
-        console.error("Rescan failed", e);
+        logUiEvent("ERROR", "ui", `Silence rescan failed: ${String(e)}`);
         setStatusTone("error");
         setStatusKey("status.rescanFailed");
       }
     },
-    [filePath, duration, setStatusKey]
+    [filePath, duration, setStatusKey, logUiEvent]
   );
 
   const handleSelectTrack = async (trackIdx: number) => {
@@ -1037,6 +1046,7 @@ export const App: React.FC = () => {
 
   const handleAutoCalibrateNoiseFloor = useCallback(async () => {
     if (!filePath) return;
+    const activeLoadReqId = loadReqIdRef.current;
     setIsCalibrating(true);
     setStatusKey("status.measuringLoudness");
     setStatusTone("busy");
@@ -1048,6 +1058,7 @@ export const App: React.FC = () => {
           filePath,
           trackIndex: selectedTrackIndex,
         });
+        if (activeLoadReqId !== loadReqIdRef.current) return;
 
         setVolumeProfile(profile);
         setNoiseDb(profile.recommended_silence_db);
@@ -1059,7 +1070,7 @@ export const App: React.FC = () => {
           minSilenceDuration,
           trackIndex: selectedTrackIndex,
         });
-        if (reqId !== rescanReqIdRef.current) return;
+        if (activeLoadReqId !== loadReqIdRef.current || reqId !== rescanReqIdRef.current) return;
 
         pushUndoSnapshot(activeSegments);
         setSilenceIntervals(silences);
@@ -1089,7 +1100,7 @@ export const App: React.FC = () => {
         });
       }
     } catch (e) {
-      console.error("Auto calibration failed", e);
+      if (activeLoadReqId !== loadReqIdRef.current) return;
       setStatusKey("status.calibrationFailed");
       setStatusTone("error");
       pushToast({
@@ -1098,7 +1109,9 @@ export const App: React.FC = () => {
         description: String(e),
       });
     } finally {
-      setIsCalibrating(false);
+      if (activeLoadReqId === loadReqIdRef.current) {
+        setIsCalibrating(false);
+      }
     }
   }, [
     filePath,
@@ -1932,7 +1945,11 @@ export const App: React.FC = () => {
           </div>
         )}
         {!filePath ? (
-          <DropZone onFileSelected={handleFileSelected} isLoading={isLoading} />
+          <DropZone
+            onFileSelected={handleFileSelected}
+            isLoading={isLoading}
+            onDialogError={(msg) => logUiEvent("ERROR", "ui", msg)}
+          />
         ) : (
           <>
             {/* Video Monitor */}

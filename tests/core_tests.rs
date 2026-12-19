@@ -320,6 +320,34 @@ pts_time=1.000000|best_effort_timestamp_time=1.000000
 }
 
 #[test]
+fn test_parse_log_entries_from_str() {
+    let raw = "\
+[2026-12-19 10:00:00.001Z] [INFO] [app] Line one
+[2026-12-19 10:00:01.002Z] [ERROR] [panic] Panic at src/main.rs:10:5: oops
+backtrace line 1
+backtrace line 2
+[2026-12-19 10:00:02.003Z] [WARN] [ffmpeg] [h264] slow decode
+[2026-12-19 10:00:03.004Z] [INFO] [cli] Finished";
+
+    let all = snipflow::parse_log_entries_from_str(raw, 10);
+    assert_eq!(all.len(), 4);
+    assert_eq!(all[1].level, "ERROR");
+    assert_eq!(all[1].target, "panic");
+    assert_eq!(
+        all[1].message,
+        "Panic at src/main.rs:10:5: oops\nbacktrace line 1\nbacktrace line 2"
+    );
+    assert_eq!(all[2].message, "[h264] slow decode");
+
+    let tail = snipflow::parse_log_entries_from_str(raw, 2);
+    assert_eq!(tail.len(), 2);
+    assert_eq!(tail[0].id, 1);
+    assert_eq!(tail[0].target, "ffmpeg");
+    assert_eq!(tail[1].id, 2);
+    assert_eq!(tail[1].message, "Finished");
+}
+
+#[test]
 fn test_logger_timestamp_and_file_ops() {
     assert_eq!(format_utc_timestamp(UNIX_EPOCH), "1970-01-01 00:00:00.000Z");
     let leap_day = UNIX_EPOCH + Duration::from_secs(1_709_164_800) + Duration::from_millis(42);
@@ -348,7 +376,12 @@ fn test_logger_timestamp_and_file_ops() {
     assert!(disk_content.contains("[INFO] [test] hello log"));
     assert!(disk_content.contains("[WARN] [test] warn log line"));
 
+    let backup_path = tmp_log_dir.join("snipflow.log.1");
+    std::fs::write(&backup_path, "old rotated logs\n").expect("backup file should write");
+    assert!(backup_path.exists());
+
     clear_logs().expect("clear_logs should succeed");
+    assert!(!backup_path.exists(), "clear_logs should remove rotated backup");
     let snap_after = get_logs_snapshot();
     assert!(snap_after.entries.is_empty());
     let disk_after = std::fs::read_to_string(&expected_path).expect("log file should stay");

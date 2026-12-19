@@ -5,12 +5,17 @@ import { useI18n } from "../i18n";
 interface DropZoneProps {
   onFileSelected: (filePath: string, fileBlobUrl?: string) => void;
   isLoading: boolean;
+  onDialogError?: (message: string) => void;
 }
 
 const isTauriRuntime = () =>
   typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
-export const DropZone: React.FC<DropZoneProps> = ({ onFileSelected, isLoading }) => {
+export const DropZone: React.FC<DropZoneProps> = ({
+  onFileSelected,
+  isLoading,
+  onDialogError,
+}) => {
   const { t } = useI18n();
   const [isDragOver, setIsDragOver] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -55,7 +60,7 @@ export const DropZone: React.FC<DropZoneProps> = ({ onFileSelected, isLoading })
           onFileSelected(selected);
         }
       } catch (err) {
-        console.error("Native file dialog failed:", err);
+        onDialogError?.(`Native file dialog failed: ${String(err)}`);
       }
       return;
     }
