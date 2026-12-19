@@ -118,6 +118,8 @@ export const DropZone: React.FC<DropZoneProps> = ({ onFileSelected, isLoading })
 
       {!isTauri && (
         <input
+          id="dropzone-video-input"
+          name="videoFile"
           ref={fileInputRef}
           type="file"
           accept="video/mp4,video/x-matroska,video/quicktime,video/webm"

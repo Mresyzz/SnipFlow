@@ -227,6 +227,8 @@ export const Toolbar: React.FC<ToolbarProps> = ({
           <div className="inline-flex items-center gap-1 bg-[#1e2026] px-1.5 py-1 rounded-md border border-white/[0.07] text-[11px] text-[#d8dce6]">
             <Disc className="w-3 h-3 text-[#6e7485] shrink-0" />
             <select
+              id="audio-track-select"
+              name="audioTrack"
               aria-label={t("toolbar.audioTrackAria")}
               title={t("toolbar.audioTrackTitle")}
               value={selectedTrackIndex}
@@ -246,6 +248,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
           <SlidersHorizontal className="w-3.5 h-3.5 text-[#6e7485]" />
           <input
             id="silence-threshold"
+            name="silenceThreshold"
             type="range"
             min="-50"
             max="-15"
@@ -261,6 +264,8 @@ export const Toolbar: React.FC<ToolbarProps> = ({
           </span>
 
           <select
+            id="min-silence-select"
+            name="minSilenceDuration"
             aria-label={t("toolbar.minSilenceAria")}
             value={minSilenceDuration}
             onChange={(e) => onMinSilenceDurationChange(Number(e.target.value))}

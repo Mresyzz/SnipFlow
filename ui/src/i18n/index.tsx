@@ -1,561 +1,91 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from "react";
+import { en, TranslationKey } from "./locales/en";
+import { zhCN } from "./locales/zh-CN";
+import { zhTW } from "./locales/zh-TW";
+import { ja } from "./locales/ja";
+import { ko } from "./locales/ko";
+import { es } from "./locales/es";
+import { fr } from "./locales/fr";
+import { de } from "./locales/de";
 
-export type Locale = "zh" | "en";
+export type Locale = "zh-CN" | "zh-TW" | "en" | "ja" | "ko" | "es" | "fr" | "de";
+export type { TranslationKey };
+
+export interface LocaleOption {
+  code: Locale;
+  nativeLabel: string;
+  shortTag: string;
+  htmlLang: string;
+}
+
+export const SUPPORTED_LOCALES: readonly LocaleOption[] = [
+  { code: "zh-CN", nativeLabel: "简体中文", shortTag: "简中", htmlLang: "zh-CN" },
+  { code: "zh-TW", nativeLabel: "繁體中文", shortTag: "繁中", htmlLang: "zh-TW" },
+  { code: "en", nativeLabel: "English", shortTag: "EN", htmlLang: "en" },
+  { code: "ja", nativeLabel: "日本語", shortTag: "JA", htmlLang: "ja" },
+  { code: "ko", nativeLabel: "한국어", shortTag: "KO", htmlLang: "ko" },
+  { code: "es", nativeLabel: "Español", shortTag: "ES", htmlLang: "es" },
+  { code: "fr", nativeLabel: "Français", shortTag: "FR", htmlLang: "fr" },
+  { code: "de", nativeLabel: "Deutsch", shortTag: "DE", htmlLang: "de" },
+] as const;
 
 const LOCALE_STORAGE_KEY = "snipflow.locale";
 
-const en = {
-  "common.copy": "Copy",
-  "common.copied": "Copied",
-  "common.copyPathTitle": "Copy path",
-  "common.open": "Open",
-  "common.openFolderTitle": "Reveal in folder",
-
-  "app.openVideo": "Open Video",
-  "app.switchVideoTitle": "{path} (Click to switch · Ctrl+O)",
-  "app.openVideoShortcut": "Open video (Ctrl+O)",
-  "app.info": "Info",
-  "app.mediaInfoShortcut": "Media Info (Ctrl+I)",
-  "app.cutModeLabel": "Cut mode",
-  "app.mode.smartCopy": "Smart Cut",
-  "app.mode.smartCopyDesc": "Re-encode only the partial leading GOP, stream-copy the rest",
-  "app.mode.streamCopy": "Lossless",
-  "app.mode.streamCopyDesc": "Instant stream copy snapped to keyframes",
-  "app.mode.exactFrame": "Exact",
-  "app.mode.exactFrameDesc": "Frame-accurate fast re-encode",
-  "app.exporting": "Exporting...",
-  "app.mergeExport": "Merge & Export",
-  "app.mergeExportTitle": "Merge and export {count} active clips",
-  "app.exportCut": "Export Cut",
-  "app.exportCutTitle": "Export selected range (Enter)",
-  "app.exportOptionsAria": "Export options and more actions",
-  "app.exportOptionsTitle": "More export actions & output settings",
-  "app.analyzingMedia": "Analyzing media...",
-  "app.dropToSwitch": "Release to switch video",
-  "app.noPreviewAvailable": "No video preview available",
-  "app.ffmpegMissing": "FFmpeg was not found.",
-  "app.ffmpegInstallPrefix": "Install:",
-  "app.ffmpegCopyTitle": "Click to copy install command",
-  "app.ffmpegBinaryFolder": "Binary Folder",
-  "app.timelineWorkspaceAria": "Timeline workspace",
-  "app.clipCountSingular": "{count} clip",
-  "app.clipCountPlural": "{count} clips",
-  "app.shortcuts": "Shortcuts",
-  "app.switchLanguageTitle": "Switch UI language (中文 / EN)",
-  "app.languageButton": "EN",
-
-  "drop.analyzingTitle": "Analyzing media...",
-  "drop.analyzingDesc": "Indexing keyframes, audio waveform, and silence intervals",
-  "drop.releaseToOpen": "Release to open video",
-  "drop.dropHere": "Drop a video file here",
-  "drop.subtitle": "Trim, strip silences, and export with smart GOP stream copy.",
-  "drop.openButton": "Open Video",
-
-  "toolbar.undoAria": "Undo",
-  "toolbar.undoTitle": "Undo (Ctrl+Z)",
-  "toolbar.redoAria": "Redo",
-  "toolbar.redoTitle": "Redo (Ctrl+Y)",
-  "toolbar.split": "Split",
-  "toolbar.splitTitle": "Split active clip at playhead (X)",
-  "toolbar.snap": "Snap",
-  "toolbar.snapTitle": "Snap scrubbing and trim handles to I-frames",
-  "toolbar.inLabel": "IN",
-  "toolbar.inTitle": "Set In point at playhead (I)",
-  "toolbar.outLabel": "OUT",
-  "toolbar.outTitle": "Set Out point at playhead (O)",
-  "toolbar.iframe": "I-FRAME",
-  "toolbar.iframeAlignedTitle": "In point is aligned to a keyframe",
-  "toolbar.alignLabel": "ALIGN ({offset})",
-  "toolbar.alignTitle": "Offset from nearest I-frame: {offset}. Click to snap",
-  "toolbar.audioTrackAria": "Audio track",
-  "toolbar.audioTrackTitle": "Select audio track",
-  "toolbar.trackFallback": "Track A{num}",
-  "toolbar.silenceThresholdAria": "Silence threshold in dB",
-  "toolbar.silenceThresholdTitle": "Silence threshold: {db} dB",
-  "toolbar.minSilenceAria": "Minimum silence duration",
-  "toolbar.minSilenceTitle": "Minimum pause duration to treat as silence",
-  "toolbar.auto": "Auto",
-  "toolbar.autoBusy": "Auto...",
-  "toolbar.autoTitle": "Measure track loudness and suggest silence threshold",
-  "toolbar.strip": "Strip",
-  "toolbar.stripTitle": "Rebuild active clips from detected silence intervals",
-  "toolbar.nextHighlightTitle": "Jump to next highlight peak (H)",
-  "toolbar.reel": "Reel",
-  "toolbar.reelTitle": "Create highlight clips around detected peaks (Ctrl+Z to undo)",
-  "toolbar.kept": "Kept",
-  "toolbar.saved": "Saved",
-  "toolbar.zoomOutAria": "Zoom out timeline",
-  "toolbar.zoomOutTitle": "Zoom out (-)",
-  "toolbar.zoomInAria": "Zoom in timeline",
-  "toolbar.zoomInTitle": "Zoom in (+)",
-
-  "player.previewUnavailable": "Preview unavailable for this codec/container",
-  "player.previewUnavailableHint":
-    "You can still scrub the timeline, inspect silence intervals, and export via FFmpeg.",
-  "player.prevFrameAria": "Step back 1 frame",
-  "player.prevFrameTitle": "Previous frame (Left Arrow)",
-  "player.play": "Play",
-  "player.pause": "Pause",
-  "player.playTitle": "Play (Space / K)",
-  "player.pauseTitle": "Pause (Space / K)",
-  "player.nextFrameAria": "Step forward 1 frame",
-  "player.nextFrameTitle": "Next frame (Right Arrow)",
-  "player.skipSilence": "Skip Silence",
-  "player.skipSilenceTitle": "Automatically skip silent intervals during playback (S)",
-  "player.speedAria": "Playback speed",
-  "player.speedTitle": "Cycle playback speed 1x / 1.5x / 2x / 4x (L)",
-  "player.mute": "Mute",
-  "player.unmute": "Unmute",
-  "player.snapshot": "Save frame snapshot",
-  "player.snapshotTitle": "Save frame snapshot (P)",
-  "player.fullscreen": "Fullscreen",
-
-  "timeline.title":
-    "Drag amber handles to trim · Click clips below to select, right-click to remove · Scroll to zoom",
-
-  "export.menuAria": "Export options",
-  "export.actionsHeading": "Export Actions",
-  "export.selectedRange": "Export Selected Range",
-  "export.mergeClips": "Merge Active Clips",
-  "export.clipsSuffix": "{count} clips",
-  "export.batchClips": "Batch Export Clips",
-  "export.separate": "Separate",
-  "export.nleTimeline": "Export NLE Timeline",
-  "export.extractAudio": "Extract Audio Track",
-  "export.containerFormat": "Container Format",
-  "export.keepSource": "Keep source",
-  "export.original": "Original",
-  "export.outputFolder": "Output Folder",
-  "export.reset": "Reset",
-  "export.resetTitle": "Reset to source file folder",
-  "export.sameAsSourceTitle": "Same folder as source video",
-  "export.sameAsSource": "Same as source",
-  "export.choose": "Choose",
-
-  "inspector.title": "Media Info",
-  "inspector.closeAria": "Close Media Info",
-  "inspector.closeTitle": "Close (Esc)",
-  "inspector.sourceFile": "Source File",
-  "inspector.videoStream": "Video Stream",
-  "inspector.audioStream": "Audio Stream",
-  "inspector.codec": "Codec",
-  "inspector.profile": "Profile",
-  "inspector.resolution": "Resolution",
-  "inspector.frameRate": "Frame Rate",
-  "inspector.duration": "Duration",
-  "inspector.keyframes": "Keyframes (I-Frames)",
-  "inspector.avgGop": "Average GOP Span",
-  "inspector.tracks": "Tracks",
-  "inspector.meanVolume": "Mean Volume",
-  "inspector.maxVolume": "Max Volume",
-  "inspector.recThreshold": "Recommended Threshold",
-  "inspector.silenceSummary": "Silence Summary",
-  "inspector.silenceGaps": "Silence Gaps",
-  "inspector.activeClips": "Active Clips",
-  "inspector.keptTime": "Kept Time",
-  "inspector.savedPercent": "Saved ({percent}%)",
-  "inspector.readyHint": "Ready for stream copy",
-  "inspector.done": "Done",
-
-  "shortcuts.title": "Keyboard Shortcuts",
-  "shortcuts.closeAria": "Close shortcuts",
-  "shortcuts.footerHint": "Press Esc to close",
-  "shortcuts.group.playback": "Playback",
-  "shortcuts.group.timeline": "Timeline & Editing",
-  "shortcuts.group.file": "File & Export",
-  "shortcuts.item.playPause": "Play / Pause",
-  "shortcuts.item.rewind": "Rewind 2 seconds",
-  "shortcuts.item.speed": "Cycle playback speed (1x – 4x)",
-  "shortcuts.item.stepFrame": "Step backward / forward 1 frame",
-  "shortcuts.item.jumpKeyframe": "Jump to previous / next I-frame",
-  "shortcuts.item.skipSilence": "Toggle skip-silence preview",
-  "shortcuts.item.markIn": "Set In point at playhead",
-  "shortcuts.item.markOut": "Set Out point at playhead",
-  "shortcuts.item.split": "Split active clip at playhead",
-  "shortcuts.item.removeClip": "Remove selected clip",
-  "shortcuts.item.nextHighlight": "Jump to next peak highlight",
-  "shortcuts.item.zoom": "Zoom timeline in / out",
-  "shortcuts.item.undoRedo": "Undo / Redo clip edit",
-  "shortcuts.item.open": "Open or switch video",
-  "shortcuts.item.info": "Toggle Media Info",
-  "shortcuts.item.snapshot": "Save frame snapshot",
-  "shortcuts.item.exportRange": "Export selected range",
-
-  "toast.dismissAria": "Dismiss notification",
-
-  "status.ready": "Ready",
-  "status.nothingToUndo": "Nothing to undo",
-  "status.undidEdit": "Undid edit ({count} clips)",
-  "status.nothingToRedo": "Nothing to redo",
-  "status.redidEdit": "Redid edit ({count} clips)",
-  "status.analyzingMedia": "Analyzing media...",
-  "status.readySummary": "Ready · {keyframes} I-frames · {silences} silences · {tracksNote}",
-  "status.noAudioTrack": "no audio track",
-  "status.oneAudioTrack": "1 audio track",
-  "status.multiAudioTracks": "{count} audio tracks",
-  "status.browserPreviewMode": "Browser preview mode (Tauri runtime required for media processing)",
-  "status.analyzeFailed": "Failed to analyze media",
-  "toast.openMediaFailed": "Could not open media",
-  "status.outputDirSet": "Output folder set to {dir}",
-  "toast.outputDirUpdated": "Output folder updated",
-  "status.outputDirReset": "Output folder reset to source directory",
-  "toast.outputDirReset": "Output folder reset",
-  "toast.outputDirResetDesc": "Exports will be saved next to the source video.",
-  "status.trackScanSummary": "Track A{track} · {silences} silences · {clips} clips",
-  "status.thresholdRescanSummary": "Threshold {db} dB ({minDur}s) · {silences} silences · {clips} clips",
-  "status.rescanFailed": "Silence rescan failed",
-  "status.scanningTrack": "Scanning audio track A{track}...",
-  "status.noHighlights": "No peak highlights detected",
-  "status.jumpedHighlight": "Jumped to highlight peak at {time}s",
-  "status.noHighlightPeaks": "No highlight peaks available",
-  "status.createdHighlights": "Created {count} highlight clips (Ctrl+Z to undo)",
-  "status.snappedInKeyframe": "Snapped In point to I-frame at {time}s",
-  "status.prevKeyframe": "Previous I-frame: {time}s",
-  "status.nextKeyframe": "Next I-frame: {time}s",
-  "status.splitClipAt": "Split clip at {time}s ({count} clips)",
-  "status.movePlayheadInside": "Move playhead inside an active clip to split",
-  "status.playbackSpeed": "Playback speed: {rate}x",
-  "status.skipSilenceEnabled": "Skip-silence preview enabled",
-  "status.skipSilenceDisabled": "Skip-silence preview disabled",
-  "status.measuringLoudness": "Measuring audio loudness...",
-  "status.calibratedThreshold": "Calibrated threshold to {db} dB ({count} clips)",
-  "toast.calibratedTitle": "Threshold calibrated to {db} dB",
-  "toast.calibratedDesc": "Mean {mean} dB · Max {max} dB · {count} active clips",
-  "status.calibrationFailed": "Threshold calibration failed",
-  "toast.calibrationFailed": "Calibration failed",
-  "status.appliedSilenceRemoval": "Applied silence removal: {count} active clips kept",
-  "status.noSilencesDetected": "No silent intervals detected",
-  "status.clipSelected": "Clip #{index} selected ({start}s – {end}s)",
-  "status.removedClip": "Removed clip #{index} (Ctrl+Z to undo)",
-  "status.invalidRange": "In point must be before Out point",
-  "toast.invalidRangeTitle": "Invalid range",
-  "toast.invalidRangeDesc": "Set the In point before the Out point to export.",
-  "status.exportingRange": "Exporting range ({mode})...",
-  "status.exportedCutIn": "Exported cut in {ms}ms",
-  "toast.exportedMode": "Exported ({mode})",
-  "status.tauriRequiredExport": "Tauri desktop runtime required for export",
-  "status.exportFailed": "Export failed",
-  "status.batchExporting": "Batch exporting {count} clips ({mode})...",
-  "status.batchExported": "Batch exported {count} clips in {ms}ms",
-  "toast.exportedClipsCount": "Exported {count} clips",
-  "status.tauriRequiredBatch": "Tauri desktop runtime required for batch export",
-  "status.batchExportFailed": "Batch export failed",
-  "status.mergingClips": "Merging {count} clips ({mode})...",
-  "status.mergedClipsIn": "Merged {count} clips in {ms}ms",
-  "toast.mergedClipsMode": "Merged {count} clips ({mode})",
-  "status.tauriRequiredMerge": "Tauri desktop runtime required for merge export",
-  "status.mergeExportFailed": "Merge export failed",
-  "status.exportingNle": "Exporting NLE timeline (.edl & .fcpxml)...",
-  "status.exportedNle": "Exported NLE timeline ({count} events)",
-  "toast.exportedNleTitle": "NLE timeline exported ({count} events)",
-  "toast.exportedNleDesc": "Saved both .edl and .fcpxml files.",
-  "status.tauriRequiredNle": "Tauri desktop runtime required for NLE export",
-  "status.nleExportFailed": "NLE timeline export failed",
-  "toast.nleExportFailed": "NLE export failed",
-  "status.savingSnapshot": "Saving frame snapshot at {time}s...",
-  "status.snapshotSaved": "Snapshot saved in {ms}ms",
-  "toast.snapshotSaved": "Frame snapshot saved",
-  "status.tauriRequiredSnapshot": "Tauri desktop runtime required for snapshots",
-  "status.snapshotFailed": "Snapshot failed",
-  "status.extractingAudio": "Extracting audio track (.{fmt})...",
-  "status.audioExtracted": "Audio extracted in {ms}ms",
-  "toast.audioExtracted": "Audio extracted (.{fmt})",
-  "status.tauriRequiredAudio": "Tauri desktop runtime required for audio extraction",
-  "status.audioFailed": "Audio extraction failed",
-  "status.cutModeUpdated": "Cut mode: {mode}",
-  "status.containerUpdated": "Container format: {fmt}",
-  "toast.installCmdCopied": "Install command copied",
-  "toast.ffmpegBinDir": "FFmpeg binary directory",
-  "toast.ffmpegBinDirDesc": "Place ffmpeg and ffprobe binaries inside this folder and restart.",
-  "toast.revealFailed": "Could not open folder",
-} as const;
-
-export type TranslationKey = keyof typeof en;
-
-const zh: Record<TranslationKey, string> = {
-  "common.copy": "复制",
-  "common.copied": "已复制",
-  "common.copyPathTitle": "复制路径",
-  "common.open": "打开",
-  "common.openFolderTitle": "在文件夹中打开",
-
-  "app.openVideo": "打开视频",
-  "app.switchVideoTitle": "{path}（点击切换 · Ctrl+O）",
-  "app.openVideoShortcut": "打开视频 (Ctrl+O)",
-  "app.info": "信息",
-  "app.mediaInfoShortcut": "媒体信息 (Ctrl+I)",
-  "app.cutModeLabel": "剪辑模式",
-  "app.mode.smartCopy": "智能剪辑",
-  "app.mode.smartCopyDesc": "仅重编码非关键帧头部，其余部分直接无损流拷贝",
-  "app.mode.streamCopy": "无损直切",
-  "app.mode.streamCopyDesc": "瞬间无损拷贝，切点对齐最近关键帧",
-  "app.mode.exactFrame": "逐帧精确",
-  "app.mode.exactFrameDesc": "快速全片重编码，实现严格逐帧精度",
-  "app.exporting": "导出中...",
-  "app.mergeExport": "合并导出",
-  "app.mergeExportTitle": "无缝合并并导出 {count} 个有效片段",
-  "app.exportCut": "导出片段",
-  "app.exportCutTitle": "导出当前选区 (Enter)",
-  "app.exportOptionsAria": "导出选项与更多操作",
-  "app.exportOptionsTitle": "更多导出操作与输出设置",
-  "app.analyzingMedia": "正在分析媒体...",
-  "app.dropToSwitch": "松开以切换视频",
-  "app.noPreviewAvailable": "暂无视频预览",
-  "app.ffmpegMissing": "未检测到 FFmpeg。",
-  "app.ffmpegInstallPrefix": "安装命令：",
-  "app.ffmpegCopyTitle": "点击复制安装命令",
-  "app.ffmpegBinaryFolder": "程序目录",
-  "app.timelineWorkspaceAria": "时间轴工作区",
-  "app.clipCountSingular": "{count} 个片段",
-  "app.clipCountPlural": "{count} 个片段",
-  "app.shortcuts": "快捷键",
-  "app.switchLanguageTitle": "切换界面语言 (中文 / EN)",
-  "app.languageButton": "中文",
-
-  "drop.analyzingTitle": "正在分析媒体...",
-  "drop.analyzingDesc": "正在索引关键帧、波形与静音区间",
-  "drop.releaseToOpen": "松开即可打开视频",
-  "drop.dropHere": "将视频拖到此处",
-  "drop.subtitle": "快速裁剪、自动去除静音，支持智能关键帧无损导出。",
-  "drop.openButton": "打开视频",
-
-  "toolbar.undoAria": "撤销",
-  "toolbar.undoTitle": "撤销 (Ctrl+Z)",
-  "toolbar.redoAria": "重做",
-  "toolbar.redoTitle": "重做 (Ctrl+Y)",
-  "toolbar.split": "分割",
-  "toolbar.splitTitle": "在指针处分割片段 (X)",
-  "toolbar.snap": "吸附",
-  "toolbar.snapTitle": "拖动时间轴或首尾手柄时自动吸附关键帧",
-  "toolbar.inLabel": "入点",
-  "toolbar.inTitle": "将当前位置设为入点 (I)",
-  "toolbar.outLabel": "出点",
-  "toolbar.outTitle": "将当前位置设为出点 (O)",
-  "toolbar.iframe": "关键帧",
-  "toolbar.iframeAlignedTitle": "入点已对齐关键帧，可触发无损直切",
-  "toolbar.alignLabel": "对齐 ({offset})",
-  "toolbar.alignTitle": "距最近关键帧偏移 {offset}，点击立即对齐",
-  "toolbar.audioTrackAria": "选择音轨",
-  "toolbar.audioTrackTitle": "选择用于检测静音和波形的音轨",
-  "toolbar.trackFallback": "音轨 A{num}",
-  "toolbar.silenceThresholdAria": "静音检测阈值 (dB)",
-  "toolbar.silenceThresholdTitle": "静音阈值：{db} dB",
-  "toolbar.minSilenceAria": "最短静音判定时长",
-  "toolbar.minSilenceTitle": "判定为静音的最短停顿时长",
-  "toolbar.auto": "自动",
-  "toolbar.autoBusy": "检测中...",
-  "toolbar.autoTitle": "分析音轨响度并自动推荐静音阈值",
-  "toolbar.strip": "去静音",
-  "toolbar.stripTitle": "根据静音检测结果重新生成有效片段",
-  "toolbar.nextHighlightTitle": "跳转到下一个高光峰值点 (H)",
-  "toolbar.reel": "高光",
-  "toolbar.reelTitle": "围绕高光时刻生成集锦片段 (Ctrl+Z 撤销)",
-  "toolbar.kept": "保留",
-  "toolbar.saved": "省去",
-  "toolbar.zoomOutAria": "缩小时间轴",
-  "toolbar.zoomOutTitle": "缩小时间轴 (-)",
-  "toolbar.zoomInAria": "放大时间轴",
-  "toolbar.zoomInTitle": "放大时间轴 (+)",
-
-  "player.previewUnavailable": "当前编码或容器暂不支持内置预览",
-  "player.previewUnavailableHint": "仍可正常拖动时间轴、查看静音区间并通过 FFmpeg 导出。",
-  "player.prevFrameAria": "后退一帧",
-  "player.prevFrameTitle": "上一帧 (左方向键)",
-  "player.play": "播放",
-  "player.pause": "暂停",
-  "player.playTitle": "播放 (空格 / K)",
-  "player.pauseTitle": "暂停 (空格 / K)",
-  "player.nextFrameAria": "前进一帧",
-  "player.nextFrameTitle": "下一帧 (右方向键)",
-  "player.skipSilence": "跳过静音",
-  "player.skipSilenceTitle": "预览播放时自动跳过静音段 (S)",
-  "player.speedAria": "倍速播放",
-  "player.speedTitle": "切换倍速 1x / 1.5x / 2x / 4x (L)",
-  "player.mute": "静音",
-  "player.unmute": "取消静音",
-  "player.snapshot": "保存当前帧截图",
-  "player.snapshotTitle": "保存当前帧截图 (P)",
-  "player.fullscreen": "全屏",
-
-  "timeline.title": "拖动橙色手柄修剪范围 · 点击底部片段选中，右键移除 · 滚轮缩放时间轴",
-
-  "export.menuAria": "导出选项",
-  "export.actionsHeading": "导出操作",
-  "export.selectedRange": "导出当前选区",
-  "export.mergeClips": "无缝合并片段",
-  "export.clipsSuffix": "{count} 片段",
-  "export.batchClips": "批量分段导出",
-  "export.separate": "独立文件",
-  "export.nleTimeline": "导出剪辑工程",
-  "export.extractAudio": "仅提取音轨",
-  "export.containerFormat": "封装格式",
-  "export.keepSource": "保持原格式",
-  "export.original": "原格式",
-  "export.outputFolder": "输出目录",
-  "export.reset": "重置",
-  "export.resetTitle": "恢复默认（源视频目录）",
-  "export.sameAsSourceTitle": "与源视频同目录",
-  "export.sameAsSource": "与源视频同目录",
-  "export.choose": "选择",
-
-  "inspector.title": "媒体信息",
-  "inspector.closeAria": "关闭媒体信息",
-  "inspector.closeTitle": "关闭 (Esc)",
-  "inspector.sourceFile": "源文件",
-  "inspector.videoStream": "视频流",
-  "inspector.audioStream": "音频流",
-  "inspector.codec": "编码",
-  "inspector.profile": "规格",
-  "inspector.resolution": "分辨率",
-  "inspector.frameRate": "帧率",
-  "inspector.duration": "时长",
-  "inspector.keyframes": "关键帧 (I-Frame)",
-  "inspector.avgGop": "平均 GOP 间隔",
-  "inspector.tracks": "音轨数",
-  "inspector.meanVolume": "平均响度",
-  "inspector.maxVolume": "峰值响度",
-  "inspector.recThreshold": "建议静音阈值",
-  "inspector.silenceSummary": "静音分析概览",
-  "inspector.silenceGaps": "静音区间",
-  "inspector.activeClips": "有效片段",
-  "inspector.keptTime": "保留时长",
-  "inspector.savedPercent": "省去 ({percent}%)",
-  "inspector.readyHint": "已就绪，支持无损流拷贝",
-  "inspector.done": "完成",
-
-  "shortcuts.title": "快捷键",
-  "shortcuts.closeAria": "关闭快捷键面板",
-  "shortcuts.footerHint": "按 Esc 关闭",
-  "shortcuts.group.playback": "播放控制",
-  "shortcuts.group.timeline": "时间轴与剪辑",
-  "shortcuts.group.file": "文件与导出",
-  "shortcuts.item.playPause": "播放 / 暂停",
-  "shortcuts.item.rewind": "快退 2 秒",
-  "shortcuts.item.speed": "切换倍速 (1x – 4x)",
-  "shortcuts.item.stepFrame": "后退 / 前进一帧",
-  "shortcuts.item.jumpKeyframe": "跳至上一 / 下一关键帧",
-  "shortcuts.item.skipSilence": "开关静音跳过预览",
-  "shortcuts.item.markIn": "在指针处设入点",
-  "shortcuts.item.markOut": "在指针处设出点",
-  "shortcuts.item.split": "在指针处分割片段",
-  "shortcuts.item.removeClip": "删除当前选中片段",
-  "shortcuts.item.nextHighlight": "跳至下一高光时刻",
-  "shortcuts.item.zoom": "放大 / 缩小时间轴",
-  "shortcuts.item.undoRedo": "撤销 / 重做片段编辑",
-  "shortcuts.item.open": "打开或切换视频",
-  "shortcuts.item.info": "开关媒体信息面板",
-  "shortcuts.item.snapshot": "保存当前帧截图",
-  "shortcuts.item.exportRange": "导出当前选区",
-
-  "toast.dismissAria": "关闭通知",
-
-  "status.ready": "就绪",
-  "status.nothingToUndo": "暂无可撤销的操作",
-  "status.undidEdit": "已撤销（当前 {count} 个片段）",
-  "status.nothingToRedo": "暂无可重做的操作",
-  "status.redidEdit": "已重做（当前 {count} 个片段）",
-  "status.analyzingMedia": "正在分析媒体...",
-  "status.readySummary": "就绪 · {keyframes} 关键帧 · {silences} 处静音 · {tracksNote}",
-  "status.noAudioTrack": "无音轨",
-  "status.oneAudioTrack": "1 条音轨",
-  "status.multiAudioTracks": "{count} 条音轨",
-  "status.browserPreviewMode": "浏览器预览模式（媒体分析与导出需在桌面端运行）",
-  "status.analyzeFailed": "媒体分析失败",
-  "toast.openMediaFailed": "无法打开媒体",
-  "status.outputDirSet": "输出目录已设为 {dir}",
-  "toast.outputDirUpdated": "输出目录已更新",
-  "status.outputDirReset": "输出目录已恢复为源视频所在文件夹",
-  "toast.outputDirReset": "输出目录已重置",
-  "toast.outputDirResetDesc": "导出文件将保存于源视频同级目录。",
-  "status.trackScanSummary": "音轨 A{track} · {silences} 处静音 · {clips} 个片段",
-  "status.thresholdRescanSummary": "阈值 {db} dB ({minDur}s) · {silences} 处静音 · {clips} 个片段",
-  "status.rescanFailed": "静音重新扫描失败",
-  "status.scanningTrack": "正在扫描音轨 A{track}...",
-  "status.noHighlights": "未检测到高光峰值点",
-  "status.jumpedHighlight": "已跳转至 {time}s 高光时刻",
-  "status.noHighlightPeaks": "暂无可用高光点",
-  "status.createdHighlights": "已生成 {count} 个高光片段 (Ctrl+Z 可撤销)",
-  "status.snappedInKeyframe": "已将入点对齐到 {time}s 关键帧",
-  "status.prevKeyframe": "上一个关键帧：{time}s",
-  "status.nextKeyframe": "下一个关键帧：{time}s",
-  "status.splitClipAt": "已在 {time}s 分割片段（共 {count} 个）",
-  "status.movePlayheadInside": "请将播放指针移入有效片段内再执行分割",
-  "status.playbackSpeed": "播放倍速：{rate}x",
-  "status.skipSilenceEnabled": "已开启自动跳过静音预览",
-  "status.skipSilenceDisabled": "已关闭自动跳过静音预览",
-  "status.measuringLoudness": "正在测算音频响度...",
-  "status.calibratedThreshold": "已自动校准阈值为 {db} dB（{count} 个片段）",
-  "toast.calibratedTitle": "静音阈值已校准为 {db} dB",
-  "toast.calibratedDesc": "均值 {mean} dB · 峰值 {max} dB · {count} 个有效片段",
-  "status.calibrationFailed": "静音阈值校准失败",
-  "toast.calibrationFailed": "阈值校准失败",
-  "status.appliedSilenceRemoval": "已按静音检测结果保留 {count} 个有效片段",
-  "status.noSilencesDetected": "当前未检测到静音区间",
-  "status.clipSelected": "已选中片段 #{index} ({start}s – {end}s)",
-  "status.removedClip": "已移除片段 #{index} (Ctrl+Z 可撤销)",
-  "status.invalidRange": "入点时间必须早于出点时间",
-  "toast.invalidRangeTitle": "无效选区范围",
-  "toast.invalidRangeDesc": "导出前请确保入点位于出点之前。",
-  "status.exportingRange": "正在导出选区（{mode}）...",
-  "status.exportedCutIn": "片段已导出（耗时 {ms}ms）",
-  "toast.exportedMode": "导出成功（{mode}）",
-  "status.tauriRequiredExport": "导出功能需在桌面客户端中运行",
-  "status.exportFailed": "导出失败",
-  "status.batchExporting": "正在批量导出 {count} 个片段（{mode}）...",
-  "status.batchExported": "已批量导出 {count} 个片段（耗时 {ms}ms）",
-  "toast.exportedClipsCount": "已成功导出 {count} 个片段",
-  "status.tauriRequiredBatch": "批量导出需在桌面客户端中运行",
-  "status.batchExportFailed": "批量导出失败",
-  "status.mergingClips": "正在无缝合并 {count} 个片段（{mode}）...",
-  "status.mergedClipsIn": "已合并 {count} 个片段（耗时 {ms}ms）",
-  "toast.mergedClipsMode": "合并成功 · {count} 片段（{mode}）",
-  "status.tauriRequiredMerge": "合并导出需在桌面客户端中运行",
-  "status.mergeExportFailed": "合并导出失败",
-  "status.exportingNle": "正在导出非编工程时间线 (.edl & .fcpxml)...",
-  "status.exportedNle": "已导出剪辑工程（共 {count} 条事件）",
-  "toast.exportedNleTitle": "已导出剪辑工程（{count} 条事件）",
-  "toast.exportedNleDesc": "已同时生成 .edl 与 .fcpxml 文件。",
-  "status.tauriRequiredNle": "工程导出需在桌面客户端中运行",
-  "status.nleExportFailed": "工程时间线导出失败",
-  "toast.nleExportFailed": "工程导出失败",
-  "status.savingSnapshot": "正在保存 {time}s 画面截图...",
-  "status.snapshotSaved": "截图已保存（耗时 {ms}ms）",
-  "toast.snapshotSaved": "帧截图已保存",
-  "status.tauriRequiredSnapshot": "截图功能需在桌面客户端中运行",
-  "status.snapshotFailed": "帧截图失败",
-  "status.extractingAudio": "正在提取音轨 (.{fmt})...",
-  "status.audioExtracted": "音轨已提取（耗时 {ms}ms）",
-  "toast.audioExtracted": "音轨提取成功 (.{fmt})",
-  "status.tauriRequiredAudio": "音频提取需在桌面客户端中运行",
-  "status.audioFailed": "音轨提取失败",
-  "status.cutModeUpdated": "剪辑模式：{mode}",
-  "status.containerUpdated": "输出容器：{fmt}",
-  "toast.installCmdCopied": "已复制安装命令",
-  "toast.ffmpegBinDir": "FFmpeg 可执行文件目录",
-  "toast.ffmpegBinDirDesc": "请将 ffmpeg 与 ffprobe 放入该目录后重启应用。",
-  "toast.revealFailed": "无法打开目录",
-};
-
 const DICTIONARIES: Record<Locale, Record<TranslationKey, string>> = {
+  "zh-CN": zhCN,
+  "zh-TW": zhTW,
   en,
-  zh,
+  ja,
+  ko,
+  es,
+  fr,
+  de,
 };
+
+export function normalizeLocale(raw: string | null | undefined): Locale | null {
+  if (!raw) return null;
+  const lower = raw.trim().toLowerCase();
+  if (!lower) return null;
+
+  if (
+    lower === "zh-tw" ||
+    lower === "zh-hk" ||
+    lower === "zh-mo" ||
+    lower.startsWith("zh-hant")
+  ) {
+    return "zh-TW";
+  }
+  if (lower === "zh" || lower.startsWith("zh")) {
+    return "zh-CN";
+  }
+  if (lower.startsWith("ja")) return "ja";
+  if (lower.startsWith("ko")) return "ko";
+  if (lower.startsWith("es")) return "es";
+  if (lower.startsWith("fr")) return "fr";
+  if (lower.startsWith("de")) return "de";
+  if (lower.startsWith("en")) return "en";
+
+  return null;
+}
 
 function detectInitialLocale(): Locale {
   if (typeof window !== "undefined") {
     try {
-      const saved = window.localStorage.getItem(LOCALE_STORAGE_KEY);
-      if (saved === "zh" || saved === "en") {
-        return saved;
-      }
+      const saved = normalizeLocale(window.localStorage.getItem(LOCALE_STORAGE_KEY));
+      if (saved) return saved;
     } catch {
       // Ignore storage access restrictions
     }
 
-    const navLang =
-      typeof navigator !== "undefined" ? navigator.language || "" : "";
-    if (/^zh\b/i.test(navLang)) {
-      return "zh";
+    if (typeof navigator !== "undefined") {
+      const candidates =
+        Array.isArray(navigator.languages) && navigator.languages.length > 0
+          ? navigator.languages
+          : [navigator.language];
+      for (const candidate of candidates) {
+        const matched = normalizeLocale(candidate);
+        if (matched) return matched;
+      }
     }
   }
   return "en";
@@ -563,8 +93,8 @@ function detectInitialLocale(): Locale {
 
 interface I18nContextValue {
   locale: Locale;
+  currentLocaleOption: LocaleOption;
   setLocale: (next: Locale) => void;
-  toggleLocale: () => void;
   t: (key: TranslationKey, params?: Record<string, string | number>) => string;
 }
 
@@ -575,6 +105,9 @@ export const I18nProvider: React.FC<{ children: React.ReactNode }> = ({
 }) => {
   const [locale, setLocaleState] = useState<Locale>(detectInitialLocale);
 
+  const currentLocaleOption =
+    SUPPORTED_LOCALES.find((item) => item.code === locale) ?? SUPPORTED_LOCALES[2];
+
   useEffect(() => {
     try {
       window.localStorage.setItem(LOCALE_STORAGE_KEY, locale);
@@ -582,16 +115,12 @@ export const I18nProvider: React.FC<{ children: React.ReactNode }> = ({
       // Ignore storage access restrictions
     }
     if (typeof document !== "undefined") {
-      document.documentElement.lang = locale === "zh" ? "zh-CN" : "en";
+      document.documentElement.lang = currentLocaleOption.htmlLang;
     }
-  }, [locale]);
+  }, [locale, currentLocaleOption.htmlLang]);
 
   const setLocale = useCallback((next: Locale) => {
     setLocaleState(next);
-  }, []);
-
-  const toggleLocale = useCallback(() => {
-    setLocaleState((prev) => (prev === "zh" ? "en" : "zh"));
   }, []);
 
   const t = useCallback(
@@ -608,7 +137,9 @@ export const I18nProvider: React.FC<{ children: React.ReactNode }> = ({
   );
 
   return (
-    <I18nContext.Provider value={{ locale, setLocale, toggleLocale, t }}>
+    <I18nContext.Provider
+      value={{ locale, currentLocaleOption, setLocale, t }}
+    >
       {children}
     </I18nContext.Provider>
   );

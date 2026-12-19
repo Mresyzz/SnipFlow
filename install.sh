@@ -4,7 +4,7 @@ set -eu
 
 REPO="Mresyzz/SnipFlow"
 BINARY_NAME="snipflow"
-FALLBACK_VERSION="v0.7.6"
+FALLBACK_VERSION="v0.7.7"
 
 # 1. Determine installation directory
 INSTALL_DIR="${SNIPFLOW_INSTALL_DIR:-"$HOME/.local/bin"}"

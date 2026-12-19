@@ -151,6 +151,13 @@ export function useShortcuts({
           }
           break;
         case "Enter":
+          if (
+            target?.closest(
+              'button, a, [role="menuitem"], [role="menuitemradio"], [role="radio"]'
+            )
+          ) {
+            return;
+          }
           e.preventDefault();
           triggerExport();
           break;
@@ -178,12 +185,14 @@ export function useShortcuts({
           }
           break;
         case "Equal":
+        case "NumpadAdd":
           if (zoomIn) {
             e.preventDefault();
             zoomIn();
           }
           break;
         case "Minus":
+        case "NumpadSubtract":
           if (zoomOut) {
             e.preventDefault();
             zoomOut();

@@ -5,6 +5,7 @@ import { TimelineCanvas } from "./components/TimelineCanvas";
 import { Toolbar } from "./components/Toolbar";
 import { MediaInspectorModal } from "./components/MediaInspectorModal";
 import { ExportPopover } from "./components/ExportPopover";
+import { LanguagePopover } from "./components/LanguagePopover";
 import { ShortcutsModal } from "./components/ShortcutsModal";
 import { ToastContainer, ToastMessage, ToastVariant } from "./components/ToastContainer";
 import { useShortcuts } from "./hooks/useShortcuts";
@@ -30,11 +31,59 @@ import {
   Download,
   Zap,
   ChevronDown,
+  ChevronUp,
   Loader2,
   HelpCircle,
   Info,
   Languages,
 } from "lucide-react";
+
+const PREFS_STORAGE_KEY = "snipflow.prefs";
+const ALLOWED_MIN_SILENCES = [0.3, 0.5, 0.8, 1.2] as const;
+
+interface SavedPrefs {
+  cutMode: CutMode;
+  noiseDb: number;
+  minSilenceDuration: number;
+  isMagneticSnapEnabled: boolean;
+}
+
+function loadSavedPrefs(): SavedPrefs {
+  const defaults: SavedPrefs = {
+    cutMode: "smart_copy",
+    noiseDb: -30,
+    minSilenceDuration: 0.5,
+    isMagneticSnapEnabled: true,
+  };
+  if (typeof window === "undefined") return defaults;
+  try {
+    const raw = window.localStorage.getItem(PREFS_STORAGE_KEY);
+    if (!raw) return defaults;
+    const parsed = JSON.parse(raw) as Partial<SavedPrefs>;
+    const cutMode: CutMode =
+      parsed.cutMode === "stream_copy" ||
+      parsed.cutMode === "smart_copy" ||
+      parsed.cutMode === "exact_frame"
+        ? parsed.cutMode
+        : defaults.cutMode;
+    const noiseDb =
+      typeof parsed.noiseDb === "number" && Number.isFinite(parsed.noiseDb)
+        ? Math.max(-50, Math.min(-15, Math.round(parsed.noiseDb)))
+        : defaults.noiseDb;
+    const minSilenceDuration = ALLOWED_MIN_SILENCES.includes(
+      parsed.minSilenceDuration as (typeof ALLOWED_MIN_SILENCES)[number]
+    )
+      ? (parsed.minSilenceDuration as number)
+      : defaults.minSilenceDuration;
+    const isMagneticSnapEnabled =
+      typeof parsed.isMagneticSnapEnabled === "boolean"
+        ? parsed.isMagneticSnapEnabled
+        : defaults.isMagneticSnapEnabled;
+    return { cutMode, noiseDb, minSilenceDuration, isMagneticSnapEnabled };
+  } catch {
+    return defaults;
+  }
+}
 
 type StatusParamValue =
   | string
@@ -164,10 +213,15 @@ function cutModeLabelKey(mode: CutMode): TranslationKey {
 }
 
 export const App: React.FC = () => {
-  const { t, toggleLocale } = useI18n();
+  const { t, currentLocaleOption } = useI18n();
   const isTauri = isTauriRuntime();
   const browserFileInputRef = useRef<HTMLInputElement | null>(null);
   const exportMenuTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const languageMenuTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const initialPrefsRef = useRef<SavedPrefs | null>(null);
+  if (!initialPrefsRef.current) {
+    initialPrefsRef.current = loadSavedPrefs();
+  }
 
   const [filePath, setFilePath] = useState<string | null>(null);
   const [videoUrl, setVideoUrl] = useState<string | null>(null);
@@ -196,19 +250,24 @@ export const App: React.FC = () => {
 
   const [inPoint, setInPoint] = useState<number | null>(null);
   const [outPoint, setOutPoint] = useState<number | null>(null);
-  const [isMagneticSnapEnabled, setIsMagneticSnapEnabled] = useState<boolean>(true);
-  const [noiseDb, setNoiseDb] = useState<number>(-30);
-  const [minSilenceDuration, setMinSilenceDuration] = useState<number>(0.5);
+  const [isMagneticSnapEnabled, setIsMagneticSnapEnabled] = useState<boolean>(
+    initialPrefsRef.current.isMagneticSnapEnabled
+  );
+  const [noiseDb, setNoiseDb] = useState<number>(initialPrefsRef.current.noiseDb);
+  const [minSilenceDuration, setMinSilenceDuration] = useState<number>(
+    initialPrefsRef.current.minSilenceDuration
+  );
   const [zoomLevel, setZoomLevel] = useState<number>(1);
   const [customOutputDir, setCustomOutputDir] = useState<string | null>(null);
 
-  const [cutMode, setCutMode] = useState<CutMode>("smart_copy");
+  const [cutMode, setCutMode] = useState<CutMode>(initialPrefsRef.current.cutMode);
   const [containerFormat, setContainerFormat] = useState<ContainerFormat>("auto");
   const [isCalibrating, setIsCalibrating] = useState<boolean>(false);
   const [inspectionData, setInspectionData] = useState<MediaInspection | null>(null);
   const [isInspectorOpen, setIsInspectorOpen] = useState<boolean>(false);
   const [isShortcutsOpen, setIsShortcutsOpen] = useState<boolean>(false);
   const [isExportMenuOpen, setIsExportMenuOpen] = useState<boolean>(false);
+  const [isLanguageMenuOpen, setIsLanguageMenuOpen] = useState<boolean>(false);
   const [volumeProfile, setVolumeProfile] = useState<AudioVolumeProfile | null>(null);
 
   const [isExporting, setIsExporting] = useState<boolean>(false);
@@ -223,11 +282,39 @@ export const App: React.FC = () => {
   selectedClipIndexRef.current = selectedClipIndex;
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const toastSeqRef = useRef<number>(0);
+  const blobUrlRef = useRef<string | null>(null);
+
+  const replaceActiveBlobUrl = useCallback((nextBlob?: string | null) => {
+    if (blobUrlRef.current && blobUrlRef.current !== nextBlob) {
+      URL.revokeObjectURL(blobUrlRef.current);
+    }
+    blobUrlRef.current = nextBlob && nextBlob.startsWith("blob:") ? nextBlob : null;
+  }, []);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        PREFS_STORAGE_KEY,
+        JSON.stringify({
+          cutMode,
+          noiseDb,
+          minSilenceDuration,
+          isMagneticSnapEnabled,
+        })
+      );
+    } catch {
+      // Ignore storage access restrictions
+    }
+  }, [cutMode, noiseDb, minSilenceDuration, isMagneticSnapEnabled]);
 
   useEffect(() => {
     return () => {
       if (debounceTimerRef.current) {
         clearTimeout(debounceTimerRef.current);
+      }
+      if (blobUrlRef.current) {
+        URL.revokeObjectURL(blobUrlRef.current);
+        blobUrlRef.current = null;
       }
     };
   }, []);
@@ -386,8 +473,11 @@ export const App: React.FC = () => {
           setVolumeProfile(null);
 
           try {
-            setVideoUrl(convertFileSrc(selectedPath));
+            const converted = convertFileSrc(selectedPath);
+            replaceActiveBlobUrl(null);
+            setVideoUrl(converted);
           } catch {
+            replaceActiveBlobUrl(blobUrl ?? null);
             setVideoUrl(blobUrl ?? null);
           }
 
@@ -448,6 +538,7 @@ export const App: React.FC = () => {
           setRedoStack([]);
           setVolumeProfile(null);
           setPeakHighlights([]);
+          replaceActiveBlobUrl(blobUrl ?? null);
           setVideoUrl(blobUrl ?? null);
           setStatusKey("status.browserPreviewMode");
           setStatusTone("idle");
@@ -469,7 +560,7 @@ export const App: React.FC = () => {
         }
       }
     },
-    [noiseDb, minSilenceDuration, selectedTrackIndex, pushToast, setStatusKey, t]
+    [noiseDb, minSilenceDuration, selectedTrackIndex, pushToast, setStatusKey, replaceActiveBlobUrl, t]
   );
 
   // Open native file dialog (Ctrl+O)
@@ -1330,9 +1421,9 @@ export const App: React.FC = () => {
     [filePath, inPoint, outPoint, selectedTrackIndex, customOutputDir, pushToast, setStatusKey, t]
   );
 
-  // Global keyboard shortcuts (paused while modals are open)
+  // Global keyboard shortcuts (paused while modals or menus are open)
   useShortcuts({
-    enabled: !isInspectorOpen && !isShortcutsOpen,
+    enabled: !isInspectorOpen && !isShortcutsOpen && !isExportMenuOpen && !isLanguageMenuOpen,
     togglePlay: () => setIsPlaying((prev) => !prev),
     markIn: () => {
       pushUndoSnapshot(activeSegments);
@@ -1405,6 +1496,8 @@ export const App: React.FC = () => {
       {/* Browser-preview fallback file picker (never rendered in Tauri desktop runtime) */}
       {!isTauri && (
         <input
+          id="app-video-input"
+          name="videoFile"
           ref={browserFileInputRef}
           type="file"
           accept="video/mp4,video/x-matroska,video/quicktime,video/webm"
@@ -1846,16 +1939,38 @@ export const App: React.FC = () => {
               )}
             </span>
           )}
-          <button
-            type="button"
-            onClick={toggleLocale}
-            title={t("app.switchLanguageTitle")}
-            aria-label={t("app.switchLanguageTitle")}
-            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] text-[#a1a6b4] hover:text-[#eceef2] hover:bg-white/[0.06] whitespace-nowrap active:scale-[0.97] transition-[transform,color,background-color] duration-150 cursor-pointer"
-          >
-            <Languages className="w-3 h-3" />
-            <span>{t("app.languageButton")}</span>
-          </button>
+          <div className="relative">
+            <button
+              ref={languageMenuTriggerRef}
+              type="button"
+              onClick={() => {
+                setIsExportMenuOpen(false);
+                setIsLanguageMenuOpen((prev) => !prev);
+              }}
+              aria-haspopup="menu"
+              aria-expanded={isLanguageMenuOpen}
+              title={t("app.switchLanguageTitle")}
+              aria-label={t("app.switchLanguageTitle")}
+              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] whitespace-nowrap active:scale-[0.97] transition-[transform,color,background-color] duration-150 cursor-pointer ${
+                isLanguageMenuOpen
+                  ? "bg-white/[0.1] text-[#eceef2]"
+                  : "text-[#a1a6b4] hover:text-[#eceef2] hover:bg-white/[0.06]"
+              }`}
+            >
+              <Languages className="w-3 h-3" />
+              <span>{currentLocaleOption.nativeLabel}</span>
+              <ChevronUp
+                className={`w-2.5 h-2.5 transition-transform duration-150 ${
+                  isLanguageMenuOpen ? "rotate-180" : ""
+                }`}
+              />
+            </button>
+            <LanguagePopover
+              isOpen={isLanguageMenuOpen}
+              onClose={() => setIsLanguageMenuOpen(false)}
+              triggerRef={languageMenuTriggerRef}
+            />
+          </div>
           <button
             type="button"
             onClick={() => setIsShortcutsOpen(true)}
