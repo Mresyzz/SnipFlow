@@ -58,7 +58,7 @@ fn detect_audio_ebur128_peaks(video_path: &Path, peak_threshold_lufs: f64) -> Re
     cmd.arg(video_path);
     cmd.args([
         "-af",
-        "highpass=f=120,lowpass=f=6000,ebur128=metadata=1",
+        "highpass=f=120,lowpass=f=6000,ebur128=framelog=info",
         "-f",
         "null",
         "-",

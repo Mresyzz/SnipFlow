@@ -2,11 +2,12 @@ use std::path::PathBuf;
 use serde::Serialize;
 use tauri::command;
 use snipflow::{
-    check_keyframe_alignment, detect_peak_highlights, detect_silence_track, find_binary,
-    find_nearest_keyframe, generate_waveform_peaks, get_audio_streams, get_duration,
-    get_internal_bin_dir, get_keyframes, invert_silence_with_padding_and_filter,
-    probe_audio_volume, validate_media_file, AudioStreamInfo, AudioVolumeProfile,
-    KeyframeAlignment, MediaContainerValidation,
+    check_keyframe_alignment, detect_peak_highlights, detect_silence_track,
+    detect_silence_track_with_duration, find_binary, find_nearest_keyframe,
+    generate_waveform_peaks, get_audio_streams, get_internal_bin_dir, get_keyframes,
+    invert_silence_with_padding_and_filter, probe_audio_volume, probe_media_summary,
+    validate_media_file, AudioStreamInfo, AudioVolumeProfile, KeyframeAlignment,
+    MediaContainerValidation,
 };
 
 #[derive(Serialize, Clone, Debug)]
@@ -140,50 +141,50 @@ pub async fn inspect_media_cmd(
             return Err(format!("File does not exist: {file_path}"));
         }
 
-        // Validate container and streams
-        let validation = validate_media_file(&path).map_err(|e| e.to_string())?;
+        // Single-pass ffprobe validation and audio track discovery
+        let (validation, audio_tracks) = probe_media_summary(&path).map_err(|e| e.to_string())?;
         if !validation.is_valid {
             return Err(validation.error_message.unwrap_or_else(|| "Invalid media container".to_string()));
         }
 
-        // Probe duration and audio stream metadata
-        let probed_duration = if validation.duration > 0.0 {
-            validation.duration
-        } else {
-            get_duration(&path).unwrap_or(0.0)
-        };
-        let audio_tracks = get_audio_streams(&path).unwrap_or_default();
+        let probed_duration = validation.duration;
         let has_audio = !audio_tracks.is_empty();
         let db = noise_db.unwrap_or(-30.0);
         let min_dur = min_silence_duration.unwrap_or(0.5);
 
-        // Run read-only analysis passes concurrently across CPU threads
-        let (keyframes, peak_highlights, silence_intervals, waveform_peaks) =
-            std::thread::scope(|s| {
-                let kf_handle = s.spawn(|| get_keyframes(&path).unwrap_or_default());
-                let hl_handle = s.spawn(|| detect_peak_highlights(&path, -14.0).unwrap_or_default());
-                let sil_handle = s.spawn(|| {
-                    if has_audio {
-                        detect_silence_track(&path, db, min_dur, track_index).unwrap_or_default()
-                    } else {
-                        Vec::new()
-                    }
-                });
-                let wave_handle = s.spawn(|| {
-                    if has_audio {
-                        generate_waveform_peaks(&path, 1200, track_index).unwrap_or_default()
-                    } else {
-                        Vec::new()
-                    }
-                });
-
-                (
-                    kf_handle.join().unwrap_or_default(),
-                    hl_handle.join().unwrap_or_default(),
-                    sil_handle.join().unwrap_or_default(),
-                    wave_handle.join().unwrap_or_default(),
-                )
+        // Run fast read-only analysis passes concurrently; heavy highlight decoding runs asynchronously afterwards
+        let (keyframes, silence_intervals, waveform_peaks) = std::thread::scope(|s| {
+            let kf_handle = s.spawn(|| get_keyframes(&path).unwrap_or_default());
+            let sil_handle = s.spawn(|| {
+                if has_audio {
+                    detect_silence_track_with_duration(
+                        &path,
+                        db,
+                        min_dur,
+                        track_index,
+                        Some(probed_duration),
+                    )
+                    .unwrap_or_default()
+                } else {
+                    Vec::new()
+                }
             });
+            let wave_handle = s.spawn(|| {
+                if has_audio {
+                    generate_waveform_peaks(&path, 1200, track_index).unwrap_or_default()
+                } else {
+                    Vec::new()
+                }
+            });
+
+            (
+                kf_handle.join().unwrap_or_default(),
+                sil_handle.join().unwrap_or_default(),
+                wave_handle.join().unwrap_or_default(),
+            )
+        });
+
+        let peak_highlights = Vec::new();
 
         // Fallback duration if MKV/TS header lacked format/stream duration
         let duration = if probed_duration > 0.0 {

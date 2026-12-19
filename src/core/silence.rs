@@ -90,21 +90,16 @@ pub fn probe_audio_volume(
 }
 
 /// Detects silent intervals on a specific audio track using an 85Hz-7800Hz bandpass filter.
-/// The exported audio stream itself is not modified.
-pub fn detect_silence_track(
+/// When `known_duration` is provided, skips redundant ffprobe stream and duration queries.
+pub fn detect_silence_track_with_duration(
     video_path: &Path,
     noise_db: f64,
     min_duration: f64,
     track_index: Option<usize>,
+    known_duration: Option<f64>,
 ) -> Result<Vec<(f64, f64)>> {
     if !video_path.exists() {
         return Err(SnipFlowError::FileNotFound(video_path.to_path_buf()));
-    }
-
-    // Safety guard: if container has no audio streams, exit safely without crashing FFmpeg
-    let tracks = get_audio_streams(video_path)?;
-    if tracks.is_empty() {
-        return Ok(Vec::new());
     }
 
     if min_duration <= 0.0 {
@@ -113,6 +108,16 @@ pub fn detect_silence_track(
             end: min_duration,
         });
     }
+
+    let total_duration = if let Some(d) = known_duration {
+        Some(d)
+    } else {
+        let tracks = get_audio_streams(video_path)?;
+        if tracks.is_empty() {
+            return Ok(Vec::new());
+        }
+        get_duration(video_path).ok()
+    };
 
     let normalized_db = if noise_db > 0.0 { -noise_db } else { noise_db };
     let ffmpeg_path = find_binary("ffmpeg")?;
@@ -146,8 +151,18 @@ pub fn detect_silence_track(
     let output = run_command(&mut cmd, "ffmpeg detect silence")?;
     let stderr = String::from_utf8_lossy(&output.stderr);
 
-    let total_duration = get_duration(video_path).ok();
     parse_silencedetect_logs(&stderr, total_duration)
+}
+
+/// Detects silent intervals on a specific audio track using an 85Hz-7800Hz bandpass filter.
+/// The exported audio stream itself is not modified.
+pub fn detect_silence_track(
+    video_path: &Path,
+    noise_db: f64,
+    min_duration: f64,
+    track_index: Option<usize>,
+) -> Result<Vec<(f64, f64)>> {
+    detect_silence_track_with_duration(video_path, noise_db, min_duration, track_index, None)
 }
 
 /// Detects silent intervals on the primary audio track.

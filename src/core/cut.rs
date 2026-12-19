@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use serde::{Deserialize, Serialize};
-use crate::core::ffmpeg::{find_binary, run_command};
+use crate::core::ffmpeg::{find_binary, probe_media_summary, run_command, MediaContainerValidation};
 use crate::core::keyframe::get_keyframes;
 use crate::error::{Result, SnipFlowError};
 
@@ -58,12 +58,113 @@ fn resolve_abs_path(path: &Path) -> PathBuf {
     }
 }
 
-/// Checks whether the target container extension belongs to the MP4/MOV family supporting `+faststart`.
-fn is_mp4_family_container(path: &Path) -> bool {
+/// Returns `path` if it does not exist, or `<stem>_2.<ext>`, `<stem>_3.<ext>`, etc.
+pub fn unique_output_path(path: &Path) -> PathBuf {
+    if !path.exists() {
+        return path.to_path_buf();
+    }
+
+    let parent = path.parent().unwrap_or_else(|| Path::new(""));
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("output");
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+
+    for idx in 2..=10_000 {
+        let candidate_name = if ext.is_empty() {
+            format!("{stem}_{idx}")
+        } else {
+            format!("{stem}_{idx}.{ext}")
+        };
+        let candidate = parent.join(candidate_name);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let fallback_name = if ext.is_empty() {
+        format!("{stem}_{ts}")
+    } else {
+        format!("{stem}_{ts}.{ext}")
+    };
+    parent.join(fallback_name)
+}
+
+fn output_ext_lower(path: &Path) -> String {
     path.extension()
         .and_then(|e| e.to_str())
-        .map(|s| matches!(s.to_ascii_lowercase().as_str(), "mp4" | "mov" | "m4v"))
-        .unwrap_or(true)
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "mp4".to_string())
+}
+
+/// Checks whether the target container extension belongs to the MP4/MOV family supporting `+faststart`.
+fn is_mp4_family_container(path: &Path) -> bool {
+    matches!(output_ext_lower(path).as_str(), "mp4" | "mov" | "m4v")
+}
+
+fn is_webm_container(path: &Path) -> bool {
+    output_ext_lower(path) == "webm"
+}
+
+fn supports_subtitle_copy(path: &Path) -> bool {
+    matches!(output_ext_lower(path).as_str(), "mkv" | "mov")
+}
+
+#[derive(Default, Clone, Copy)]
+struct CutMediaMeta<'a> {
+    video_codec: Option<&'a str>,
+    video_profile: Option<&'a str>,
+    audio_codec: Option<&'a str>,
+    video_time_base: Option<u32>,
+}
+
+impl<'a> CutMediaMeta<'a> {
+    fn from_validation(validation: Option<&'a MediaContainerValidation>) -> Self {
+        match validation {
+            Some(v) => Self {
+                video_codec: v.video_codec.as_deref(),
+                video_profile: v.video_profile.as_deref(),
+                audio_codec: v.audio_codec.as_deref(),
+                video_time_base: v.video_time_base,
+            },
+            None => Self::default(),
+        }
+    }
+}
+
+fn resolve_x264_preset_and_profile(
+    video_profile: Option<&str>,
+) -> (&'static str, Option<&'static str>) {
+    let Some(raw) = video_profile else {
+        return ("veryfast", None);
+    };
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("baseline") {
+        ("ultrafast", Some("baseline"))
+    } else if lower.contains("main") && !lower.contains("10") {
+        ("veryfast", Some("main"))
+    } else if lower.contains("high")
+        && !lower.contains("10")
+        && !lower.contains("422")
+        && !lower.contains("444")
+    {
+        ("veryfast", Some("high"))
+    } else {
+        ("veryfast", None)
+    }
+}
+
+fn is_m4a_audio_copy_compatible(codec: Option<&str>) -> bool {
+    match codec {
+        Some(c) => matches!(c.to_ascii_lowercase().as_str(), "aac" | "alac" | "mp3"),
+        None => true,
+    }
 }
 
 /// Finds the first keyframe strictly after `start_sec` (beyond 1 frame margin) and before `end_sec`.
@@ -80,13 +181,14 @@ pub fn find_next_gop_boundary(keyframes: &[f64], start_sec: f64, end_sec: f64) -
         .find(|&kf| kf >= min_head && kf <= max_head)
 }
 
-/// Executes a single-pass stream copy or exact re-encode segment export with timestamp sanitization.
-fn execute_single_cut(
+/// Executes a single-pass stream copy or exact re-encode segment export with container-aware codecs.
+fn execute_single_cut_with_meta(
     video_path: &Path,
     start: f64,
     end: f64,
     output_path: &Path,
     exact_reencode: bool,
+    meta: CutMediaMeta<'_>,
 ) -> Result<()> {
     let ffmpeg_path = find_binary("ffmpeg")?;
     let mut cmd = Command::new(ffmpeg_path);
@@ -94,21 +196,24 @@ fn execute_single_cut(
     let start_str = format!("{:.3}", start);
     let duration_str = format!("{:.3}", end - start);
     let is_mp4_family = is_mp4_family_container(output_path);
+    let is_webm = is_webm_container(output_path);
+    let copy_subs = supports_subtitle_copy(output_path);
 
     if !exact_reencode {
-        // Stream copy with PTS regeneration and multi-track mapping
+        // Stream copy with PTS regeneration and container-safe track mapping
         cmd.args([
             "-y",
-            "-fflags", "+genpts+igndts+discardcorrupt",
+            "-fflags", "+genpts+discardcorrupt",
             "-ss", &start_str,
             "-t", &duration_str,
             "-i",
         ]);
         cmd.arg(video_path);
+        cmd.args(["-map", "0:v:0?", "-map", "0:a?"]);
+        if copy_subs {
+            cmd.args(["-map", "0:s?"]);
+        }
         cmd.args([
-            "-map", "0:v:0?",
-            "-map", "0:a?",
-            "-map", "0:s?",
             "-c", "copy",
             "-avoid_negative_ts", "make_zero",
             "-max_interleave_delta", "0",
@@ -118,29 +223,48 @@ fn execute_single_cut(
         }
         cmd.arg(output_path);
     } else {
-        // Re-encode segment for frame-exact boundaries
+        // Re-encode video and audio to guarantee sample-accurate boundaries without A/V drift
         cmd.args([
             "-y",
-            "-fflags", "+genpts+igndts+discardcorrupt",
             "-ss", &start_str,
             "-i",
         ]);
         cmd.arg(video_path);
-        cmd.args([
-            "-t", &duration_str,
-            "-map", "0:v:0?",
-            "-map", "0:a?",
-            "-map", "0:s?",
-            "-c:v", "libx264",
-            "-preset", "ultrafast",
-            "-crf", "18",
-            "-pix_fmt", "yuv420p",
-            "-c:a", "copy",
-            "-c:s", "copy",
-            "-avoid_negative_ts", "make_zero",
-        ]);
-        if is_mp4_family {
-            cmd.args(["-movflags", "+faststart"]);
+        cmd.args(["-t", &duration_str, "-map", "0:v:0?", "-map", "0:a?"]);
+
+        if is_webm {
+            cmd.args([
+                "-c:v", "libvpx-vp9",
+                "-crf", "30",
+                "-b:v", "0",
+                "-deadline", "realtime",
+                "-cpu-used", "4",
+                "-pix_fmt", "yuv420p",
+                "-c:a", "libopus",
+                "-avoid_negative_ts", "make_zero",
+            ]);
+        } else {
+            if copy_subs {
+                cmd.args(["-map", "0:s?", "-c:s", "copy"]);
+            }
+            let (preset, x264_profile) = resolve_x264_preset_and_profile(meta.video_profile);
+            cmd.args(["-c:v", "libx264", "-preset", preset]);
+            if let Some(profile) = x264_profile {
+                cmd.args(["-profile:v", profile]);
+            }
+            cmd.args(["-crf", "18", "-pix_fmt", "yuv420p"]);
+            if is_mp4_family {
+                if let Some(tb) = meta.video_time_base {
+                    cmd.args(["-video_track_timescale", &tb.to_string()]);
+                }
+            }
+            if meta.audio_codec.is_some() {
+                cmd.args(["-c:a", "aac", "-b:a", "192k"]);
+            }
+            cmd.args(["-avoid_negative_ts", "make_zero"]);
+            if is_mp4_family {
+                cmd.args(["-movflags", "+faststart"]);
+            }
         }
         cmd.arg(output_path);
     }
@@ -149,26 +273,55 @@ fn execute_single_cut(
     Ok(())
 }
 
-/// Executes GOP micro-smart-rendering using a pre-extracted keyframe slice.
-/// Re-encodes only the partial leading GOP up to the first I-frame, then performs
-/// a zero-reencode stream copy for the remaining body.
-fn execute_hybrid_smart_cut_with_keyframes(
+/// Executes GOP smart cutting for H.264 streams (outside WebM) and falls back to stream copy
+/// for non-H.264 codecs where libx264 head concatenation would mismatch the stream codec.
+fn execute_hybrid_smart_cut_with_meta(
     video_path: &Path,
     start: f64,
     end: f64,
     output_path: &Path,
     keyframes: &[f64],
+    meta: CutMediaMeta<'_>,
 ) -> Result<()> {
+    let is_h264 = meta
+        .video_codec
+        .map(|c| c.eq_ignore_ascii_case("h264"))
+        .unwrap_or(false);
+
+    if !is_h264 || is_webm_container(output_path) {
+        return execute_single_cut_with_meta(
+            video_path,
+            start,
+            end,
+            output_path,
+            false,
+            meta,
+        );
+    }
+
     // Check if `start` is already aligned to a keyframe within 18ms
     let is_start_aligned = keyframes.iter().any(|&kf| (kf - start).abs() < 0.018);
     if is_start_aligned {
-        return execute_single_cut(video_path, start, end, output_path, false);
+        return execute_single_cut_with_meta(
+            video_path,
+            start,
+            end,
+            output_path,
+            false,
+            meta,
+        );
     }
 
     // Find next keyframe boundary inside [start, end]
     let Some(next_kf) = find_next_gop_boundary(keyframes, start, end) else {
-        // Entire clip falls within a single GOP; fallback to fast exact encode
-        return execute_single_cut(video_path, start, end, output_path, true);
+        return execute_single_cut_with_meta(
+            video_path,
+            start,
+            end,
+            output_path,
+            true,
+            meta,
+        );
     };
 
     let timestamp = std::time::SystemTime::now()
@@ -188,15 +341,30 @@ fn execute_hybrid_smart_cut_with_keyframes(
     let concat_list_path = tmp_dir.join("concat_list.txt");
     let abs_output_path = resolve_abs_path(output_path);
     let is_mp4_family = is_mp4_family_container(&abs_output_path);
+    let copy_subs = supports_subtitle_copy(&abs_output_path);
 
     let step_result = (|| -> Result<()> {
         // 1. Micro-render the partial leading GOP [start -> next_kf]
-        execute_single_cut(video_path, start, next_kf, &head_path, true)?;
+        execute_single_cut_with_meta(
+            video_path,
+            start,
+            next_kf,
+            &head_path,
+            true,
+            meta,
+        )?;
 
-        // 2. Zero-reencode stream copy the remaining body [next_kf -> end]
-        execute_single_cut(video_path, next_kf, end, &body_path, false)?;
+        // 2. Stream copy the remaining body [next_kf -> end]
+        execute_single_cut_with_meta(
+            video_path,
+            next_kf,
+            end,
+            &body_path,
+            false,
+            meta,
+        )?;
 
-        // 3. Stitch head and body via concat demuxer (paths resolved relative to concat_list.txt dir)
+        // 3. Stitch head and body via concat demuxer
         let concat_list = format!("file '{head_name}'\nfile '{body_name}'\n");
         std::fs::write(&concat_list_path, concat_list)?;
 
@@ -210,12 +378,11 @@ fn execute_hybrid_smart_cut_with_keyframes(
             "-i",
         ]);
         cmd.arg(&concat_list_path);
-        cmd.args([
-            "-map", "0:v:0?",
-            "-map", "0:a?",
-            "-map", "0:s?",
-            "-c", "copy",
-        ]);
+        cmd.args(["-map", "0:v:0?", "-map", "0:a?"]);
+        if copy_subs {
+            cmd.args(["-map", "0:s?"]);
+        }
+        cmd.args(["-c", "copy"]);
         if is_mp4_family {
             cmd.args(["-movflags", "+faststart"]);
         }
@@ -227,15 +394,28 @@ fn execute_hybrid_smart_cut_with_keyframes(
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 
-    // If hybrid stitch fails due to incompatible codec parameters in container, fallback to ExactFrame
-    if step_result.is_err() {
-        return execute_single_cut(video_path, start, end, &abs_output_path, true);
+    let valid_output = step_result.is_ok()
+        && abs_output_path.is_file()
+        && std::fs::metadata(&abs_output_path)
+            .map(|m| m.len() > 0)
+            .unwrap_or(false);
+
+    if !valid_output {
+        let _ = std::fs::remove_file(&abs_output_path);
+        return execute_single_cut_with_meta(
+            video_path,
+            start,
+            end,
+            &abs_output_path,
+            true,
+            meta,
+        );
     }
 
     Ok(())
 }
 
-/// Executes a media stream cut with StreamCopy, SmartCopy (GOP micro-render), or ExactFrame.
+/// Executes a media stream cut with StreamCopy, SmartCopy, or ExactFrame.
 pub fn lossless_cut_with_mode(
     video_path: &Path,
     start: f64,
@@ -260,12 +440,34 @@ pub fn lossless_cut_with_mode(
     }
 
     match mode {
-        CutMode::StreamCopy => execute_single_cut(video_path, start, end, output_path, false),
+        CutMode::StreamCopy => {
+            execute_single_cut_with_meta(video_path, start, end, output_path, false, CutMediaMeta::default())
+        }
         CutMode::SmartCopy => {
             let keyframes = get_keyframes(video_path).unwrap_or_default();
-            execute_hybrid_smart_cut_with_keyframes(video_path, start, end, output_path, &keyframes)
+            let validation = probe_media_summary(video_path).ok().map(|(v, _)| v);
+            let meta = CutMediaMeta::from_validation(validation.as_ref());
+            execute_hybrid_smart_cut_with_meta(
+                video_path,
+                start,
+                end,
+                output_path,
+                &keyframes,
+                meta,
+            )
         }
-        CutMode::ExactFrame => execute_single_cut(video_path, start, end, output_path, true),
+        CutMode::ExactFrame => {
+            let validation = probe_media_summary(video_path).ok().map(|(v, _)| v);
+            let meta = CutMediaMeta::from_validation(validation.as_ref());
+            execute_single_cut_with_meta(
+                video_path,
+                start,
+                end,
+                output_path,
+                true,
+                meta,
+            )
+        }
     }
 }
 
@@ -366,12 +568,18 @@ pub fn seamless_merge_with_mode(
         return lossless_cut_with_mode(video_path, s, e, output_path, mode);
     }
 
-    // Pre-extract keyframes once when using SmartCopy to avoid N redundant ffprobe scans
+    // Pre-extract keyframes and container metadata once to avoid per-segment ffprobe scans
     let cached_keyframes = if mode == CutMode::SmartCopy {
         get_keyframes(video_path).unwrap_or_default()
     } else {
         Vec::new()
     };
+    let validation = if mode != CutMode::StreamCopy {
+        probe_media_summary(video_path).ok().map(|(v, _)| v)
+    } else {
+        None
+    };
+    let meta = CutMediaMeta::from_validation(validation.as_ref());
 
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -398,15 +606,25 @@ pub fn seamless_merge_with_mode(
         let clip_path = tmp_dir.join(&clip_file_name);
 
         let cut_res = match mode {
-            CutMode::StreamCopy => execute_single_cut(video_path, s, e, &clip_path, false),
-            CutMode::SmartCopy => execute_hybrid_smart_cut_with_keyframes(
+            CutMode::StreamCopy => {
+                execute_single_cut_with_meta(video_path, s, e, &clip_path, false, CutMediaMeta::default())
+            }
+            CutMode::SmartCopy => execute_hybrid_smart_cut_with_meta(
                 video_path,
                 s,
                 e,
                 &clip_path,
                 &cached_keyframes,
+                meta,
             ),
-            CutMode::ExactFrame => execute_single_cut(video_path, s, e, &clip_path, true),
+            CutMode::ExactFrame => execute_single_cut_with_meta(
+                video_path,
+                s,
+                e,
+                &clip_path,
+                true,
+                meta,
+            ),
         };
 
         if let Err(err) = cut_res {
@@ -434,6 +652,7 @@ pub fn seamless_merge_with_mode(
     }
 
     let is_mp4_family = is_mp4_family_container(&abs_output_path);
+    let copy_subs = supports_subtitle_copy(&abs_output_path);
     let ffmpeg_path = find_binary("ffmpeg")?;
     let mut cmd = Command::new(ffmpeg_path);
     cmd.current_dir(&tmp_dir);
@@ -445,12 +664,11 @@ pub fn seamless_merge_with_mode(
         "-i",
     ]);
     cmd.arg(&concat_list_path);
-    cmd.args([
-        "-map", "0:v:0?",
-        "-map", "0:a?",
-        "-map", "0:s?",
-        "-c", "copy",
-    ]);
+    cmd.args(["-map", "0:v:0?", "-map", "0:a?"]);
+    if copy_subs {
+        cmd.args(["-map", "0:s?"]);
+    }
+    cmd.args(["-c", "copy"]);
     if is_mp4_family {
         cmd.args(["-movflags", "+faststart"]);
     }
@@ -542,6 +760,12 @@ pub fn batch_export_segments_with_mode(
     } else {
         Vec::new()
     };
+    let validation = if mode != CutMode::StreamCopy {
+        probe_media_summary(video_path).ok().map(|(v, _)| v)
+    } else {
+        None
+    };
+    let meta = CutMediaMeta::from_validation(validation.as_ref());
 
     let mut created_paths = Vec::with_capacity(segments.len());
 
@@ -554,15 +778,30 @@ pub fn batch_export_segments_with_mode(
         let clip_path = output_dir.join(clip_filename);
 
         match mode {
-            CutMode::StreamCopy => execute_single_cut(video_path, start, end, &clip_path, false)?,
-            CutMode::SmartCopy => execute_hybrid_smart_cut_with_keyframes(
+            CutMode::StreamCopy => execute_single_cut_with_meta(
+                video_path,
+                start,
+                end,
+                &clip_path,
+                false,
+                CutMediaMeta::default(),
+            )?,
+            CutMode::SmartCopy => execute_hybrid_smart_cut_with_meta(
                 video_path,
                 start,
                 end,
                 &clip_path,
                 &cached_keyframes,
+                meta,
             )?,
-            CutMode::ExactFrame => execute_single_cut(video_path, start, end, &clip_path, true)?,
+            CutMode::ExactFrame => execute_single_cut_with_meta(
+                video_path,
+                start,
+                end,
+                &clip_path,
+                true,
+                meta,
+            )?,
         }
 
         created_paths.push(clip_path);
@@ -629,6 +868,23 @@ pub fn extract_audio_stream(
         }
         "wav" => {
             cmd.args(["-c:a", "pcm_s16le"]);
+        }
+        "m4a" => {
+            let source_codec = probe_media_summary(video_path)
+                .ok()
+                .and_then(|(_, tracks)| {
+                    let target_idx = track_index.unwrap_or(0);
+                    tracks
+                        .iter()
+                        .find(|t| t.track_index == target_idx)
+                        .or_else(|| tracks.first())
+                        .map(|t| t.codec.clone())
+                });
+            if is_m4a_audio_copy_compatible(source_codec.as_deref()) {
+                cmd.args(["-c:a", "copy"]);
+            } else {
+                cmd.args(["-c:a", "aac", "-b:a", "192k"]);
+            }
         }
         _ => {
             cmd.args(["-c:a", "copy"]);

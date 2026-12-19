@@ -205,6 +205,9 @@ export const App: React.FC = () => {
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
   const rescanReqIdRef = useRef<number>(0);
+  const loadReqIdRef = useRef<number>(0);
+  const selectedClipIndexRef = useRef<number | null>(selectedClipIndex);
+  selectedClipIndexRef.current = selectedClipIndex;
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const toastSeqRef = useRef<number>(0);
 
@@ -241,52 +244,48 @@ export const App: React.FC = () => {
   }, []);
 
   const handleUndo = useCallback(() => {
-    setUndoStack((prevUndo) => {
-      if (prevUndo.length === 0) {
-        setStatusMessage("Nothing to undo");
-        setStatusTone("idle");
-        return prevUndo;
-      }
-      const previousState = prevUndo[prevUndo.length - 1];
-      setRedoStack((prevRedo) => [...prevRedo, activeSegments]);
-      setActiveSegments(previousState);
-      if (previousState.length > 0) {
-        const idx = Math.min(selectedClipIndex ?? 0, previousState.length - 1);
-        setSelectedClipIndex(idx);
-        setInPoint(previousState[idx][0]);
-        setOutPoint(previousState[idx][1]);
-      } else {
-        setSelectedClipIndex(null);
-      }
-      setStatusMessage(`Undid edit (${previousState.length} clips)`);
+    if (undoStack.length === 0) {
+      setStatusMessage("Nothing to undo");
       setStatusTone("idle");
-      return prevUndo.slice(0, -1);
-    });
-  }, [activeSegments, selectedClipIndex]);
+      return;
+    }
+    const previousState = undoStack[undoStack.length - 1];
+    setUndoStack((prev) => prev.slice(0, -1));
+    setRedoStack((prev) => [...prev, activeSegments]);
+    setActiveSegments(previousState);
+    if (previousState.length > 0) {
+      const idx = Math.min(selectedClipIndex ?? 0, previousState.length - 1);
+      setSelectedClipIndex(idx);
+      setInPoint(previousState[idx][0]);
+      setOutPoint(previousState[idx][1]);
+    } else {
+      setSelectedClipIndex(null);
+    }
+    setStatusMessage(`Undid edit (${previousState.length} clips)`);
+    setStatusTone("idle");
+  }, [undoStack, activeSegments, selectedClipIndex]);
 
   const handleRedo = useCallback(() => {
-    setRedoStack((prevRedo) => {
-      if (prevRedo.length === 0) {
-        setStatusMessage("Nothing to redo");
-        setStatusTone("idle");
-        return prevRedo;
-      }
-      const nextState = prevRedo[prevRedo.length - 1];
-      setUndoStack((prevUndo) => [...prevUndo, activeSegments]);
-      setActiveSegments(nextState);
-      if (nextState.length > 0) {
-        const idx = Math.min(selectedClipIndex ?? 0, nextState.length - 1);
-        setSelectedClipIndex(idx);
-        setInPoint(nextState[idx][0]);
-        setOutPoint(nextState[idx][1]);
-      } else {
-        setSelectedClipIndex(null);
-      }
-      setStatusMessage(`Redid edit (${nextState.length} clips)`);
+    if (redoStack.length === 0) {
+      setStatusMessage("Nothing to redo");
       setStatusTone("idle");
-      return prevRedo.slice(0, -1);
-    });
-  }, [activeSegments, selectedClipIndex]);
+      return;
+    }
+    const nextState = redoStack[redoStack.length - 1];
+    setRedoStack((prev) => prev.slice(0, -1));
+    setUndoStack((prev) => [...prev, activeSegments]);
+    setActiveSegments(nextState);
+    if (nextState.length > 0) {
+      const idx = Math.min(selectedClipIndex ?? 0, nextState.length - 1);
+      setSelectedClipIndex(idx);
+      setInPoint(nextState[idx][0]);
+      setOutPoint(nextState[idx][1]);
+    } else {
+      setSelectedClipIndex(null);
+    }
+    setStatusMessage(`Redid edit (${nextState.length} clips)`);
+    setStatusTone("idle");
+  }, [redoStack, activeSegments, selectedClipIndex]);
 
   const handleUpdateInPoint = useCallback(
     (newIn: number) => {
@@ -343,13 +342,9 @@ export const App: React.FC = () => {
   // Load and inspect media file via Tauri IPC
   const handleFileSelected = useCallback(
     async (selectedPath: string, blobUrl?: string) => {
-      setFilePath(selectedPath);
+      const reqId = ++loadReqIdRef.current;
       setIsLoading(true);
       setIsPlaying(false);
-      setUndoStack([]);
-      setRedoStack([]);
-      setSelectedClipIndex(0);
-      setVolumeProfile(null);
       setStatusMessage("Analyzing media...");
       setStatusTone("busy");
 
@@ -357,18 +352,24 @@ export const App: React.FC = () => {
         if (isTauriRuntime()) {
           const { invoke, convertFileSrc } = await import("@tauri-apps/api/core");
 
-          try {
-            setVideoUrl(convertFileSrc(selectedPath));
-          } catch {
-            if (blobUrl) setVideoUrl(blobUrl);
-          }
-
           const res = await invoke<MediaInspection>("inspect_media_cmd", {
             filePath: selectedPath,
             noiseDb,
             minSilenceDuration,
             trackIndex: selectedTrackIndex,
           });
+          if (reqId !== loadReqIdRef.current) return;
+
+          setFilePath(selectedPath);
+          setUndoStack([]);
+          setRedoStack([]);
+          setVolumeProfile(null);
+
+          try {
+            setVideoUrl(convertFileSrc(selectedPath));
+          } catch {
+            setVideoUrl(blobUrl ?? null);
+          }
 
           setInspectionData(res);
           setDuration(res.duration);
@@ -399,12 +400,33 @@ export const App: React.FC = () => {
             `Ready · ${res.keyframes.length} I-frames · ${res.silence_intervals.length} silences · ${trackNote}`
           );
           setStatusTone("idle");
+
+          if (res.audio_tracks.length > 0) {
+            void invoke<number[]>("scan_peak_highlights_cmd", {
+              filePath: selectedPath,
+              thresholdLufs: -14.0,
+            })
+              .then((highlights) => {
+                if (reqId === loadReqIdRef.current && Array.isArray(highlights)) {
+                  setPeakHighlights(highlights);
+                }
+              })
+              .catch(() => {
+                // Highlight detection is optional; keep base inspection responsive
+              });
+          }
         } else {
-          if (blobUrl) setVideoUrl(blobUrl);
+          setFilePath(selectedPath);
+          setUndoStack([]);
+          setRedoStack([]);
+          setVolumeProfile(null);
+          setPeakHighlights([]);
+          setVideoUrl(blobUrl ?? null);
           setStatusMessage("Browser preview mode (Tauri runtime required for media processing)");
           setStatusTone("idle");
         }
       } catch (err) {
+        if (reqId !== loadReqIdRef.current) return;
         console.error("Failed to inspect media:", err);
         const message = String(err);
         setStatusMessage("Failed to analyze media");
@@ -415,7 +437,9 @@ export const App: React.FC = () => {
           description: message,
         });
       } finally {
-        setIsLoading(false);
+        if (reqId === loadReqIdRef.current) {
+          setIsLoading(false);
+        }
       }
     },
     [noiseDb, minSilenceDuration, selectedTrackIndex, pushToast]
@@ -525,9 +549,12 @@ export const App: React.FC = () => {
             const updatedActive = computeActiveSegmentsWithPadding(silences, duration, 0.06);
             setActiveSegments(updatedActive);
             if (updatedActive.length > 0) {
-              setSelectedClipIndex(0);
-              setInPoint(updatedActive[0][0]);
-              setOutPoint(updatedActive[0][1]);
+              const idx = Math.min(selectedClipIndexRef.current ?? 0, updatedActive.length - 1);
+              setSelectedClipIndex(idx);
+              setInPoint(updatedActive[idx][0]);
+              setOutPoint(updatedActive[idx][1]);
+            } else {
+              setSelectedClipIndex(null);
             }
             setStatusMessage(
               `Track A${targetTrack + 1} · ${silences.length} silences · ${updatedActive.length} clips`
@@ -545,6 +572,14 @@ export const App: React.FC = () => {
             setSilenceIntervals(silences);
             const updatedActive = computeActiveSegmentsWithPadding(silences, duration, 0.06);
             setActiveSegments(updatedActive);
+            if (updatedActive.length > 0) {
+              const idx = Math.min(selectedClipIndexRef.current ?? 0, updatedActive.length - 1);
+              setSelectedClipIndex(idx);
+              setInPoint(updatedActive[idx][0]);
+              setOutPoint(updatedActive[idx][1]);
+            } else {
+              setSelectedClipIndex(null);
+            }
             setStatusMessage(
               `Threshold ${targetDb} dB (${targetMinDur}s) · ${silences.length} silences · ${updatedActive.length} clips`
             );
@@ -748,6 +783,8 @@ export const App: React.FC = () => {
           setSelectedClipIndex(0);
           setInPoint(updatedActive[0][0]);
           setOutPoint(updatedActive[0][1]);
+        } else {
+          setSelectedClipIndex(null);
         }
 
         setStatusMessage(
@@ -1033,6 +1070,9 @@ export const App: React.FC = () => {
           segments: segmentsToExport,
           totalDuration: duration,
           outputDirOverride: customOutputDir,
+          fps: inspectionData?.validation?.fps ?? null,
+          width: inspectionData?.validation?.width ?? null,
+          height: inspectionData?.validation?.height ?? null,
         });
 
         setStatusMessage(`Exported NLE timeline (${res.events_count} events)`);
@@ -1058,7 +1098,7 @@ export const App: React.FC = () => {
     } finally {
       setIsExporting(false);
     }
-  }, [filePath, activeSegments, inPoint, outPoint, duration, customOutputDir, pushToast]);
+  }, [filePath, activeSegments, inPoint, outPoint, duration, customOutputDir, inspectionData, pushToast]);
 
   // Save full-resolution video frame snapshot
   const handleExportFrameSnapshot = useCallback(async () => {
@@ -1183,8 +1223,8 @@ export const App: React.FC = () => {
     },
     triggerExport: handleExport,
     onNextHighlight: handleNextHighlight,
-    stepFrameForward: () => setCurrentTime((t) => Math.min(duration, t + 0.04)),
-    stepFrameBackward: () => setCurrentTime((t) => Math.max(0, t - 0.04)),
+    stepFrameForward: () => setCurrentTime((t) => Math.min(duration, t + frameStepSec)),
+    stepFrameBackward: () => setCurrentTime((t) => Math.max(0, t - frameStepSec)),
     seekPrevKeyframe: handleSeekPrevKeyframe,
     seekNextKeyframe: handleSeekNextKeyframe,
     sliceAtPlayhead: handleSliceAtPlayhead,
@@ -1209,6 +1249,11 @@ export const App: React.FC = () => {
 
   const fileNameOnly = filePath ? filePath.split(/[/\\]/).pop() : null;
   const mediaBadge = formatMediaBadge(inspectionData);
+  const validationFps = inspectionData?.validation?.fps;
+  const frameStepSec =
+    typeof validationFps === "number" && Number.isFinite(validationFps) && validationFps > 0
+      ? 1 / validationFps
+      : 1 / 30;
   const totalKeptSec = activeSegments.reduce(
     (acc, [s, e]) => acc + Math.max(0, e - s),
     0
@@ -1473,7 +1518,15 @@ export const App: React.FC = () => {
       </header>
 
       {/* Main Workspace */}
-      <main className="flex-1 flex flex-col overflow-hidden min-h-0">
+      <main className="relative flex-1 flex flex-col overflow-hidden min-h-0">
+        {filePath && isLoading && (
+          <div className="absolute inset-0 z-30 bg-[#0f1012]/70 backdrop-blur-[2px] flex items-center justify-center pointer-events-auto">
+            <div className="px-4 py-2.5 rounded-lg bg-[#18191e] border border-white/[0.1] shadow-lg flex items-center gap-2.5 text-xs text-[#eceef2]">
+              <span className="h-3.5 w-3.5 rounded-full border-2 border-[#3b82f6] border-t-transparent animate-spin" />
+              <span>Analyzing media...</span>
+            </div>
+          </div>
+        )}
         {!filePath ? (
           <DropZone onFileSelected={handleFileSelected} isLoading={isLoading} />
         ) : (
@@ -1487,6 +1540,7 @@ export const App: React.FC = () => {
                   currentTime={currentTime}
                   duration={duration}
                   playbackRate={playbackRate}
+                  frameStepSec={frameStepSec}
                   skipSilencePreview={skipSilencePreview}
                   silenceIntervals={silenceIntervals}
                   onTimeUpdate={setCurrentTime}

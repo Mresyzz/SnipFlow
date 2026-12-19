@@ -98,11 +98,31 @@ pub fn export_cmx3600_edl(
     Ok(())
 }
 
-/// Generates an FCPXML v1.9 timeline string compatible with Final Cut Pro, DaVinci Resolve, and Premiere.
-pub fn generate_fcpxml_string(
+fn format_fcpxml_frame_duration(fps: f64) -> (String, u32) {
+    if (fps - 23.976).abs() < 0.05 {
+        ("1001/24000s".to_string(), 24)
+    } else if (fps - 29.97).abs() < 0.05 {
+        ("1001/30000s".to_string(), 30)
+    } else if (fps - 59.94).abs() < 0.05 {
+        ("1001/60000s".to_string(), 60)
+    } else {
+        let safe_fps = if fps.is_finite() && fps > 0.0 {
+            fps.round().clamp(1.0, 240.0) as u32
+        } else {
+            30
+        };
+        (format!("100/{}s", safe_fps * 100), safe_fps)
+    }
+}
+
+/// Generates an FCPXML v1.9 timeline string using explicit resolution and frame rate metadata.
+pub fn generate_fcpxml_string_with_meta(
     video_path: &Path,
     segments: &[(f64, f64)],
     total_duration: f64,
+    width: u32,
+    height: u32,
+    fps: f64,
 ) -> String {
     let clip_name = video_path
         .file_name()
@@ -118,6 +138,11 @@ pub fn generate_fcpxml_string(
 
     let escaped_clip_name = escape_xml_attr(&clip_name);
     let escaped_file_uri = escape_xml_attr(&file_uri);
+
+    let safe_width = width.max(1);
+    let safe_height = height.max(1);
+    let (frame_duration, fps_label) = format_fcpxml_frame_duration(fps);
+    let format_name = format!("FFVideoFormat{safe_height}p{fps_label}");
 
     let total_kept: f64 = segments.iter().map(|(s, e)| (e - s).max(0.0)).sum();
     let total_ms = (total_duration.max(1.0) * 1000.0).round() as u64;
@@ -144,7 +169,7 @@ pub fn generate_fcpxml_string(
 <!DOCTYPE fcpxml>
 <fcpxml version="1.9">
   <resources>
-    <format id="r1" name="FFVideoFormat1080p30" frameDuration="100/3000s" width="1920" height="1080" />
+    <format id="r1" name="{format_name}" frameDuration="{frame_duration}" width="{safe_width}" height="{safe_height}" />
     <asset id="r2" name="{escaped_clip_name}" src="{escaped_file_uri}" start="0s" duration="{total_ms}/1000s" hasVideo="1" hasAudio="1" format="r1" />
   </resources>
   <library>
@@ -164,11 +189,23 @@ pub fn generate_fcpxml_string(
     )
 }
 
-/// Exports active segments as an FCPXML v1.9 (`.fcpxml`) timeline file.
-pub fn export_fcpxml(
+/// Generates an FCPXML v1.9 timeline string compatible with Final Cut Pro, DaVinci Resolve, and Premiere.
+pub fn generate_fcpxml_string(
     video_path: &Path,
     segments: &[(f64, f64)],
     total_duration: f64,
+) -> String {
+    generate_fcpxml_string_with_meta(video_path, segments, total_duration, 1920, 1080, 30.0)
+}
+
+/// Exports active segments as an FCPXML v1.9 (`.fcpxml`) timeline file with explicit media metadata.
+pub fn export_fcpxml_with_meta(
+    video_path: &Path,
+    segments: &[(f64, f64)],
+    total_duration: f64,
+    width: u32,
+    height: u32,
+    fps: f64,
     output_xml_path: &Path,
 ) -> Result<()> {
     if segments.is_empty() {
@@ -181,7 +218,32 @@ pub fn export_fcpxml(
         }
     }
 
-    let xml = generate_fcpxml_string(video_path, segments, total_duration);
+    let xml = generate_fcpxml_string_with_meta(
+        video_path,
+        segments,
+        total_duration,
+        width,
+        height,
+        fps,
+    );
     std::fs::write(output_xml_path, xml)?;
     Ok(())
+}
+
+/// Exports active segments as an FCPXML v1.9 (`.fcpxml`) timeline file.
+pub fn export_fcpxml(
+    video_path: &Path,
+    segments: &[(f64, f64)],
+    total_duration: f64,
+    output_xml_path: &Path,
+) -> Result<()> {
+    export_fcpxml_with_meta(
+        video_path,
+        segments,
+        total_duration,
+        1920,
+        1080,
+        30.0,
+        output_xml_path,
+    )
 }

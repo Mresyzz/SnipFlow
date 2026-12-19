@@ -134,7 +134,7 @@ export const ShortcutsModal: React.FC<ShortcutsModalProps> = ({ isOpen, onClose 
         </div>
 
         <div className="px-4 py-2.5 border-t border-white/[0.07] bg-[#16171b] flex items-center justify-between text-[11px] text-[#6e7485]">
-          <span className="font-mono">SnipFlow v0.7.4</span>
+          <span className="font-mono">SnipFlow v0.7.5</span>
           <span>Press Esc to close</span>
         </div>
       </div>

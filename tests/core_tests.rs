@@ -1,10 +1,11 @@
 use snipflow::{
     build_highlight_segments, check_keyframe_alignment, find_nearest_keyframe,
-    find_next_gop_boundary, generate_cmx3600_edl_string, generate_fcpxml_string, invert_silence,
-    invert_silence_with_padding, invert_silence_with_padding_and_filter, lossless_cut_with_mode,
-    merge_and_dedup_peaks, parse_duration_tag_str, parse_ebur128_peaks,
-    parse_showinfo_scene_peaks, parse_silencedetect_logs, parse_volumedetect_output,
-    seconds_to_smpte, CutMode,
+    find_next_gop_boundary, generate_cmx3600_edl_string, generate_fcpxml_string,
+    generate_fcpxml_string_with_meta, invert_silence, invert_silence_with_padding,
+    invert_silence_with_padding_and_filter, lossless_cut_with_mode, merge_and_dedup_peaks,
+    parse_duration_tag_str, parse_ebur128_peaks, parse_frame_rate, parse_keyframe_frames_compact,
+    parse_keyframe_packets_compact, parse_showinfo_scene_peaks, parse_silencedetect_logs,
+    parse_time_base_den, parse_volumedetect_output, seconds_to_smpte, unique_output_path, CutMode,
 };
 use std::path::Path;
 
@@ -250,4 +251,67 @@ fn test_nle_fcpxml_escapes_xml_special_chars() {
     let xml = generate_fcpxml_string(path, &[(0.0, 2.0)], 5.0);
     assert!(xml.contains("Q&amp;A &lt;session&gt; &quot;1&quot;.mp4"));
     assert!(!xml.contains("Q&A <session>"));
+}
+
+#[test]
+fn test_parse_frame_rate_and_time_base_den() {
+    assert_eq!(parse_frame_rate("30/1"), Some(30.0));
+    assert_eq!(parse_frame_rate("30000/1001"), Some(29.97));
+    assert_eq!(parse_frame_rate("0/0"), None);
+    assert_eq!(parse_frame_rate("N/A"), None);
+
+    assert_eq!(parse_time_base_den("1/15360"), Some(15360));
+    assert_eq!(parse_time_base_den("1/90000"), Some(90000));
+    assert_eq!(parse_time_base_den("1/0"), None);
+}
+
+#[test]
+fn test_unique_output_path() {
+    let existing = Path::new("Cargo.toml");
+    let unique = unique_output_path(existing);
+    assert_ne!(unique, existing);
+    assert_eq!(
+        unique.file_name().and_then(|s| s.to_str()),
+        Some("Cargo_2.toml")
+    );
+
+    let non_existent = Path::new("non_existent_unique_test_output_12345.mp4");
+    assert_eq!(unique_output_path(non_existent), non_existent);
+}
+
+#[test]
+fn test_nle_fcpxml_with_meta() {
+    let xml = generate_fcpxml_string_with_meta(
+        Path::new("clip.mp4"),
+        &[(0.0, 2.0)],
+        10.0,
+        3840,
+        2160,
+        59.94,
+    );
+    assert!(xml.contains(r#"width="3840" height="2160""#));
+    assert!(xml.contains(r#"frameDuration="1001/60000s""#));
+    assert!(xml.contains(r#"name="FFVideoFormat2160p60""#));
+}
+
+#[test]
+fn test_parse_keyframe_packets_and_frames_compact() {
+    let packet_sample = "\
+pts_time=4.000000|dts_time=4.000000|flags=K__
+pts_time=0.033333|dts_time=0.033333|flags=___
+packet|pts_time=N/A|dts_time=2.000000|flags=K_D
+pts_time=0.000000|dts_time=0.000000|flags=K__
+pts_time=2.000050|dts_time=2.000000|flags=K__
+";
+    let kfs = parse_keyframe_packets_compact(packet_sample);
+    assert_eq!(kfs, vec![0.0, 2.0, 4.0]);
+
+    let frame_sample = "\
+key_frame=0|pts_time=0.033333|best_effort_timestamp_time=0.033333
+frame|key_frame=1|pts_time=N/A|best_effort_timestamp_time=2.500000
+key_frame=1|pts_time=0.000000|best_effort_timestamp_time=N/A
+pts_time=1.000000|best_effort_timestamp_time=1.000000
+";
+    let frame_kfs = parse_keyframe_frames_compact(frame_sample);
+    assert_eq!(frame_kfs, vec![0.0, 2.5]);
 }

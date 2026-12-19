@@ -2,8 +2,9 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use tauri::command;
 use snipflow::{
-    batch_export_segments_with_mode, export_cmx3600_edl, export_fcpxml, extract_audio_stream,
-    extract_frame_snapshot, lossless_cut_with_mode, seamless_merge_with_mode, CutMode,
+    batch_export_segments_with_mode, export_cmx3600_edl, export_fcpxml_with_meta,
+    extract_audio_stream, extract_frame_snapshot, lossless_cut_with_mode,
+    seamless_merge_with_mode, unique_output_path, CutMode,
 };
 
 #[derive(Serialize, Clone, Debug)]
@@ -55,7 +56,12 @@ pub async fn lossless_cut_cmd(
 ) -> Result<CutResult, String> {
     tokio::task::spawn_blocking(move || {
         let src = PathBuf::from(&source_path);
-        let dst = PathBuf::from(&output_path);
+        let raw_dst = PathBuf::from(&output_path);
+        let dst = if raw_dst == src {
+            raw_dst
+        } else {
+            unique_output_path(&raw_dst)
+        };
         let mode = cut_mode.unwrap_or_default();
 
         let t0 = std::time::Instant::now();
@@ -63,7 +69,7 @@ pub async fn lossless_cut_cmd(
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
         Ok(CutResult {
-            output_path,
+            output_path: dst.to_string_lossy().to_string(),
             elapsed_ms,
             start,
             end,
@@ -157,7 +163,7 @@ pub async fn export_seamless_merge_cmd(
         }
 
         let mode = cut_mode.unwrap_or_default();
-        let dst = match output_path_override {
+        let raw_dst = match output_path_override {
             Some(p) => PathBuf::from(p),
             None => {
                 let stem = src.file_stem().unwrap_or_default().to_string_lossy();
@@ -167,6 +173,11 @@ pub async fn export_seamless_merge_cmd(
                     .unwrap_or(PathBuf::from(".").as_path())
                     .join(format!("{stem}_seamless_cut.{ext_str}"))
             }
+        };
+        let dst = if raw_dst == src {
+            raw_dst
+        } else {
+            unique_output_path(&raw_dst)
         };
 
         let t0 = std::time::Instant::now();
@@ -189,6 +200,9 @@ pub async fn export_nle_timeline_cmd(
     segments: Vec<(f64, f64)>,
     total_duration: f64,
     output_dir_override: Option<String>,
+    fps: Option<f64>,
+    width: Option<u32>,
+    height: Option<u32>,
 ) -> Result<NleExportResult, String> {
     tokio::task::spawn_blocking(move || {
         let src = PathBuf::from(&source_path);
@@ -207,8 +221,22 @@ pub async fn export_nle_timeline_cmd(
         let edl_path = out_dir.join(format!("{stem}_timeline.edl"));
         let fcpxml_path = out_dir.join(format!("{stem}_timeline.fcpxml"));
 
-        export_cmx3600_edl(&src, &segments, 30, &edl_path).map_err(|e| e.to_string())?;
-        export_fcpxml(&src, &segments, total_duration, &fcpxml_path).map_err(|e| e.to_string())?;
+        let target_fps = fps.filter(|f| f.is_finite() && *f > 0.0).unwrap_or(30.0);
+        let edl_fps = target_fps.round().clamp(1.0, 240.0) as u32;
+        let target_width = width.unwrap_or(1920);
+        let target_height = height.unwrap_or(1080);
+
+        export_cmx3600_edl(&src, &segments, edl_fps, &edl_path).map_err(|e| e.to_string())?;
+        export_fcpxml_with_meta(
+            &src,
+            &segments,
+            total_duration,
+            target_width,
+            target_height,
+            target_fps,
+            &fcpxml_path,
+        )
+        .map_err(|e| e.to_string())?;
 
         Ok(NleExportResult {
             edl_path: edl_path.to_string_lossy().to_string(),
@@ -228,13 +256,18 @@ pub async fn export_frame_snapshot_cmd(
 ) -> Result<SnapshotResult, String> {
     tokio::task::spawn_blocking(move || {
         let src = PathBuf::from(&source_path);
-        let dst = if let Some(out) = output_path_override {
+        let raw_dst = if let Some(out) = output_path_override {
             PathBuf::from(out)
         } else {
             let parent = src.parent().unwrap_or_else(|| Path::new("."));
             let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("video");
             let sec_str = format!("{:.2}", timestamp_sec).replace('.', "_");
             parent.join(format!("{}_snapshot_{}s.jpg", stem, sec_str))
+        };
+        let dst = if raw_dst == src {
+            raw_dst
+        } else {
+            unique_output_path(&raw_dst)
         };
 
         let t0 = std::time::Instant::now();
@@ -269,7 +302,7 @@ pub async fn export_audio_only_cmd(
         let stem = src.file_stem().unwrap_or_default().to_string_lossy();
         let ext = format_override.unwrap_or_else(|| "m4a".to_string());
 
-        let dst = match output_path_override {
+        let raw_dst = match output_path_override {
             Some(p) => PathBuf::from(p),
             None => {
                 let parent = src.parent().unwrap_or_else(|| Path::new("."));
@@ -279,6 +312,11 @@ pub async fn export_audio_only_cmd(
                 };
                 parent.join(format!("{stem}{range_suffix}_audio.{ext}"))
             }
+        };
+        let dst = if raw_dst == src {
+            raw_dst
+        } else {
+            unique_output_path(&raw_dst)
         };
 
         let t0 = std::time::Instant::now();

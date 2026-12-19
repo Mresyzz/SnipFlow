@@ -41,6 +41,8 @@ export interface MediaContainerValidation {
   audio_codec?: string;
   width?: number;
   height?: number;
+  fps?: number | null;
+  video_time_base?: number | null;
   error_message?: string;
 }
 

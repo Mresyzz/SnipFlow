@@ -6,10 +6,20 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use snipflow::{
-    detect_silence, export_cmx3600_edl, export_fcpxml, get_duration, get_keyframes,
+    detect_silence, export_cmx3600_edl, export_fcpxml_with_meta, get_duration, get_keyframes,
     invert_silence_with_padding_and_filter, lossless_cut_with_mode, probe_audio_volume,
-    seamless_merge_with_mode, CutMode,
+    probe_media_summary, seamless_merge_with_mode, CutMode,
 };
+
+#[cfg(target_os = "windows")]
+fn attach_parent_console() {
+    extern "system" {
+        fn AttachConsole(dwProcessId: u32) -> i32;
+    }
+    unsafe {
+        let _ = AttachConsole(0xFFFF_FFFF);
+    }
+}
 
 fn is_supported_video_file(path: &Path) -> bool {
     path.extension()
@@ -219,8 +229,26 @@ fn run_batch_mode(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         if export_nle {
             let edl_file = target_dir.join(format!("{stem}_timeline.edl"));
             let xml_file = target_dir.join(format!("{stem}_timeline.fcpxml"));
-            let _ = export_cmx3600_edl(video_path, &active, 30, &edl_file);
-            let _ = export_fcpxml(video_path, &active, duration, &xml_file);
+            let meta = probe_media_summary(video_path).ok().map(|(v, _)| v);
+            let target_fps = meta
+                .as_ref()
+                .and_then(|v| v.fps)
+                .filter(|f| f.is_finite() && *f > 0.0)
+                .unwrap_or(30.0);
+            let edl_fps = target_fps.round().clamp(1.0, 240.0) as u32;
+            let width = meta.as_ref().and_then(|v| v.width).unwrap_or(1920);
+            let height = meta.as_ref().and_then(|v| v.height).unwrap_or(1080);
+
+            let _ = export_cmx3600_edl(video_path, &active, edl_fps, &edl_file);
+            let _ = export_fcpxml_with_meta(
+                video_path,
+                &active,
+                duration,
+                width,
+                height,
+                target_fps,
+                &xml_file,
+            );
         }
 
         let res = seamless_merge_with_mode(video_path, &active, &out_file, mode);
@@ -253,6 +281,9 @@ fn main() {
     let args: Vec<String> = env::args().collect();
 
     if args.len() > 1 {
+        #[cfg(target_os = "windows")]
+        attach_parent_console();
+
         match args[1].as_str() {
             "--help" | "-h" => {
                 print_cli_help();

@@ -262,9 +262,15 @@ pub struct MediaContainerValidation {
     pub has_video: bool,
     pub has_audio: bool,
     pub video_codec: Option<String>,
+    #[serde(default)]
+    pub video_profile: Option<String>,
     pub audio_codec: Option<String>,
     pub width: Option<u32>,
     pub height: Option<u32>,
+    #[serde(default)]
+    pub fps: Option<f64>,
+    #[serde(default)]
+    pub video_time_base: Option<u32>,
     pub error_message: Option<String>,
 }
 
@@ -276,10 +282,16 @@ struct FFprobeFormatSection {
 
 #[derive(Deserialize)]
 struct FFprobeStreamSection {
+    index: Option<usize>,
     codec_type: Option<String>,
     codec_name: Option<String>,
+    profile: Option<String>,
     width: Option<u32>,
     height: Option<u32>,
+    channels: Option<u32>,
+    avg_frame_rate: Option<String>,
+    r_frame_rate: Option<String>,
+    time_base: Option<String>,
     duration: Option<String>,
     tags: Option<serde_json::Value>,
 }
@@ -290,55 +302,84 @@ struct FFprobeValidationJson {
     streams: Option<Vec<FFprobeStreamSection>>,
 }
 
-/// Validates container readability and reads basic stream metadata via ffprobe.
-pub fn validate_media_file(video_path: &Path) -> Result<MediaContainerValidation> {
+/// Parses an FFprobe frame rate string (e.g. `"30000/1001"` or `"29.97"`) into fps.
+pub fn parse_frame_rate(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("n/a") {
+        return None;
+    }
+
+    let fps = if let Some((num_str, den_str)) = trimmed.split_once('/') {
+        let num = num_str.trim().parse::<f64>().ok()?;
+        let den = den_str.trim().parse::<f64>().ok()?;
+        if den <= 0.0 || num <= 0.0 {
+            return None;
+        }
+        num / den
+    } else {
+        trimmed.parse::<f64>().ok()?
+    };
+
+    if fps.is_finite() && fps > 0.0 && fps <= 240.0 {
+        Some((fps * 1000.0).round() / 1000.0)
+    } else {
+        None
+    }
+}
+
+/// Parses an FFprobe stream time_base string (e.g. `"1/15360"`) into its timescale denominator.
+pub fn parse_time_base_den(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim();
+    let (num_str, den_str) = trimmed.split_once('/')?;
+    let num = num_str.trim().parse::<u32>().ok()?;
+    let den = den_str.trim().parse::<u32>().ok()?;
+    if num == 1 && den > 0 && den <= 10_000_000 {
+        Some(den)
+    } else {
+        None
+    }
+}
+
+fn invalid_validation(msg: impl Into<String>) -> MediaContainerValidation {
+    MediaContainerValidation {
+        is_valid: false,
+        format_name: String::new(),
+        duration: 0.0,
+        has_video: false,
+        has_audio: false,
+        video_codec: None,
+        video_profile: None,
+        audio_codec: None,
+        width: None,
+        height: None,
+        fps: None,
+        video_time_base: None,
+        error_message: Some(msg.into()),
+    }
+}
+
+/// Probes container metadata, video parameters, and all audio streams in a single ffprobe invocation.
+pub fn probe_media_summary(video_path: &Path) -> Result<(MediaContainerValidation, Vec<AudioStreamInfo>)> {
     if !video_path.exists() {
-        return Ok(MediaContainerValidation {
-            is_valid: false,
-            format_name: String::new(),
-            duration: 0.0,
-            has_video: false,
-            has_audio: false,
-            video_codec: None,
-            audio_codec: None,
-            width: None,
-            height: None,
-            error_message: Some(format!("File does not exist: {}", video_path.display())),
-        });
+        return Ok((
+            invalid_validation(format!("File does not exist: {}", video_path.display())),
+            Vec::new(),
+        ));
     }
 
     if let Ok(metadata) = std::fs::metadata(video_path) {
         if metadata.len() == 0 {
-            return Ok(MediaContainerValidation {
-                is_valid: false,
-                format_name: String::new(),
-                duration: 0.0,
-                has_video: false,
-                has_audio: false,
-                video_codec: None,
-                audio_codec: None,
-                width: None,
-                height: None,
-                error_message: Some("File is empty (0 bytes).".to_string()),
-            });
+            return Ok((invalid_validation("File is empty (0 bytes)."), Vec::new()));
         }
     }
 
     let ffprobe_path = match find_binary("ffprobe") {
         Ok(p) => p,
         Err(e) => {
-            return Ok(MediaContainerValidation {
-                is_valid: false,
-                format_name: String::new(),
-                duration: 0.0,
-                has_video: false,
-                has_audio: false,
-                video_codec: None,
-                audio_codec: None,
-                width: None,
-                height: None,
-                error_message: Some(format!("ffprobe binary not available: {e}")),
-            });
+            return Ok((
+                invalid_validation(format!("ffprobe binary not available: {e}")),
+                Vec::new(),
+            ));
         }
     };
 
@@ -354,18 +395,10 @@ pub fn validate_media_file(video_path: &Path) -> Result<MediaContainerValidation
     let output = match run_command(&mut cmd, "ffprobe preflight validation") {
         Ok(o) => o,
         Err(e) => {
-            return Ok(MediaContainerValidation {
-                is_valid: false,
-                format_name: String::new(),
-                duration: 0.0,
-                has_video: false,
-                has_audio: false,
-                video_codec: None,
-                audio_codec: None,
-                width: None,
-                height: None,
-                error_message: Some(format!("Corrupt or unsupported container format: {e}")),
-            });
+            return Ok((
+                invalid_validation(format!("Corrupt or unsupported container format: {e}")),
+                Vec::new(),
+            ));
         }
     };
 
@@ -373,18 +406,10 @@ pub fn validate_media_file(video_path: &Path) -> Result<MediaContainerValidation
     let parsed: FFprobeValidationJson = match serde_json::from_str(&json_str) {
         Ok(p) => p,
         Err(e) => {
-            return Ok(MediaContainerValidation {
-                is_valid: false,
-                format_name: String::new(),
-                duration: 0.0,
-                has_video: false,
-                has_audio: false,
-                video_codec: None,
-                audio_codec: None,
-                width: None,
-                height: None,
-                error_message: Some(format!("Malformed metadata stream: {e}")),
-            });
+            return Ok((
+                invalid_validation(format!("Malformed metadata stream: {e}")),
+                Vec::new(),
+            ));
         }
     };
 
@@ -404,13 +429,16 @@ pub fn validate_media_file(video_path: &Path) -> Result<MediaContainerValidation
     let mut has_video = false;
     let mut has_audio = false;
     let mut video_codec = None;
+    let mut video_profile = None;
     let mut audio_codec = None;
     let mut width = None;
     let mut height = None;
+    let mut fps = None;
+    let mut video_time_base = None;
+    let mut audio_tracks = Vec::new();
 
     if let Some(streams) = parsed.streams {
-        for s in streams {
-            // Fallback duration probe from stream metadata or MKV stream tags
+        for (pos, s) in streams.into_iter().enumerate() {
             if duration <= 0.0 {
                 if let Some(d_str) = s.duration.as_deref() {
                     if let Some(d) = parse_duration_tag_str(d_str) {
@@ -433,32 +461,65 @@ pub fn validate_media_file(video_path: &Path) -> Result<MediaContainerValidation
                 Some("video") if !has_video => {
                     has_video = true;
                     video_codec = s.codec_name;
+                    video_profile = s.profile;
                     width = s.width;
                     height = s.height;
+                    fps = s
+                        .avg_frame_rate
+                        .as_deref()
+                        .and_then(parse_frame_rate)
+                        .or_else(|| s.r_frame_rate.as_deref().and_then(parse_frame_rate));
+                    video_time_base = s.time_base.as_deref().and_then(parse_time_base_den);
                 }
-                Some("audio") if !has_audio => {
-                    has_audio = true;
-                    audio_codec = s.codec_name;
+                Some("audio") => {
+                    let codec = s.codec_name.clone().unwrap_or_else(|| "unknown".to_string());
+                    let title = s.tags.and_then(|t| {
+                        t.get("title")
+                            .and_then(|v| v.as_str().map(|val| val.to_string()))
+                    });
+
+                    if !has_audio {
+                        has_audio = true;
+                        audio_codec = Some(codec.clone());
+                    }
+
+                    audio_tracks.push(AudioStreamInfo {
+                        stream_index: s.index.unwrap_or(pos),
+                        track_index: audio_tracks.len(),
+                        codec,
+                        channels: s.channels.unwrap_or(2),
+                        title,
+                    });
                 }
                 _ => {}
             }
         }
     }
 
-    Ok(MediaContainerValidation {
+    let validation = MediaContainerValidation {
         is_valid: has_video || has_audio,
         format_name,
         duration,
         has_video,
         has_audio,
         video_codec,
+        video_profile,
         audio_codec,
         width,
         height,
+        fps,
+        video_time_base,
         error_message: if has_video || has_audio {
             None
         } else {
             Some("No valid audio or video tracks detected inside container.".to_string())
         },
-    })
+    };
+
+    Ok((validation, audio_tracks))
+}
+
+/// Validates container readability and reads basic stream metadata via ffprobe.
+pub fn validate_media_file(video_path: &Path) -> Result<MediaContainerValidation> {
+    Ok(probe_media_summary(video_path)?.0)
 }

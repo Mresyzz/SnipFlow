@@ -9,6 +9,7 @@ import {
   SkipForward,
   FastForward,
   Camera,
+  Film,
 } from "lucide-react";
 
 interface VideoPlayerProps {
@@ -17,6 +18,7 @@ interface VideoPlayerProps {
   currentTime: number;
   duration: number;
   playbackRate: number;
+  frameStepSec?: number;
   skipSilencePreview: boolean;
   silenceIntervals: [number, number][];
   onTimeUpdate: (time: number) => void;
@@ -44,6 +46,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   currentTime,
   duration,
   playbackRate,
+  frameStepSec = 1 / 30,
   skipSilencePreview,
   silenceIntervals,
   onTimeUpdate,
@@ -55,6 +58,11 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const [isMuted, setIsMuted] = useState(false);
+  const [previewError, setPreviewError] = useState(false);
+
+  useEffect(() => {
+    setPreviewError(false);
+  }, [src]);
 
   useEffect(() => {
     const video = videoRef.current;
@@ -86,34 +94,43 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     }
   }, [currentTime, isPlaying]);
 
-  // 60fps real-time skip-silence preview loop
+  // 60fps playhead sync + real-time skip-silence loop during playback
   useEffect(() => {
     const video = videoRef.current;
-    if (!video || !isPlaying || !skipSilencePreview || silenceIntervals.length === 0) {
+    if (!video || !isPlaying || previewError) {
       return;
     }
 
     let rafId: number;
 
-    const checkSilenceJump = () => {
+    const tick = () => {
       if (!video.paused && !video.ended) {
         const t = video.currentTime;
-        for (const [s, e] of silenceIntervals) {
-          const paddedStart = s + 0.05;
-          const paddedEnd = e - 0.05;
-          if (paddedEnd > paddedStart && t >= paddedStart && t < paddedEnd) {
-            video.currentTime = paddedEnd;
-            onTimeUpdate(paddedEnd);
-            break;
+        let jumped = false;
+
+        if (skipSilencePreview && silenceIntervals.length > 0) {
+          for (const [s, e] of silenceIntervals) {
+            const paddedStart = s + 0.05;
+            const paddedEnd = e - 0.05;
+            if (paddedEnd > paddedStart && t >= paddedStart && t < paddedEnd) {
+              video.currentTime = paddedEnd;
+              onTimeUpdate(paddedEnd);
+              jumped = true;
+              break;
+            }
           }
         }
+
+        if (!jumped) {
+          onTimeUpdate(t);
+        }
       }
-      rafId = requestAnimationFrame(checkSilenceJump);
+      rafId = requestAnimationFrame(tick);
     };
 
-    rafId = requestAnimationFrame(checkSilenceJump);
+    rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, [isPlaying, skipSilencePreview, silenceIntervals, onTimeUpdate]);
+  }, [isPlaying, previewError, skipSilencePreview, silenceIntervals, onTimeUpdate]);
 
   const handleTimeUpdate = () => {
     const video = videoRef.current;
@@ -139,17 +156,33 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   return (
     <div className="relative w-full h-full bg-black overflow-hidden flex flex-col select-none">
       {/* Monitor Canvas */}
-      <div className="flex-1 min-h-0 w-full flex items-center justify-center overflow-hidden bg-black">
+      <div className="relative flex-1 min-h-0 w-full flex items-center justify-center overflow-hidden bg-black">
         <video
           ref={videoRef}
           src={src}
-          className="w-full h-full object-contain cursor-pointer"
+          className={`w-full h-full object-contain cursor-pointer ${
+            previewError ? "hidden" : ""
+          }`}
           onClick={onTogglePlay}
           onTimeUpdate={handleTimeUpdate}
           onEnded={onEnded}
+          onError={() => setPreviewError(true)}
           muted={isMuted}
           playsInline
         />
+        {previewError && (
+          <div className="flex flex-col items-center justify-center text-center px-6 max-w-md">
+            <div className="w-10 h-10 rounded-lg bg-[#16171b] border border-white/[0.08] flex items-center justify-center text-[#6e7485] mb-3">
+              <Film className="w-4 h-4" />
+            </div>
+            <p className="text-xs font-medium text-[#d8dce6]">
+              Preview unavailable for this codec/container
+            </p>
+            <p className="text-[11px] text-[#6e7485] mt-1 leading-relaxed">
+              You can still scrub the timeline, inspect silence intervals, and export via FFmpeg.
+            </p>
+          </div>
+        )}
       </div>
 
       {/* Transport Bar */}
@@ -167,7 +200,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             type="button"
             onClick={(e) => {
               e.stopPropagation();
-              onTimeUpdate(Math.max(0, currentTime - 0.04));
+              onTimeUpdate(Math.max(0, currentTime - frameStepSec));
             }}
             aria-label="Step back 1 frame"
             title="Previous frame (Left Arrow)"
@@ -197,7 +230,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             type="button"
             onClick={(e) => {
               e.stopPropagation();
-              onTimeUpdate(Math.min(duration, currentTime + 0.04));
+              onTimeUpdate(Math.min(duration, currentTime + frameStepSec));
             }}
             aria-label="Step forward 1 frame"
             title="Next frame (Right Arrow)"

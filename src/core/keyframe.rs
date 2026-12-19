@@ -53,46 +53,133 @@ pub fn check_keyframe_alignment(keyframes: &[f64], target_sec: f64) -> Option<Ke
     })
 }
 
+fn parse_compact_kv_fields(line: &str) -> Vec<(&str, &str)> {
+    line.trim()
+        .split('|')
+        .filter_map(|part| part.split_once('='))
+        .map(|(k, v)| (k.trim(), v.trim()))
+        .collect()
+}
+
+fn finalize_keyframe_timestamps(mut timestamps: Vec<f64>) -> Vec<f64> {
+    timestamps.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    timestamps.dedup_by(|a, b| (*a - *b).abs() < 1e-4);
+    timestamps
+}
+
+/// Parses keyframe presentation timestamps from `ffprobe -show_entries packet=pts_time,dts_time,flags -of compact=p=0`.
+pub fn parse_keyframe_packets_compact(stdout: &str) -> Vec<f64> {
+    let mut timestamps = Vec::new();
+    for line in stdout.lines() {
+        let fields = parse_compact_kv_fields(line);
+        if fields.is_empty() {
+            continue;
+        }
+
+        let is_key = fields
+            .iter()
+            .any(|(k, v)| *k == "flags" && v.contains('K'));
+        if !is_key {
+            continue;
+        }
+
+        let pts = fields
+            .iter()
+            .find(|(k, _)| *k == "pts_time")
+            .and_then(|(_, v)| v.parse::<f64>().ok())
+            .filter(|t| t.is_finite() && *t >= 0.0);
+
+        let ts = pts.or_else(|| {
+            fields
+                .iter()
+                .find(|(k, _)| *k == "dts_time")
+                .and_then(|(_, v)| v.parse::<f64>().ok())
+                .filter(|t| t.is_finite() && *t >= 0.0)
+        });
+
+        if let Some(val) = ts {
+            timestamps.push(val);
+        }
+    }
+
+    finalize_keyframe_timestamps(timestamps)
+}
+
+/// Parses keyframe presentation timestamps from `ffprobe -skip_frame nokey -show_entries frame=pts_time,best_effort_timestamp_time,key_frame -of compact=p=0`.
+pub fn parse_keyframe_frames_compact(stdout: &str) -> Vec<f64> {
+    let mut timestamps = Vec::new();
+    for line in stdout.lines() {
+        let fields = parse_compact_kv_fields(line);
+        if fields.is_empty() {
+            continue;
+        }
+
+        let is_key = fields
+            .iter()
+            .any(|(k, v)| *k == "key_frame" && *v == "1");
+        if !is_key {
+            continue;
+        }
+
+        let best_effort = fields
+            .iter()
+            .find(|(k, _)| *k == "best_effort_timestamp_time")
+            .and_then(|(_, v)| v.parse::<f64>().ok())
+            .filter(|t| t.is_finite() && *t >= 0.0);
+
+        let ts = best_effort.or_else(|| {
+            fields
+                .iter()
+                .find(|(k, _)| *k == "pts_time")
+                .and_then(|(_, v)| v.parse::<f64>().ok())
+                .filter(|t| t.is_finite() && *t >= 0.0)
+        });
+
+        if let Some(val) = ts {
+            timestamps.push(val);
+        }
+    }
+
+    finalize_keyframe_timestamps(timestamps)
+}
+
 /// Extracts all I-frame (keyframe) presentation timestamps (PTS) in seconds.
 ///
-/// Uses `-skip_frame nokey` so ffprobe only inspects keyframes without full decoding.
+/// Inspects packet keyframe flags first without decoding, with frame-level fallback for raw bitstreams.
 pub fn get_keyframes(video_path: &Path) -> Result<Vec<f64>> {
     if !video_path.exists() {
         return Err(SnipFlowError::FileNotFound(video_path.to_path_buf()));
     }
 
     let ffprobe_path = find_binary("ffprobe")?;
-    let mut cmd = Command::new(ffprobe_path);
+    let mut cmd = Command::new(&ffprobe_path);
 
-    // Read PTS timestamps for keyframes only
     cmd.args([
         "-v", "error",
         "-select_streams", "v:0",
-        "-skip_frame", "nokey",
-        "-show_entries", "frame=pkt_pts_time",
-        "-of", "csv=p=0",
+        "-show_entries", "packet=pts_time,dts_time,flags",
+        "-of", "compact=p=0",
     ]);
     cmd.arg(video_path);
 
-    let output = run_command(&mut cmd, "ffprobe extract keyframes")?;
+    let output = run_command(&mut cmd, "ffprobe extract packet keyframes")?;
     let stdout = String::from_utf8_lossy(&output.stdout);
-
-    let mut timestamps: Vec<f64> = Vec::new();
-    for line in stdout.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("n/a") {
-            continue;
-        }
-
-        match trimmed.parse::<f64>() {
-            Ok(ts) if ts >= 0.0 => timestamps.push(ts),
-            _ => continue, // Ignore parsing glitches on corrupt stream packets
-        }
+    let packet_keyframes = parse_keyframe_packets_compact(&stdout);
+    if !packet_keyframes.is_empty() {
+        return Ok(packet_keyframes);
     }
 
-    // Ensure sorted and unique timestamps
-    timestamps.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    timestamps.dedup_by(|a, b| (*a - *b).abs() < 1e-4);
+    let mut fallback_cmd = Command::new(ffprobe_path);
+    fallback_cmd.args([
+        "-v", "error",
+        "-select_streams", "v:0",
+        "-skip_frame", "nokey",
+        "-show_entries", "frame=pts_time,best_effort_timestamp_time,key_frame",
+        "-of", "compact=p=0",
+    ]);
+    fallback_cmd.arg(video_path);
 
-    Ok(timestamps)
+    let fallback_out = run_command(&mut fallback_cmd, "ffprobe extract frame keyframes")?;
+    let fallback_stdout = String::from_utf8_lossy(&fallback_out.stdout);
+    Ok(parse_keyframe_frames_compact(&fallback_stdout))
 }
