@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Loader2, FolderOpen, Film } from "lucide-react";
+import { useI18n } from "../i18n";
 
 interface DropZoneProps {
   onFileSelected: (filePath: string, fileBlobUrl?: string) => void;
@@ -10,6 +11,7 @@ const isTauriRuntime = () =>
   typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
 export const DropZone: React.FC<DropZoneProps> = ({ onFileSelected, isLoading }) => {
+  const { t } = useI18n();
   const [isDragOver, setIsDragOver] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const isTauri = isTauriRuntime();
@@ -129,10 +131,8 @@ export const DropZone: React.FC<DropZoneProps> = ({ onFileSelected, isLoading })
         <div className="relative z-10 flex flex-col items-center gap-3 text-center px-6">
           <Loader2 className="w-7 h-7 text-amber-400 animate-spin" />
           <div>
-            <p className="text-sm font-medium text-[#eceef2]">Analyzing media...</p>
-            <p className="text-xs text-[#6e7485] mt-1">
-              Indexing keyframes, audio waveform, and silence intervals
-            </p>
+            <p className="text-sm font-medium text-[#eceef2]">{t("drop.analyzingTitle")}</p>
+            <p className="text-xs text-[#6e7485] mt-1">{t("drop.analyzingDesc")}</p>
           </div>
         </div>
       ) : (
@@ -148,11 +148,11 @@ export const DropZone: React.FC<DropZoneProps> = ({ onFileSelected, isLoading })
           </div>
 
           <h1 className="text-[15px] font-medium text-[#eceef2] tracking-[-0.01em]">
-            {isDragOver ? "Release to open video" : "Drop a video file here"}
+            {isDragOver ? t("drop.releaseToOpen") : t("drop.dropHere")}
           </h1>
 
           <p className="text-xs text-[#6e7485] mt-1.5 leading-relaxed">
-            Trim, strip silences, and export with smart GOP stream copy.
+            {t("drop.subtitle")}
           </p>
 
           <button
@@ -161,7 +161,7 @@ export const DropZone: React.FC<DropZoneProps> = ({ onFileSelected, isLoading })
             className="mt-5 inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-[#0f1012] text-xs font-semibold shadow-sm active:scale-[0.97] transition-[transform,background-color] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/70 focus-visible:ring-offset-2 focus-visible:ring-offset-[#0f1012] cursor-pointer"
           >
             <FolderOpen className="w-3.5 h-3.5" />
-            <span>Open Video</span>
+            <span>{t("drop.openButton")}</span>
           </button>
 
           <div className="mt-6 flex items-center gap-2.5 text-[11px] font-mono text-[#6e7485]">

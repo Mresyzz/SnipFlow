@@ -1,5 +1,6 @@
 import React, { useRef, useEffect, useState, useCallback } from "react";
 import { snapToKeyframe } from "../hooks/useMagneticSnap";
+import { useI18n } from "../i18n";
 
 interface TimelineCanvasProps {
   duration: number;
@@ -134,6 +135,7 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
   onDragStart,
   onDragEnd,
 }) => {
+  const { t: translate } = useI18n();
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const silencePatternRef = useRef<CanvasPattern | null>(null);
@@ -285,11 +287,15 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
     const dpr = window.devicePixelRatio || 1;
     const width = totalWidth;
     const height = CANVAS_HEIGHT;
+    const pixelWidth = Math.round(width * dpr);
+    const pixelHeight = Math.round(height * dpr);
 
-    canvas.width = Math.round(width * dpr);
-    canvas.height = Math.round(height * dpr);
-    canvas.style.width = `${width}px`;
-    canvas.style.height = `${height}px`;
+    if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
+      canvas.width = pixelWidth;
+      canvas.height = pixelHeight;
+      canvas.style.width = `${width}px`;
+      canvas.style.height = `${height}px`;
+    }
 
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
@@ -844,7 +850,7 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
       <div
         ref={scrollContainerRef}
         className="w-full overflow-x-auto overflow-y-hidden"
-        title="Drag amber handles to trim · Click clips below to select, right-click to remove · Scroll to zoom"
+        title={translate("timeline.title")}
       >
         <canvas
           ref={canvasRef}

@@ -96,6 +96,74 @@ pub async fn select_output_directory_cmd() -> Result<Option<String>, String> {
 }
 
 #[command]
+pub async fn reveal_in_folder_cmd(target_path: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        let raw_path = PathBuf::from(&target_path);
+        let resolved = if raw_path.exists() {
+            raw_path
+        } else if let Some(parent) = raw_path.parent().filter(|p| p.exists()) {
+            parent.to_path_buf()
+        } else {
+            return Err(format!("Path does not exist: {target_path}"));
+        };
+
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            let raw_str = resolved.to_string_lossy();
+            let clean = raw_str.strip_prefix(r"\\?\").unwrap_or(&raw_str);
+            let mut cmd = std::process::Command::new("explorer.exe");
+            if resolved.is_dir() {
+                cmd.arg(clean);
+            } else {
+                let sanitized = clean.replace('"', "");
+                cmd.raw_arg(format!("/select,\"{sanitized}\""));
+            }
+            cmd.spawn()
+                .map_err(|e| format!("Failed to open Explorer: {e}"))?;
+            Ok(())
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let mut cmd = std::process::Command::new("open");
+            if !resolved.is_dir() {
+                cmd.arg("-R");
+            }
+            cmd.arg(&resolved);
+            cmd.spawn()
+                .map_err(|e| format!("Failed to open Finder: {e}"))?;
+            Ok(())
+        }
+
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let folder = if resolved.is_dir() {
+                resolved
+            } else {
+                resolved
+                    .parent()
+                    .unwrap_or_else(|| std::path::Path::new("."))
+                    .to_path_buf()
+            };
+            std::process::Command::new("xdg-open")
+                .arg(&folder)
+                .spawn()
+                .map_err(|e| format!("Failed to open file manager: {e}"))?;
+            Ok(())
+        }
+
+        #[cfg(not(any(target_os = "windows", target_os = "macos", unix)))]
+        {
+            let _ = resolved;
+            Err("Revealing folders is not supported on this platform".to_string())
+        }
+    })
+    .await
+    .map_err(|e| format!("Reveal folder task failed: {e}"))?
+}
+
+#[command]
 pub fn check_environment_cmd() -> EnvironmentStatus {
     let ffmpeg = find_binary("ffmpeg").ok();
     let ffprobe = find_binary("ffprobe").ok();

@@ -8,6 +8,7 @@ import { ExportPopover } from "./components/ExportPopover";
 import { ShortcutsModal } from "./components/ShortcutsModal";
 import { ToastContainer, ToastMessage, ToastVariant } from "./components/ToastContainer";
 import { useShortcuts } from "./hooks/useShortcuts";
+import { TranslationKey, useI18n } from "./i18n";
 import {
   MediaInspection,
   CutResult,
@@ -32,7 +33,17 @@ import {
   Loader2,
   HelpCircle,
   Info,
+  Languages,
 } from "lucide-react";
+
+type StatusParamValue =
+  | string
+  | number
+  | { key: TranslationKey; params?: Record<string, string | number> };
+
+type StatusState =
+  | { key: TranslationKey; params?: Record<string, StatusParamValue> }
+  | { raw: string };
 
 const isTauriRuntime = () =>
   typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -146,13 +157,14 @@ function formatMediaBadge(inspection: MediaInspection | null): string | null {
   return parts.length > 0 ? parts.join(" · ") : null;
 }
 
-function cutModeDisplayName(mode: CutMode): string {
-  if (mode === "stream_copy") return "Lossless";
-  if (mode === "smart_copy") return "Smart Cut";
-  return "Exact";
+function cutModeLabelKey(mode: CutMode): TranslationKey {
+  if (mode === "stream_copy") return "app.mode.streamCopy";
+  if (mode === "smart_copy") return "app.mode.smartCopy";
+  return "app.mode.exactFrame";
 }
 
 export const App: React.FC = () => {
+  const { t, toggleLocale } = useI18n();
   const isTauri = isTauriRuntime();
   const browserFileInputRef = useRef<HTMLInputElement | null>(null);
   const exportMenuTriggerRef = useRef<HTMLButtonElement | null>(null);
@@ -200,8 +212,9 @@ export const App: React.FC = () => {
   const [volumeProfile, setVolumeProfile] = useState<AudioVolumeProfile | null>(null);
 
   const [isExporting, setIsExporting] = useState<boolean>(false);
-  const [statusMessage, setStatusMessage] = useState<string>("Ready");
+  const [status, setStatus] = useState<StatusState>({ key: "status.ready" });
   const [statusTone, setStatusTone] = useState<"idle" | "busy" | "error">("idle");
+  const [isWorkspaceDragOver, setIsWorkspaceDragOver] = useState<boolean>(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
   const rescanReqIdRef = useRef<number>(0);
@@ -238,6 +251,13 @@ export const App: React.FC = () => {
     []
   );
 
+  const setStatusKey = useCallback(
+    (key: TranslationKey, params?: Record<string, StatusParamValue>) => {
+      setStatus({ key, params });
+    },
+    []
+  );
+
   const pushUndoSnapshot = useCallback((snapshot: [number, number][]) => {
     setUndoStack((prev) => [...prev.slice(-29), snapshot]);
     setRedoStack([]);
@@ -245,7 +265,7 @@ export const App: React.FC = () => {
 
   const handleUndo = useCallback(() => {
     if (undoStack.length === 0) {
-      setStatusMessage("Nothing to undo");
+      setStatusKey("status.nothingToUndo");
       setStatusTone("idle");
       return;
     }
@@ -261,13 +281,13 @@ export const App: React.FC = () => {
     } else {
       setSelectedClipIndex(null);
     }
-    setStatusMessage(`Undid edit (${previousState.length} clips)`);
+    setStatusKey("status.undidEdit", { count: previousState.length });
     setStatusTone("idle");
-  }, [undoStack, activeSegments, selectedClipIndex]);
+  }, [undoStack, activeSegments, selectedClipIndex, setStatusKey]);
 
   const handleRedo = useCallback(() => {
     if (redoStack.length === 0) {
-      setStatusMessage("Nothing to redo");
+      setStatusKey("status.nothingToRedo");
       setStatusTone("idle");
       return;
     }
@@ -283,9 +303,9 @@ export const App: React.FC = () => {
     } else {
       setSelectedClipIndex(null);
     }
-    setStatusMessage(`Redid edit (${nextState.length} clips)`);
+    setStatusKey("status.redidEdit", { count: nextState.length });
     setStatusTone("idle");
-  }, [redoStack, activeSegments, selectedClipIndex]);
+  }, [redoStack, activeSegments, selectedClipIndex, setStatusKey]);
 
   const handleUpdateInPoint = useCallback(
     (newIn: number) => {
@@ -345,7 +365,7 @@ export const App: React.FC = () => {
       const reqId = ++loadReqIdRef.current;
       setIsLoading(true);
       setIsPlaying(false);
-      setStatusMessage("Analyzing media...");
+      setStatusKey("status.analyzingMedia");
       setStatusTone("busy");
 
       try {
@@ -391,14 +411,21 @@ export const App: React.FC = () => {
             setOutPoint(Math.min(res.duration, 10));
           }
 
-          const trackNote =
+          const tracksNoteParam: StatusParamValue =
             res.audio_tracks.length === 0
-              ? "no audio track"
-              : `${res.audio_tracks.length} audio ${res.audio_tracks.length === 1 ? "track" : "tracks"}`;
+              ? { key: "status.noAudioTrack" }
+              : res.audio_tracks.length === 1
+              ? { key: "status.oneAudioTrack" }
+              : {
+                  key: "status.multiAudioTracks",
+                  params: { count: res.audio_tracks.length },
+                };
 
-          setStatusMessage(
-            `Ready · ${res.keyframes.length} I-frames · ${res.silence_intervals.length} silences · ${trackNote}`
-          );
+          setStatusKey("status.readySummary", {
+            keyframes: res.keyframes.length,
+            silences: res.silence_intervals.length,
+            tracksNote: tracksNoteParam,
+          });
           setStatusTone("idle");
 
           if (res.audio_tracks.length > 0) {
@@ -422,18 +449,18 @@ export const App: React.FC = () => {
           setVolumeProfile(null);
           setPeakHighlights([]);
           setVideoUrl(blobUrl ?? null);
-          setStatusMessage("Browser preview mode (Tauri runtime required for media processing)");
+          setStatusKey("status.browserPreviewMode");
           setStatusTone("idle");
         }
       } catch (err) {
         if (reqId !== loadReqIdRef.current) return;
         console.error("Failed to inspect media:", err);
         const message = String(err);
-        setStatusMessage("Failed to analyze media");
+        setStatusKey("status.analyzeFailed");
         setStatusTone("error");
         pushToast({
           variant: "error",
-          title: "Could not open media",
+          title: t("toast.openMediaFailed"),
           description: message,
         });
       } finally {
@@ -442,7 +469,7 @@ export const App: React.FC = () => {
         }
       }
     },
-    [noiseDb, minSilenceDuration, selectedTrackIndex, pushToast]
+    [noiseDb, minSilenceDuration, selectedTrackIndex, pushToast, setStatusKey, t]
   );
 
   // Open native file dialog (Ctrl+O)
@@ -464,22 +491,53 @@ export const App: React.FC = () => {
 
   // Listen for native OS window drag-drop events
   useEffect(() => {
-    let unlisten: (() => void) | undefined;
-    if (isTauriRuntime()) {
-      import("@tauri-apps/api/event").then(({ listen }) => {
-        listen<{ paths: string[] }>("tauri://drag-drop", (event) => {
+    if (!isTauriRuntime()) return;
+    let active = true;
+    const unlisteners: Array<() => void> = [];
+
+    import("@tauri-apps/api/event")
+      .then(async ({ listen }) => {
+        if (!active) return;
+        const uEnter = await listen("tauri://drag-enter", () => setIsWorkspaceDragOver(true));
+        const uLeave = await listen("tauri://drag-leave", () => setIsWorkspaceDragOver(false));
+        const uDrop = await listen<{ paths: string[] }>("tauri://drag-drop", (event) => {
+          setIsWorkspaceDragOver(false);
           if (event.payload?.paths?.length > 0) {
             handleFileSelected(event.payload.paths[0]);
           }
-        }).then((u) => {
-          unlisten = u;
         });
-      });
-    }
+        if (active) {
+          unlisteners.push(uEnter, uLeave, uDrop);
+        } else {
+          uEnter();
+          uLeave();
+          uDrop();
+        }
+      })
+      .catch(() => {});
+
     return () => {
-      if (unlisten) unlisten();
+      active = false;
+      unlisteners.forEach((fn) => fn());
     };
   }, [handleFileSelected]);
+
+  const handleRevealPath = useCallback(
+    async (targetPath: string) => {
+      if (!isTauriRuntime()) return;
+      try {
+        const { invoke } = await import("@tauri-apps/api/core");
+        await invoke("reveal_in_folder_cmd", { targetPath });
+      } catch (err) {
+        pushToast({
+          variant: "error",
+          title: t("toast.revealFailed"),
+          description: String(err),
+        });
+      }
+    },
+    [pushToast, t]
+  );
 
   // Pick custom output directory
   const handleSelectOutputDir = useCallback(async () => {
@@ -489,11 +547,11 @@ export const App: React.FC = () => {
         const dir = await invoke<string | null>("select_output_directory_cmd");
         if (dir) {
           setCustomOutputDir(dir);
-          setStatusMessage(`Output folder set to ${dir}`);
+          setStatusKey("status.outputDirSet", { dir });
           setStatusTone("idle");
           pushToast({
             variant: "info",
-            title: "Output folder updated",
+            title: t("toast.outputDirUpdated"),
             filePath: dir,
           });
         }
@@ -501,18 +559,18 @@ export const App: React.FC = () => {
         console.error("Directory dialog error:", e);
       }
     }
-  }, [pushToast]);
+  }, [pushToast, setStatusKey, t]);
 
   const handleClearOutputDir = useCallback(() => {
     setCustomOutputDir(null);
-    setStatusMessage("Output folder reset to source directory");
+    setStatusKey("status.outputDirReset");
     setStatusTone("idle");
     pushToast({
       variant: "info",
-      title: "Output folder reset",
-      description: "Exports will be saved next to the source video.",
+      title: t("toast.outputDirReset"),
+      description: t("toast.outputDirResetDesc"),
     });
-  }, [pushToast]);
+  }, [pushToast, setStatusKey, t]);
 
   // Race-condition-safe silence rescan helper
   const executeSilenceRescan = useCallback(
@@ -556,9 +614,11 @@ export const App: React.FC = () => {
             } else {
               setSelectedClipIndex(null);
             }
-            setStatusMessage(
-              `Track A${targetTrack + 1} · ${silences.length} silences · ${updatedActive.length} clips`
-            );
+            setStatusKey("status.trackScanSummary", {
+              track: targetTrack + 1,
+              silences: silences.length,
+              clips: updatedActive.length,
+            });
             setStatusTone("idle");
           } else {
             const silences = await invoke<[number, number][]>("rescan_silence_cmd", {
@@ -580,25 +640,28 @@ export const App: React.FC = () => {
             } else {
               setSelectedClipIndex(null);
             }
-            setStatusMessage(
-              `Threshold ${targetDb} dB (${targetMinDur}s) · ${silences.length} silences · ${updatedActive.length} clips`
-            );
+            setStatusKey("status.thresholdRescanSummary", {
+              db: targetDb,
+              minDur: targetMinDur,
+              silences: silences.length,
+              clips: updatedActive.length,
+            });
             setStatusTone("idle");
           }
         }
       } catch (e) {
         console.error("Rescan failed", e);
         setStatusTone("error");
-        setStatusMessage("Silence rescan failed");
+        setStatusKey("status.rescanFailed");
       }
     },
-    [filePath, duration]
+    [filePath, duration, setStatusKey]
   );
 
   const handleSelectTrack = async (trackIdx: number) => {
     setSelectedTrackIndex(trackIdx);
     if (!filePath) return;
-    setStatusMessage(`Scanning audio track A${trackIdx + 1}...`);
+    setStatusKey("status.scanningTrack", { track: trackIdx + 1 });
     setStatusTone("busy");
     await executeSilenceRescan(noiseDb, minSilenceDuration, trackIdx, true);
   };
@@ -629,20 +692,20 @@ export const App: React.FC = () => {
 
   const handleNextHighlight = useCallback(() => {
     if (peakHighlights.length === 0) {
-      setStatusMessage("No peak highlights detected");
+      setStatusKey("status.noHighlights");
       setStatusTone("idle");
       return;
     }
     const nextPeak = peakHighlights.find((p) => p > currentTime + 0.5);
     const target = nextPeak !== undefined ? nextPeak : peakHighlights[0];
     setCurrentTime(target);
-    setStatusMessage(`Jumped to highlight peak at ${target.toFixed(2)}s`);
+    setStatusKey("status.jumpedHighlight", { time: target.toFixed(2) });
     setStatusTone("idle");
-  }, [peakHighlights, currentTime]);
+  }, [peakHighlights, currentTime, setStatusKey]);
 
   const handleBuildHighlightReel = useCallback(() => {
     if (peakHighlights.length === 0) {
-      setStatusMessage("No highlight peaks available");
+      setStatusKey("status.noHighlightPeaks");
       setStatusTone("idle");
       return;
     }
@@ -655,9 +718,9 @@ export const App: React.FC = () => {
     setInPoint(reelSegments[0][0]);
     setOutPoint(reelSegments[0][1]);
     setCurrentTime(reelSegments[0][0]);
-    setStatusMessage(`Created ${reelSegments.length} highlight clips (Ctrl+Z to undo)`);
+    setStatusKey("status.createdHighlights", { count: reelSegments.length });
     setStatusTone("idle");
-  }, [peakHighlights, duration, activeSegments, pushUndoSnapshot]);
+  }, [peakHighlights, duration, activeSegments, pushUndoSnapshot, setStatusKey]);
 
   const handleSnapInToKeyframe = useCallback(() => {
     if (keyframes.length === 0 || inPoint === null) return;
@@ -673,27 +736,27 @@ export const App: React.FC = () => {
     pushUndoSnapshot(activeSegments);
     handleUpdateInPoint(closest);
     setCurrentTime(closest);
-    setStatusMessage(`Snapped In point to I-frame at ${closest.toFixed(3)}s`);
+    setStatusKey("status.snappedInKeyframe", { time: closest.toFixed(3) });
     setStatusTone("idle");
-  }, [keyframes, inPoint, activeSegments, pushUndoSnapshot, handleUpdateInPoint]);
+  }, [keyframes, inPoint, activeSegments, pushUndoSnapshot, handleUpdateInPoint, setStatusKey]);
 
   const handleSeekPrevKeyframe = useCallback(() => {
     if (keyframes.length === 0) return;
     const prev = [...keyframes].reverse().find((kf) => kf < currentTime - 0.05);
     const target = prev !== undefined ? prev : keyframes[0];
     setCurrentTime(target);
-    setStatusMessage(`Previous I-frame: ${target.toFixed(3)}s`);
+    setStatusKey("status.prevKeyframe", { time: target.toFixed(3) });
     setStatusTone("idle");
-  }, [keyframes, currentTime]);
+  }, [keyframes, currentTime, setStatusKey]);
 
   const handleSeekNextKeyframe = useCallback(() => {
     if (keyframes.length === 0) return;
     const next = keyframes.find((kf) => kf > currentTime + 0.05);
     const target = next !== undefined ? next : keyframes[keyframes.length - 1];
     setCurrentTime(target);
-    setStatusMessage(`Next I-frame: ${target.toFixed(3)}s`);
+    setStatusKey("status.nextKeyframe", { time: target.toFixed(3) });
     setStatusTone("idle");
-  }, [keyframes, currentTime]);
+  }, [keyframes, currentTime, setStatusKey]);
 
   const handleSliceAtPlayhead = useCallback(() => {
     if (activeSegments.length === 0) return;
@@ -721,38 +784,42 @@ export const App: React.FC = () => {
         setInPoint(nextSegments[newSelectedIdx][0]);
         setOutPoint(nextSegments[newSelectedIdx][1]);
       }
-      setStatusMessage(`Split clip at ${currentTime.toFixed(2)}s (${nextSegments.length} clips)`);
+      setStatusKey("status.splitClipAt", {
+        time: currentTime.toFixed(2),
+        count: nextSegments.length,
+      });
       setStatusTone("idle");
     } else {
-      setStatusMessage("Move playhead inside an active clip to split");
+      setStatusKey("status.movePlayheadInside");
       setStatusTone("idle");
     }
-  }, [activeSegments, currentTime, selectedClipIndex, pushUndoSnapshot]);
+  }, [activeSegments, currentTime, selectedClipIndex, pushUndoSnapshot, setStatusKey]);
 
   const handleCyclePlaybackRate = useCallback(() => {
-    setPlaybackRate((prev) => {
-      const next = prev === 1.0 ? 1.5 : prev === 1.5 ? 2.0 : prev === 2.0 ? 4.0 : 1.0;
-      setStatusMessage(`Playback speed: ${next.toFixed(1)}x`);
-      setStatusTone("idle");
-      return next;
-    });
-  }, []);
+    const next =
+      playbackRate === 1.0
+        ? 1.5
+        : playbackRate === 1.5
+        ? 2.0
+        : playbackRate === 2.0
+        ? 4.0
+        : 1.0;
+    setPlaybackRate(next);
+    setStatusKey("status.playbackSpeed", { rate: next.toFixed(1) });
+    setStatusTone("idle");
+  }, [playbackRate, setStatusKey]);
 
   const handleToggleSkipSilencePreview = useCallback(() => {
-    setSkipSilencePreview((prev) => {
-      const next = !prev;
-      setStatusMessage(
-        next ? "Skip-silence preview enabled" : "Skip-silence preview disabled"
-      );
-      setStatusTone("idle");
-      return next;
-    });
-  }, []);
+    const next = !skipSilencePreview;
+    setSkipSilencePreview(next);
+    setStatusKey(next ? "status.skipSilenceEnabled" : "status.skipSilenceDisabled");
+    setStatusTone("idle");
+  }, [skipSilencePreview, setStatusKey]);
 
   const handleAutoCalibrateNoiseFloor = useCallback(async () => {
     if (!filePath) return;
     setIsCalibrating(true);
-    setStatusMessage("Measuring audio loudness...");
+    setStatusKey("status.measuringLoudness");
     setStatusTone("busy");
 
     try {
@@ -787,23 +854,28 @@ export const App: React.FC = () => {
           setSelectedClipIndex(null);
         }
 
-        setStatusMessage(
-          `Calibrated threshold to ${profile.recommended_silence_db} dB (${updatedActive.length} clips)`
-        );
+        setStatusKey("status.calibratedThreshold", {
+          db: profile.recommended_silence_db,
+          count: updatedActive.length,
+        });
         setStatusTone("idle");
         pushToast({
           variant: "success",
-          title: `Threshold calibrated to ${profile.recommended_silence_db} dB`,
-          description: `Mean ${profile.mean_volume_db} dB · Max ${profile.max_volume_db} dB · ${updatedActive.length} active clips`,
+          title: t("toast.calibratedTitle", { db: profile.recommended_silence_db }),
+          description: t("toast.calibratedDesc", {
+            mean: profile.mean_volume_db,
+            max: profile.max_volume_db,
+            count: updatedActive.length,
+          }),
         });
       }
     } catch (e) {
       console.error("Auto calibration failed", e);
-      setStatusMessage("Threshold calibration failed");
+      setStatusKey("status.calibrationFailed");
       setStatusTone("error");
       pushToast({
         variant: "error",
-        title: "Calibration failed",
+        title: t("toast.calibrationFailed"),
         description: String(e),
       });
     } finally {
@@ -817,6 +889,8 @@ export const App: React.FC = () => {
     activeSegments,
     pushUndoSnapshot,
     pushToast,
+    setStatusKey,
+    t,
   ]);
 
   const handleStripSilence = useCallback(() => {
@@ -829,24 +903,29 @@ export const App: React.FC = () => {
       setInPoint(restoredSegments[0][0]);
       setOutPoint(restoredSegments[0][1]);
       setCurrentTime(restoredSegments[0][0]);
-      setStatusMessage(
-        `Applied silence removal: ${restoredSegments.length} active clips kept`
-      );
+      setStatusKey("status.appliedSilenceRemoval", { count: restoredSegments.length });
       setStatusTone("idle");
     } else {
-      setStatusMessage("No silent intervals detected");
+      setStatusKey("status.noSilencesDetected");
       setStatusTone("idle");
     }
-  }, [silenceIntervals, duration, activeSegments, pushUndoSnapshot]);
+  }, [silenceIntervals, duration, activeSegments, pushUndoSnapshot, setStatusKey]);
 
-  const handleSelectSegment = useCallback((idx: number, start: number, end: number) => {
-    setSelectedClipIndex(idx);
-    setInPoint(start);
-    setOutPoint(end);
-    setCurrentTime(start);
-    setStatusMessage(`Clip #${idx + 1} selected (${start.toFixed(2)}s – ${end.toFixed(2)}s)`);
-    setStatusTone("idle");
-  }, []);
+  const handleSelectSegment = useCallback(
+    (idx: number, start: number, end: number) => {
+      setSelectedClipIndex(idx);
+      setInPoint(start);
+      setOutPoint(end);
+      setCurrentTime(start);
+      setStatusKey("status.clipSelected", {
+        index: idx + 1,
+        start: start.toFixed(2),
+        end: end.toFixed(2),
+      });
+      setStatusTone("idle");
+    },
+    [setStatusKey]
+  );
 
   const handleDoubleClickTimeline = useCallback(
     (time: number) => {
@@ -862,26 +941,24 @@ export const App: React.FC = () => {
   const handleRemoveSegment = useCallback(
     (indexToRemove: number) => {
       pushUndoSnapshot(activeSegments);
-      setActiveSegments((prev) => {
-        const next = prev.filter((_, idx) => idx !== indexToRemove);
-        if (next.length === 0) {
-          setSelectedClipIndex(null);
-        } else if (selectedClipIndex !== null) {
-          if (selectedClipIndex === indexToRemove) {
-            const nextIdx = Math.min(indexToRemove, next.length - 1);
-            setSelectedClipIndex(nextIdx);
-            setInPoint(next[nextIdx][0]);
-            setOutPoint(next[nextIdx][1]);
-          } else if (selectedClipIndex > indexToRemove) {
-            setSelectedClipIndex(selectedClipIndex - 1);
-          }
+      const next = activeSegments.filter((_, idx) => idx !== indexToRemove);
+      setActiveSegments(next);
+      if (next.length === 0) {
+        setSelectedClipIndex(null);
+      } else if (selectedClipIndex !== null) {
+        if (selectedClipIndex === indexToRemove) {
+          const nextIdx = Math.min(indexToRemove, next.length - 1);
+          setSelectedClipIndex(nextIdx);
+          setInPoint(next[nextIdx][0]);
+          setOutPoint(next[nextIdx][1]);
+        } else if (selectedClipIndex > indexToRemove) {
+          setSelectedClipIndex(selectedClipIndex - 1);
         }
-        return next;
-      });
-      setStatusMessage(`Removed clip #${indexToRemove + 1} (Ctrl+Z to undo)`);
+      }
+      setStatusKey("status.removedClip", { index: indexToRemove + 1 });
       setStatusTone("idle");
     },
-    [activeSegments, selectedClipIndex, pushUndoSnapshot]
+    [activeSegments, selectedClipIndex, pushUndoSnapshot, setStatusKey]
   );
 
   // Single range cut export
@@ -891,18 +968,19 @@ export const App: React.FC = () => {
     const end = outPoint ?? duration;
 
     if (start >= end) {
-      setStatusMessage("In point must be before Out point");
+      setStatusKey("status.invalidRange");
       setStatusTone("error");
       pushToast({
         variant: "warning",
-        title: "Invalid range",
-        description: "Set the In point before the Out point to export.",
+        title: t("toast.invalidRangeTitle"),
+        description: t("toast.invalidRangeDesc"),
       });
       return;
     }
 
+    const modeKey = cutModeLabelKey(cutMode);
     setIsExporting(true);
-    setStatusMessage(`Exporting range (${cutModeDisplayName(cutMode)})...`);
+    setStatusKey("status.exportingRange", { mode: { key: modeKey } });
     setStatusTone("busy");
 
     const defaultOutput = buildExportFilePath(
@@ -923,39 +1001,52 @@ export const App: React.FC = () => {
           cutMode,
         });
 
-        setStatusMessage(`Exported cut in ${res.elapsed_ms.toFixed(0)}ms`);
+        setStatusKey("status.exportedCutIn", { ms: res.elapsed_ms.toFixed(0) });
         setStatusTone("idle");
         pushToast({
           variant: "success",
-          title: `Exported (${cutModeDisplayName(cutMode)})`,
+          title: t("toast.exportedMode", { mode: t(modeKey) }),
           elapsedMs: res.elapsed_ms,
           filePath: res.output_path,
         });
       } else {
-        setStatusMessage("Tauri desktop runtime required for export");
+        setStatusKey("status.tauriRequiredExport");
         setStatusTone("idle");
       }
     } catch (err) {
-      setStatusMessage("Export failed");
+      setStatusKey("status.exportFailed");
       setStatusTone("error");
       pushToast({
         variant: "error",
-        title: "Export failed",
+        title: t("status.exportFailed"),
         description: String(err),
       });
     } finally {
       setIsExporting(false);
     }
-  }, [filePath, inPoint, outPoint, duration, customOutputDir, cutMode, containerFormat, pushToast]);
+  }, [
+    filePath,
+    inPoint,
+    outPoint,
+    duration,
+    customOutputDir,
+    cutMode,
+    containerFormat,
+    pushToast,
+    setStatusKey,
+    t,
+  ]);
 
   // Batch separate clips export
   const handleBatchExport = useCallback(async () => {
     if (!filePath || activeSegments.length === 0) return;
 
+    const modeKey = cutModeLabelKey(cutMode);
     setIsExporting(true);
-    setStatusMessage(
-      `Batch exporting ${activeSegments.length} clips (${cutModeDisplayName(cutMode)})...`
-    );
+    setStatusKey("status.batchExporting", {
+      count: activeSegments.length,
+      mode: { key: modeKey },
+    });
     setStatusTone("busy");
 
     try {
@@ -969,41 +1060,53 @@ export const App: React.FC = () => {
           containerFormat: containerFormat === "auto" ? null : containerFormat,
         });
 
-        setStatusMessage(
-          `Batch exported ${res.exported_count} clips in ${res.total_elapsed_ms.toFixed(0)}ms`
-        );
+        setStatusKey("status.batchExported", {
+          count: res.exported_count,
+          ms: res.total_elapsed_ms.toFixed(0),
+        });
         setStatusTone("idle");
         pushToast({
           variant: "success",
-          title: `Exported ${res.exported_count} clips`,
+          title: t("toast.exportedClipsCount", { count: res.exported_count }),
           elapsedMs: res.total_elapsed_ms,
           filePath: res.output_dir,
         });
       } else {
-        setStatusMessage("Tauri desktop runtime required for batch export");
+        setStatusKey("status.tauriRequiredBatch");
         setStatusTone("idle");
       }
     } catch (err) {
-      setStatusMessage("Batch export failed");
+      setStatusKey("status.batchExportFailed");
       setStatusTone("error");
       pushToast({
         variant: "error",
-        title: "Batch export failed",
+        title: t("status.batchExportFailed"),
         description: String(err),
       });
     } finally {
       setIsExporting(false);
     }
-  }, [filePath, activeSegments, customOutputDir, cutMode, containerFormat, pushToast]);
+  }, [
+    filePath,
+    activeSegments,
+    customOutputDir,
+    cutMode,
+    containerFormat,
+    pushToast,
+    setStatusKey,
+    t,
+  ]);
 
   // Seamless merge export
   const handleSeamlessMerge = useCallback(async () => {
     if (!filePath || activeSegments.length === 0) return;
 
+    const modeKey = cutModeLabelKey(cutMode);
     setIsExporting(true);
-    setStatusMessage(
-      `Merging ${activeSegments.length} clips (${cutModeDisplayName(cutMode)})...`
-    );
+    setStatusKey("status.mergingClips", {
+      count: activeSegments.length,
+      mode: { key: modeKey },
+    });
     setStatusTone("busy");
 
     const outputPathOverride = buildExportFilePath(
@@ -1023,32 +1126,45 @@ export const App: React.FC = () => {
           cutMode,
         });
 
-        setStatusMessage(
-          `Merged ${res.merged_segments_count} clips in ${res.total_elapsed_ms.toFixed(0)}ms`
-        );
+        setStatusKey("status.mergedClipsIn", {
+          count: res.merged_segments_count,
+          ms: res.total_elapsed_ms.toFixed(0),
+        });
         setStatusTone("idle");
         pushToast({
           variant: "success",
-          title: `Merged ${res.merged_segments_count} clips (${cutModeDisplayName(cutMode)})`,
+          title: t("toast.mergedClipsMode", {
+            count: res.merged_segments_count,
+            mode: t(modeKey),
+          }),
           elapsedMs: res.total_elapsed_ms,
           filePath: res.output_path,
         });
       } else {
-        setStatusMessage("Tauri desktop runtime required for merge export");
+        setStatusKey("status.tauriRequiredMerge");
         setStatusTone("idle");
       }
     } catch (err) {
-      setStatusMessage("Merge export failed");
+      setStatusKey("status.mergeExportFailed");
       setStatusTone("error");
       pushToast({
         variant: "error",
-        title: "Merge export failed",
+        title: t("status.mergeExportFailed"),
         description: String(err),
       });
     } finally {
       setIsExporting(false);
     }
-  }, [filePath, activeSegments, customOutputDir, cutMode, containerFormat, pushToast]);
+  }, [
+    filePath,
+    activeSegments,
+    customOutputDir,
+    cutMode,
+    containerFormat,
+    pushToast,
+    setStatusKey,
+    t,
+  ]);
 
   // Export NLE timeline (.edl + .fcpxml)
   const handleExportNleTimeline = useCallback(async () => {
@@ -1059,7 +1175,7 @@ export const App: React.FC = () => {
         : [[inPoint ?? 0, outPoint ?? duration]];
 
     setIsExporting(true);
-    setStatusMessage("Exporting NLE timeline (.edl & .fcpxml)...");
+    setStatusKey("status.exportingNle");
     setStatusTone("busy");
 
     try {
@@ -1075,35 +1191,46 @@ export const App: React.FC = () => {
           height: inspectionData?.validation?.height ?? null,
         });
 
-        setStatusMessage(`Exported NLE timeline (${res.events_count} events)`);
+        setStatusKey("status.exportedNle", { count: res.events_count });
         setStatusTone("idle");
         pushToast({
           variant: "success",
-          title: `NLE timeline exported (${res.events_count} events)`,
-          description: "Saved both .edl and .fcpxml files.",
+          title: t("toast.exportedNleTitle", { count: res.events_count }),
+          description: t("toast.exportedNleDesc"),
           filePath: res.fcpxml_path,
         });
       } else {
-        setStatusMessage("Tauri desktop runtime required for NLE export");
+        setStatusKey("status.tauriRequiredNle");
         setStatusTone("idle");
       }
     } catch (err) {
-      setStatusMessage("NLE timeline export failed");
+      setStatusKey("status.nleExportFailed");
       setStatusTone("error");
       pushToast({
         variant: "error",
-        title: "NLE export failed",
+        title: t("toast.nleExportFailed"),
         description: String(err),
       });
     } finally {
       setIsExporting(false);
     }
-  }, [filePath, activeSegments, inPoint, outPoint, duration, customOutputDir, inspectionData, pushToast]);
+  }, [
+    filePath,
+    activeSegments,
+    inPoint,
+    outPoint,
+    duration,
+    customOutputDir,
+    inspectionData,
+    pushToast,
+    setStatusKey,
+    t,
+  ]);
 
   // Save full-resolution video frame snapshot
   const handleExportFrameSnapshot = useCallback(async () => {
     if (!filePath) return;
-    setStatusMessage(`Saving frame snapshot at ${currentTime.toFixed(2)}s...`);
+    setStatusKey("status.savingSnapshot", { time: currentTime.toFixed(2) });
     setStatusTone("busy");
 
     const outputPathOverride = customOutputDir
@@ -1125,35 +1252,35 @@ export const App: React.FC = () => {
           outputPathOverride,
         });
 
-        setStatusMessage(`Snapshot saved in ${res.elapsed_ms.toFixed(0)}ms`);
+        setStatusKey("status.snapshotSaved", { ms: res.elapsed_ms.toFixed(0) });
         setStatusTone("idle");
         pushToast({
           variant: "success",
-          title: "Frame snapshot saved",
+          title: t("toast.snapshotSaved"),
           elapsedMs: res.elapsed_ms,
           filePath: res.output_path,
         });
       } else {
-        setStatusMessage("Tauri desktop runtime required for snapshots");
+        setStatusKey("status.tauriRequiredSnapshot");
         setStatusTone("idle");
       }
     } catch (err) {
-      setStatusMessage("Snapshot failed");
+      setStatusKey("status.snapshotFailed");
       setStatusTone("error");
       pushToast({
         variant: "error",
-        title: "Snapshot failed",
+        title: t("status.snapshotFailed"),
         description: String(err),
       });
     }
-  }, [filePath, currentTime, customOutputDir, pushToast]);
+  }, [filePath, currentTime, customOutputDir, pushToast, setStatusKey, t]);
 
   // Extract audio stream
   const handleExportAudioOnly = useCallback(
     async (format: string = "m4a") => {
       if (!filePath) return;
       setIsExporting(true);
-      setStatusMessage(`Extracting audio track (.${format})...`);
+      setStatusKey("status.extractingAudio", { fmt: format });
       setStatusTone("busy");
 
       const rangeSuffix =
@@ -1176,31 +1303,31 @@ export const App: React.FC = () => {
             formatOverride: format,
           });
 
-          setStatusMessage(`Audio extracted in ${res.elapsed_ms.toFixed(0)}ms`);
+          setStatusKey("status.audioExtracted", { ms: res.elapsed_ms.toFixed(0) });
           setStatusTone("idle");
           pushToast({
             variant: "success",
-            title: `Audio extracted (.${format})`,
+            title: t("toast.audioExtracted", { fmt: format }),
             elapsedMs: res.elapsed_ms,
             filePath: res.output_path,
           });
         } else {
-          setStatusMessage("Tauri desktop runtime required for audio extraction");
+          setStatusKey("status.tauriRequiredAudio");
           setStatusTone("idle");
         }
       } catch (err) {
-        setStatusMessage("Audio extraction failed");
+        setStatusKey("status.audioFailed");
         setStatusTone("error");
         pushToast({
           variant: "error",
-          title: "Audio extraction failed",
+          title: t("status.audioFailed"),
           description: String(err),
         });
       } finally {
         setIsExporting(false);
       }
     },
-    [filePath, inPoint, outPoint, selectedTrackIndex, customOutputDir, pushToast]
+    [filePath, inPoint, outPoint, selectedTrackIndex, customOutputDir, pushToast, setStatusKey, t]
   );
 
   // Global keyboard shortcuts (paused while modals are open)
@@ -1263,6 +1390,15 @@ export const App: React.FC = () => {
     inPoint !== null && outPoint !== null ? Math.max(0, outPoint - inPoint) : null;
   const isMultiClip = activeSegments.length > 1;
   const hasCustomExportOptions = containerFormat !== "auto" || customOutputDir !== null;
+  const statusMessage = (() => {
+    if ("raw" in status) return status.raw;
+    if (!status.params) return t(status.key);
+    const resolved: Record<string, string | number> = {};
+    for (const [k, v] of Object.entries(status.params)) {
+      resolved[k] = typeof v === "object" ? t(v.key, v.params) : v;
+    }
+    return t(status.key, resolved);
+  })();
 
   return (
     <div className="flex flex-col h-screen w-screen bg-[#0f1012] text-[#eceef2] select-none overflow-hidden font-sans antialiased">
@@ -1291,20 +1427,20 @@ export const App: React.FC = () => {
           <div className="flex items-center gap-2 min-w-0">
             <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-amber-400" />
             <span className="truncate">
-              FFmpeg was not found.
+              {t("app.ffmpegMissing")}
               {envStatus.install_hint && (
                 <span className="ml-2 text-amber-100/80">
-                  Install:{" "}
+                  {t("app.ffmpegInstallPrefix")}{" "}
                   <code
                     onClick={() => {
                       navigator.clipboard.writeText(envStatus.install_hint!).catch(() => {});
                       pushToast({
                         variant: "info",
-                        title: "Install command copied",
+                        title: t("toast.installCmdCopied"),
                         description: envStatus.install_hint!,
                       });
                     }}
-                    title="Click to copy install command"
+                    title={t("app.ffmpegCopyTitle")}
                     className="px-1.5 py-0.5 rounded bg-black/40 border border-amber-400/25 text-amber-100 cursor-pointer hover:border-amber-300/50 transition-colors duration-150"
                   >
                     {envStatus.install_hint}
@@ -1318,16 +1454,16 @@ export const App: React.FC = () => {
             onClick={() => {
               pushToast({
                 variant: "info",
-                title: "FFmpeg binary directory",
-                description: "Place ffmpeg and ffprobe binaries inside this folder and restart.",
+                title: t("toast.ffmpegBinDir"),
+                description: t("toast.ffmpegBinDirDesc"),
                 filePath: envStatus.internal_bin_dir,
                 durationMs: 8000,
               });
             }}
-            className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/30 text-amber-100 text-[11px] font-medium shrink-0 active:scale-[0.97] transition-[transform,background-color] duration-150 cursor-pointer"
+            className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/30 text-amber-100 text-[11px] font-medium shrink-0 whitespace-nowrap active:scale-[0.97] transition-[transform,background-color] duration-150 cursor-pointer"
           >
             <FolderOpen className="w-3 h-3" />
-            <span>Binary Folder</span>
+            <span>{t("app.ffmpegBinaryFolder")}</span>
           </button>
         </div>
       )}
@@ -1349,25 +1485,29 @@ export const App: React.FC = () => {
             type="button"
             onClick={handleOpenMediaDialog}
             className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md hover:bg-[#262932] text-xs text-[#d8dce6] hover:text-white active:scale-[0.98] transition-[transform,background-color,color] duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-400/70 min-w-0 max-w-[230px] cursor-pointer"
-            title={filePath ? `${filePath} (Click to switch · Ctrl+O)` : "Open video (Ctrl+O)"}
+            title={
+              filePath
+                ? t("app.switchVideoTitle", { path: filePath })
+                : t("app.openVideoShortcut")
+            }
           >
             <Film className="w-3.5 h-3.5 text-[#6e7485] shrink-0" />
-            <span className="truncate">{fileNameOnly || "Open Video"}</span>
+            <span className="truncate">{fileNameOnly || t("app.openVideo")}</span>
           </button>
 
           {filePath && (
             <button
               type="button"
               onClick={() => setIsInspectorOpen(true)}
-              className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#1e2026] hover:bg-[#262932] border border-white/[0.07] font-mono text-[10px] text-[#a1a6b4] hover:text-[#eceef2] active:scale-[0.97] transition-[transform,background-color,color] duration-150 shrink-0 cursor-pointer"
-              title="Media Info (Ctrl+I)"
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#1e2026] hover:bg-[#262932] border border-white/[0.07] font-mono text-[10px] text-[#a1a6b4] hover:text-[#eceef2] whitespace-nowrap active:scale-[0.97] transition-[transform,background-color,color] duration-150 shrink-0 cursor-pointer"
+              title={t("app.mediaInfoShortcut")}
             >
               {mediaBadge ? (
                 <span>{mediaBadge}</span>
               ) : (
                 <>
                   <Info className="w-3 h-3" />
-                  <span>Info</span>
+                  <span>{t("app.info")}</span>
                 </>
               )}
             </button>
@@ -1377,25 +1517,25 @@ export const App: React.FC = () => {
         {/* Center: Tri-State Cut Mode Segmented Control */}
         <div
           role="radiogroup"
-          aria-label="Cut mode"
+          aria-label={t("app.cutModeLabel")}
           className="inline-flex items-center p-0.5 rounded-lg bg-[#0f1012] border border-white/[0.07] text-[11px] shrink-0"
         >
           {(
             [
               {
                 id: "smart_copy",
-                label: "Smart Cut",
-                desc: "Re-encode only the partial leading GOP, stream-copy the rest",
+                labelKey: "app.mode.smartCopy",
+                descKey: "app.mode.smartCopyDesc",
               },
               {
                 id: "stream_copy",
-                label: "Lossless",
-                desc: "Instant stream copy snapped to keyframes",
+                labelKey: "app.mode.streamCopy",
+                descKey: "app.mode.streamCopyDesc",
               },
               {
                 id: "exact_frame",
-                label: "Exact",
-                desc: "Frame-accurate fast re-encode",
+                labelKey: "app.mode.exactFrame",
+                descKey: "app.mode.exactFrameDesc",
               },
             ] as const
           ).map((item) => {
@@ -1408,17 +1548,19 @@ export const App: React.FC = () => {
                 aria-checked={active}
                 onClick={() => {
                   setCutMode(item.id);
-                  setStatusMessage(`Cut mode: ${item.label}`);
+                  setStatusKey("status.cutModeUpdated", {
+                    mode: { key: item.labelKey },
+                  });
                   setStatusTone("idle");
                 }}
-                title={item.desc}
+                title={t(item.descKey)}
                 className={`px-2.5 py-1 rounded-md font-medium whitespace-nowrap active:scale-[0.98] transition-[transform,background-color,color] duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-400/70 cursor-pointer ${
                   active
                     ? "bg-[#262932] text-[#eceef2] shadow-[inset_0_1px_0_rgba(255,255,255,0.08)]"
                     : "text-[#6e7485] hover:text-[#c9cdd8]"
                 }`}
               >
-                {item.label}
+                {t(item.labelKey)}
               </button>
             );
           })}
@@ -1434,19 +1576,19 @@ export const App: React.FC = () => {
               className="inline-flex items-center gap-1.5 h-7 px-3 rounded-md bg-amber-500 hover:bg-amber-400 text-[#0f1012] font-semibold text-xs disabled:opacity-40 active:scale-[0.97] transition-[transform,background-color] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/70 whitespace-nowrap cursor-pointer disabled:cursor-not-allowed"
               title={
                 isMultiClip
-                  ? `Merge and export ${activeSegments.length} active clips`
-                  : "Export selected range (Enter)"
+                  ? t("app.mergeExportTitle", { count: activeSegments.length })
+                  : t("app.exportCutTitle")
               }
             >
               {isExporting ? (
                 <>
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  <span>Exporting...</span>
+                  <span>{t("app.exporting")}</span>
                 </>
               ) : isMultiClip ? (
                 <>
                   <Zap className="w-3.5 h-3.5" />
-                  <span>Merge &amp; Export</span>
+                  <span>{t("app.mergeExport")}</span>
                   <span className="font-mono text-[10px] px-1 rounded bg-black/15 tabular-nums">
                     {activeSegments.length}
                   </span>
@@ -1454,7 +1596,7 @@ export const App: React.FC = () => {
               ) : (
                 <>
                   <Download className="w-3.5 h-3.5" />
-                  <span>Export Cut</span>
+                  <span>{t("app.exportCut")}</span>
                 </>
               )}
             </button>
@@ -1465,8 +1607,8 @@ export const App: React.FC = () => {
               onClick={() => setIsExportMenuOpen((prev) => !prev)}
               aria-haspopup="menu"
               aria-expanded={isExportMenuOpen}
-              aria-label="Export options and more actions"
-              title="More export actions & output settings"
+              aria-label={t("app.exportOptionsAria")}
+              title={t("app.exportOptionsTitle")}
               className={`relative inline-flex items-center justify-center h-7 w-7 rounded-md border active:scale-[0.96] transition-[transform,background-color,border-color,color] duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-400/70 cursor-pointer ${
                 isExportMenuOpen
                   ? "bg-[#262932] border-white/[0.16] text-[#eceef2]"
@@ -1503,11 +1645,9 @@ export const App: React.FC = () => {
               onExportAudioOnly={handleExportAudioOnly}
               onChangeContainerFormat={(fmt) => {
                 setContainerFormat(fmt);
-                setStatusMessage(
-                  fmt === "auto"
-                    ? "Container format: Original"
-                    : `Container format: .${fmt.toUpperCase()}`
-                );
+                setStatusKey("status.containerUpdated", {
+                  fmt: fmt === "auto" ? { key: "export.original" } : `.${fmt.toUpperCase()}`,
+                });
                 setStatusTone("idle");
               }}
               onSelectOutputDir={handleSelectOutputDir}
@@ -1518,12 +1658,43 @@ export const App: React.FC = () => {
       </header>
 
       {/* Main Workspace */}
-      <main className="relative flex-1 flex flex-col overflow-hidden min-h-0">
+      <main
+        onDragOver={(e) => {
+          if (!filePath || isTauri) return;
+          e.preventDefault();
+          if (!isWorkspaceDragOver) setIsWorkspaceDragOver(true);
+        }}
+        onDragLeave={(e) => {
+          if (!filePath || isTauri) return;
+          if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+          setIsWorkspaceDragOver(false);
+        }}
+        onDrop={(e) => {
+          if (!filePath || isTauri) return;
+          e.preventDefault();
+          setIsWorkspaceDragOver(false);
+          if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+            const file = e.dataTransfer.files[0];
+            const blobUrl = URL.createObjectURL(file);
+            const path = (file as unknown as { path?: string }).path || file.name;
+            handleFileSelected(path, blobUrl);
+          }
+        }}
+        className="relative flex-1 flex flex-col overflow-hidden min-h-0"
+      >
+        {filePath && isWorkspaceDragOver && (
+          <div className="pointer-events-none absolute inset-3 z-40 rounded-xl border-2 border-dashed border-amber-400/75 bg-[#0f1012]/80 backdrop-blur-[2px] flex items-center justify-center">
+            <div className="px-4 py-2.5 rounded-lg bg-[#1e2026] border border-amber-400/35 shadow-xl flex items-center gap-2.5 text-xs font-medium text-[#eceef2]">
+              <Film className="w-4 h-4 text-amber-400" />
+              <span>{t("app.dropToSwitch")}</span>
+            </div>
+          </div>
+        )}
         {filePath && isLoading && (
           <div className="absolute inset-0 z-30 bg-[#0f1012]/70 backdrop-blur-[2px] flex items-center justify-center pointer-events-auto">
             <div className="px-4 py-2.5 rounded-lg bg-[#18191e] border border-white/[0.1] shadow-lg flex items-center gap-2.5 text-xs text-[#eceef2]">
-              <span className="h-3.5 w-3.5 rounded-full border-2 border-[#3b82f6] border-t-transparent animate-spin" />
-              <span>Analyzing media...</span>
+              <span className="h-3.5 w-3.5 rounded-full border-2 border-amber-400 border-t-transparent animate-spin" />
+              <span>{t("app.analyzingMedia")}</span>
             </div>
           </div>
         )}
@@ -1544,6 +1715,13 @@ export const App: React.FC = () => {
                   skipSilencePreview={skipSilencePreview}
                   silenceIntervals={silenceIntervals}
                   onTimeUpdate={setCurrentTime}
+                  onDurationDetected={(detected) => {
+                    if (duration <= 0 && detected > 0) {
+                      setDuration(detected);
+                      setInPoint(0);
+                      setOutPoint(detected);
+                    }
+                  }}
                   onTogglePlay={() => setIsPlaying((prev) => !prev)}
                   onEnded={() => setIsPlaying(false)}
                   onCyclePlaybackRate={handleCyclePlaybackRate}
@@ -1552,14 +1730,14 @@ export const App: React.FC = () => {
                 />
               ) : (
                 <div className="w-full h-full flex items-center justify-center bg-black text-xs text-[#6e7485]">
-                  No video preview available
+                  {t("app.noPreviewAvailable")}
                 </div>
               )}
             </div>
 
             {/* Editing Toolbar & 4-Track Timeline Dock */}
             <section
-              aria-label="Timeline workspace"
+              aria-label={t("app.timelineWorkspaceAria")}
               className="bg-[#16171b] border-t border-white/[0.07] flex flex-col shrink-0"
             >
               <Toolbar
@@ -1660,21 +1838,40 @@ export const App: React.FC = () => {
         <div className="flex items-center gap-2.5 shrink-0">
           {filePath && (
             <span className="font-mono text-[10px] text-[#6e7485] tabular-nums">
-              {activeSegments.length} {activeSegments.length === 1 ? "clip" : "clips"}
+              {t(
+                activeSegments.length === 1
+                  ? "app.clipCountSingular"
+                  : "app.clipCountPlural",
+                { count: activeSegments.length }
+              )}
             </span>
           )}
           <button
             type="button"
+            onClick={toggleLocale}
+            title={t("app.switchLanguageTitle")}
+            aria-label={t("app.switchLanguageTitle")}
+            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] text-[#a1a6b4] hover:text-[#eceef2] hover:bg-white/[0.06] whitespace-nowrap active:scale-[0.97] transition-[transform,color,background-color] duration-150 cursor-pointer"
+          >
+            <Languages className="w-3 h-3" />
+            <span>{t("app.languageButton")}</span>
+          </button>
+          <button
+            type="button"
             onClick={() => setIsShortcutsOpen(true)}
-            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] text-[#a1a6b4] hover:text-[#eceef2] hover:bg-white/[0.06] active:scale-[0.97] transition-[transform,color,background-color] duration-150 cursor-pointer"
+            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] text-[#a1a6b4] hover:text-[#eceef2] hover:bg-white/[0.06] whitespace-nowrap active:scale-[0.97] transition-[transform,color,background-color] duration-150 cursor-pointer"
           >
             <HelpCircle className="w-3 h-3" />
-            <span>Shortcuts</span>
+            <span>{t("app.shortcuts")}</span>
           </button>
         </div>
       </footer>
 
-      <ToastContainer toasts={toasts} onDismiss={dismissToast} />
+      <ToastContainer
+        toasts={toasts}
+        onDismiss={dismissToast}
+        onOpenPath={isTauri ? handleRevealPath : undefined}
+      />
 
       <MediaInspectorModal
         isOpen={isInspectorOpen}

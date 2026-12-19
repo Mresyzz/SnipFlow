@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
-import { CheckCircle2, AlertCircle, Info, AlertTriangle, X, Copy, Check } from "lucide-react";
+import { CheckCircle2, AlertCircle, Info, AlertTriangle, X, Copy, Check, FolderOpen } from "lucide-react";
+import { useI18n } from "../i18n";
 
 export type ToastVariant = "success" | "error" | "info" | "warning";
 
@@ -16,12 +17,15 @@ export interface ToastMessage {
 interface ToastContainerProps {
   toasts: ToastMessage[];
   onDismiss: (id: string) => void;
+  onOpenPath?: (path: string) => void;
 }
 
 const ToastItem: React.FC<{
   toast: ToastMessage;
   onDismiss: (id: string) => void;
-}> = ({ toast, onDismiss }) => {
+  onOpenPath?: (path: string) => void;
+}> = ({ toast, onDismiss, onOpenPath }) => {
+  const { t } = useI18n();
   const [visible, setVisible] = useState(false);
   const [copied, setCopied] = useState(false);
   const [paused, setPaused] = useState(false);
@@ -123,20 +127,32 @@ const ToastItem: React.FC<{
               >
                 {toast.filePath}
               </span>
+              {onOpenPath && (
+                <button
+                  type="button"
+                  onClick={() => onOpenPath(toast.filePath!)}
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium text-[#eceef2] bg-white/[0.07] hover:bg-white/[0.13] active:scale-[0.97] transition-[transform,background-color] duration-150 shrink-0 cursor-pointer"
+                  title={t("common.openFolderTitle")}
+                >
+                  <FolderOpen className="w-3 h-3 text-amber-400" />
+                  <span>{t("common.open")}</span>
+                </button>
+              )}
               <button
+                type="button"
                 onClick={handleCopyPath}
                 className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium text-[#eceef2] bg-white/[0.07] hover:bg-white/[0.13] active:scale-[0.97] transition-[transform,background-color] duration-150 shrink-0 cursor-pointer"
-                title="Copy path"
+                title={t("common.copyPathTitle")}
               >
                 {copied ? (
                   <>
                     <Check className="w-3 h-3 text-emerald-400" />
-                    <span>Copied</span>
+                    <span>{t("common.copied")}</span>
                   </>
                 ) : (
                   <>
                     <Copy className="w-3 h-3 text-[#a1a6b4]" />
-                    <span>Copy</span>
+                    <span>{t("common.copy")}</span>
                   </>
                 )}
               </button>
@@ -146,7 +162,7 @@ const ToastItem: React.FC<{
 
         <button
           onClick={() => onDismiss(toast.id)}
-          aria-label="Dismiss notification"
+          aria-label={t("toast.dismissAria")}
           className="text-[#6e7485] hover:text-[#eceef2] p-0.5 rounded hover:bg-white/[0.06] active:scale-[0.95] transition-[transform,color,background-color] duration-150 shrink-0 cursor-pointer"
         >
           <X className="w-3.5 h-3.5" />
@@ -156,7 +172,7 @@ const ToastItem: React.FC<{
   );
 };
 
-export const ToastContainer: React.FC<ToastContainerProps> = ({ toasts, onDismiss }) => {
+export const ToastContainer: React.FC<ToastContainerProps> = ({ toasts, onDismiss, onOpenPath }) => {
   if (toasts.length === 0) return null;
 
   return (
@@ -165,7 +181,7 @@ export const ToastContainer: React.FC<ToastContainerProps> = ({ toasts, onDismis
       className="fixed bottom-9 right-4 z-50 flex flex-col gap-2 pointer-events-none"
     >
       {toasts.map((toast) => (
-        <ToastItem key={toast.id} toast={toast} onDismiss={onDismiss} />
+        <ToastItem key={toast.id} toast={toast} onDismiss={onDismiss} onOpenPath={onOpenPath} />
       ))}
     </div>
   );

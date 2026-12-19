@@ -1,6 +1,6 @@
 [package]
 name = "snipflow"
-version = "0.7.5"
+version = "0.7.6"
 edition = "2021"
 authors = ["Mresyzz <dev@snipflow.org>"]
 description = "A desktop and CLI video trimmer with lossless cutting and silence removal, built with Rust, Tauri, and FFmpeg."

@@ -38,6 +38,7 @@ export interface MediaContainerValidation {
   has_video: boolean;
   has_audio: boolean;
   video_codec?: string;
+  video_profile?: string | null;
   audio_codec?: string;
   width?: number;
   height?: number;

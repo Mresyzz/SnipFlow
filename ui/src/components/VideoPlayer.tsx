@@ -11,6 +11,7 @@ import {
   Camera,
   Film,
 } from "lucide-react";
+import { useI18n } from "../i18n";
 
 interface VideoPlayerProps {
   src: string;
@@ -22,6 +23,7 @@ interface VideoPlayerProps {
   skipSilencePreview: boolean;
   silenceIntervals: [number, number][];
   onTimeUpdate: (time: number) => void;
+  onDurationDetected?: (duration: number) => void;
   onTogglePlay: () => void;
   onEnded: () => void;
   onCyclePlaybackRate: () => void;
@@ -50,18 +52,22 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   skipSilencePreview,
   silenceIntervals,
   onTimeUpdate,
+  onDurationDetected,
   onTogglePlay,
   onEnded,
   onCyclePlaybackRate,
   onToggleSkipSilencePreview,
   onSnapshot,
 }) => {
+  const { t } = useI18n();
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const lastReportedTimeRef = useRef<number>(currentTime);
   const [isMuted, setIsMuted] = useState(false);
   const [previewError, setPreviewError] = useState(false);
 
   useEffect(() => {
     setPreviewError(false);
+    lastReportedTimeRef.current = 0;
   }, [src]);
 
   useEffect(() => {
@@ -91,6 +97,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
     if (diff > threshold) {
       video.currentTime = currentTime;
+      lastReportedTimeRef.current = currentTime;
     }
   }, [currentTime, isPlaying]);
 
@@ -105,15 +112,16 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
     const tick = () => {
       if (!video.paused && !video.ended) {
-        const t = video.currentTime;
+        const now = video.currentTime;
         let jumped = false;
 
         if (skipSilencePreview && silenceIntervals.length > 0) {
           for (const [s, e] of silenceIntervals) {
             const paddedStart = s + 0.05;
             const paddedEnd = e - 0.05;
-            if (paddedEnd > paddedStart && t >= paddedStart && t < paddedEnd) {
+            if (paddedEnd > paddedStart && now >= paddedStart && now < paddedEnd) {
               video.currentTime = paddedEnd;
+              lastReportedTimeRef.current = paddedEnd;
               onTimeUpdate(paddedEnd);
               jumped = true;
               break;
@@ -121,8 +129,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           }
         }
 
-        if (!jumped) {
-          onTimeUpdate(t);
+        if (!jumped && Math.abs(now - lastReportedTimeRef.current) >= 0.015) {
+          lastReportedTimeRef.current = now;
+          onTimeUpdate(now);
         }
       }
       rafId = requestAnimationFrame(tick);
@@ -132,25 +141,15 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     return () => cancelAnimationFrame(rafId);
   }, [isPlaying, previewError, skipSilencePreview, silenceIntervals, onTimeUpdate]);
 
-  const handleTimeUpdate = () => {
-    const video = videoRef.current;
-    if (!video || !isPlaying) return;
-
-    const t = video.currentTime;
-
-    if (skipSilencePreview && silenceIntervals.length > 0) {
-      for (const [s, e] of silenceIntervals) {
-        const paddedStart = s + 0.05;
-        const paddedEnd = e - 0.05;
-        if (paddedEnd > paddedStart && t >= paddedStart && t < paddedEnd) {
-          video.currentTime = paddedEnd;
-          onTimeUpdate(paddedEnd);
-          return;
-        }
+  const handleTogglePlaySafe = () => {
+    if (!isPlaying && duration > 0 && currentTime >= duration - 0.05) {
+      if (videoRef.current) {
+        videoRef.current.currentTime = 0;
       }
+      lastReportedTimeRef.current = 0;
+      onTimeUpdate(0);
     }
-
-    onTimeUpdate(t);
+    onTogglePlay();
   };
 
   return (
@@ -163,8 +162,19 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           className={`w-full h-full object-contain cursor-pointer ${
             previewError ? "hidden" : ""
           }`}
-          onClick={onTogglePlay}
-          onTimeUpdate={handleTimeUpdate}
+          onClick={handleTogglePlaySafe}
+          onLoadedMetadata={() => {
+            const video = videoRef.current;
+            if (
+              video &&
+              onDurationDetected &&
+              duration <= 0 &&
+              Number.isFinite(video.duration) &&
+              video.duration > 0
+            ) {
+              onDurationDetected(video.duration);
+            }
+          }}
           onEnded={onEnded}
           onError={() => setPreviewError(true)}
           muted={isMuted}
@@ -176,10 +186,10 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               <Film className="w-4 h-4" />
             </div>
             <p className="text-xs font-medium text-[#d8dce6]">
-              Preview unavailable for this codec/container
+              {t("player.previewUnavailable")}
             </p>
             <p className="text-[11px] text-[#6e7485] mt-1 leading-relaxed">
-              You can still scrub the timeline, inspect silence intervals, and export via FFmpeg.
+              {t("player.previewUnavailableHint")}
             </p>
           </div>
         )}
@@ -202,8 +212,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               e.stopPropagation();
               onTimeUpdate(Math.max(0, currentTime - frameStepSec));
             }}
-            aria-label="Step back 1 frame"
-            title="Previous frame (Left Arrow)"
+            aria-label={t("player.prevFrameAria")}
+            title={t("player.prevFrameTitle")}
             className="p-1.5 rounded-md text-[#a1a6b4] hover:text-[#eceef2] hover:bg-[#262932] active:scale-[0.95] transition-[transform,color,background-color] duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-400/70 cursor-pointer"
           >
             <SkipBack className="w-3.5 h-3.5" />
@@ -213,10 +223,10 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             type="button"
             onClick={(e) => {
               e.stopPropagation();
-              onTogglePlay();
+              handleTogglePlaySafe();
             }}
-            aria-label={isPlaying ? "Pause" : "Play"}
-            title={isPlaying ? "Pause (Space / K)" : "Play (Space / K)"}
+            aria-label={isPlaying ? t("player.pause") : t("player.play")}
+            title={isPlaying ? t("player.pauseTitle") : t("player.playTitle")}
             className="w-7 h-7 rounded-full bg-[#eceef2] hover:bg-white text-[#0f1012] flex items-center justify-center active:scale-[0.95] transition-[transform,background-color] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/70 cursor-pointer"
           >
             {isPlaying ? (
@@ -232,8 +242,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               e.stopPropagation();
               onTimeUpdate(Math.min(duration, currentTime + frameStepSec));
             }}
-            aria-label="Step forward 1 frame"
-            title="Next frame (Right Arrow)"
+            aria-label={t("player.nextFrameAria")}
+            title={t("player.nextFrameTitle")}
             className="p-1.5 rounded-md text-[#a1a6b4] hover:text-[#eceef2] hover:bg-[#262932] active:scale-[0.95] transition-[transform,color,background-color] duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-400/70 cursor-pointer"
           >
             <SkipForward className="w-3.5 h-3.5" />
@@ -249,7 +259,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               onToggleSkipSilencePreview();
             }}
             aria-pressed={skipSilencePreview}
-            title="Automatically skip silent intervals during playback (S)"
+            title={t("player.skipSilenceTitle")}
             className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-md text-[11px] font-medium border whitespace-nowrap active:scale-[0.97] transition-[transform,background-color,border-color,color] duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-400/70 cursor-pointer ${
               skipSilencePreview
                 ? "bg-amber-500/15 border-amber-500/40 text-amber-300"
@@ -257,7 +267,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             }`}
           >
             <FastForward className="w-3 h-3" />
-            <span>Skip Silence</span>
+            <span>{t("player.skipSilence")}</span>
           </button>
 
           <button
@@ -266,8 +276,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               e.stopPropagation();
               onCyclePlaybackRate();
             }}
-            aria-label="Playback speed"
-            title="Cycle playback speed 1x / 1.5x / 2x / 4x (L)"
+            aria-label={t("player.speedAria")}
+            title={t("player.speedTitle")}
             className={`px-2 py-1 rounded-md font-mono text-[11px] tabular-nums border active:scale-[0.97] transition-[transform,background-color,border-color,color] duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-400/70 cursor-pointer ${
               playbackRate !== 1
                 ? "bg-[#262932] border-white/[0.16] text-[#eceef2] font-medium"
@@ -283,9 +293,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               e.stopPropagation();
               setIsMuted(!isMuted);
             }}
-            aria-label={isMuted ? "Unmute" : "Mute"}
+            aria-label={isMuted ? t("player.unmute") : t("player.mute")}
             aria-pressed={isMuted}
-            title={isMuted ? "Unmute" : "Mute"}
+            title={isMuted ? t("player.unmute") : t("player.mute")}
             className="p-1.5 rounded-md text-[#a1a6b4] hover:text-[#eceef2] hover:bg-[#262932] active:scale-[0.95] transition-[transform,color,background-color] duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-400/70 cursor-pointer"
           >
             {isMuted ? (
@@ -302,8 +312,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                 e.stopPropagation();
                 onSnapshot();
               }}
-              aria-label="Save frame snapshot"
-              title="Save frame snapshot (P)"
+              aria-label={t("player.snapshot")}
+              title={t("player.snapshotTitle")}
               className="p-1.5 rounded-md text-[#a1a6b4] hover:text-[#eceef2] hover:bg-[#262932] active:scale-[0.95] transition-[transform,color,background-color] duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-400/70 cursor-pointer"
             >
               <Camera className="w-3.5 h-3.5" />
@@ -318,8 +328,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                 videoRef.current.requestFullscreen();
               }
             }}
-            aria-label="Fullscreen"
-            title="Fullscreen"
+            aria-label={t("player.fullscreen")}
+            title={t("player.fullscreen")}
             className="p-1.5 rounded-md text-[#a1a6b4] hover:text-[#eceef2] hover:bg-[#262932] active:scale-[0.95] transition-[transform,color,background-color] duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-400/70 cursor-pointer"
           >
             <Maximize2 className="w-3.5 h-3.5" />
