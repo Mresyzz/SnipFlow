@@ -1,11 +1,10 @@
 #!/bin/sh
-# SnipFlow cross-platform unattended installer
-# Verified across Debian, Ubuntu, and Alpine containers using OpsScript Gate.
+# SnipFlow installer for Linux and macOS
 set -eu
 
 REPO="Mresyzz/SnipFlow"
 BINARY_NAME="snipflow"
-FALLBACK_VERSION="v0.7.3"
+FALLBACK_VERSION="v0.7.4"
 
 # 1. Determine installation directory
 INSTALL_DIR="${SNIPFLOW_INSTALL_DIR:-"$HOME/.local/bin"}"

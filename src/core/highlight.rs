@@ -4,8 +4,7 @@ use regex::Regex;
 use crate::core::ffmpeg::{find_binary, get_audio_streams, run_command};
 use crate::error::{Result, SnipFlowError};
 
-/// Scans both audio transient loudness (EBU R128 with vocal/action bandpass) and video keyframe
-/// scene changes (`select='gt(scene,0.32)'`) concurrently to extract multimodal highlight timestamps.
+/// Scans audio loudness (EBU R128) and keyframe scene changes concurrently to find highlight timestamps.
 pub fn detect_peak_highlights(
     video_path: &Path,
     peak_threshold_lufs: f64,
@@ -146,7 +145,7 @@ pub fn parse_showinfo_scene_peaks(stderr: &str) -> Result<Vec<f64>> {
     Ok(peaks)
 }
 
-/// Merges and deduplicates multimodal timestamps enforcing a minimum cooldown window.
+/// Sorts and deduplicates peak timestamps with a minimum spacing window.
 pub fn merge_and_dedup_peaks(peaks: &mut [f64], min_cooldown_sec: f64) -> Vec<f64> {
     peaks.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
 

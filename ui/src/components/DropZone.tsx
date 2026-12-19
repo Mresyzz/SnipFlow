@@ -1,17 +1,51 @@
-import React, { useState } from "react";
-import { Loader2, FolderOpen } from "lucide-react";
+import React, { useEffect, useRef, useState } from "react";
+import { Loader2, FolderOpen, Film } from "lucide-react";
 
 interface DropZoneProps {
   onFileSelected: (filePath: string, fileBlobUrl?: string) => void;
   isLoading: boolean;
 }
 
+const isTauriRuntime = () =>
+  typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+
 export const DropZone: React.FC<DropZoneProps> = ({ onFileSelected, isLoading }) => {
   const [isDragOver, setIsDragOver] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const isTauri = isTauriRuntime();
 
-  const handleClickZone = async (e: React.MouseEvent) => {
-    if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
-      e.preventDefault();
+  useEffect(() => {
+    if (!isTauri) return;
+
+    let active = true;
+    const unlisteners: Array<() => void> = [];
+
+    import("@tauri-apps/api/event")
+      .then(async ({ listen }) => {
+        if (!active) return;
+        const uEnter = await listen("tauri://drag-enter", () => setIsDragOver(true));
+        const uLeave = await listen("tauri://drag-leave", () => setIsDragOver(false));
+        const uDrop = await listen("tauri://drag-drop", () => setIsDragOver(false));
+        if (active) {
+          unlisteners.push(uEnter, uLeave, uDrop);
+        } else {
+          uEnter();
+          uLeave();
+          uDrop();
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      active = false;
+      unlisteners.forEach((fn) => fn());
+    };
+  }, [isTauri]);
+
+  const handleOpenPicker = async () => {
+    if (isLoading) return;
+
+    if (isTauri) {
       try {
         const { invoke } = await import("@tauri-apps/api/core");
         const selected = await invoke<string | null>("select_video_file_cmd");
@@ -21,21 +55,29 @@ export const DropZone: React.FC<DropZoneProps> = ({ onFileSelected, isLoading })
       } catch (err) {
         console.error("Native file dialog failed:", err);
       }
+      return;
     }
+
+    fileInputRef.current?.click();
   };
 
   const handleDragOver = (e: React.DragEvent) => {
     e.preventDefault();
-    setIsDragOver(true);
+    if (!isDragOver) setIsDragOver(true);
   };
 
-  const handleDragLeave = () => {
+  const handleDragLeave = (e: React.DragEvent) => {
+    if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
     setIsDragOver(false);
   };
 
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault();
     setIsDragOver(false);
+
+    if (isTauri) {
+      return;
+    }
 
     if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
       const file = e.dataTransfer.files[0];
@@ -51,63 +93,81 @@ export const DropZone: React.FC<DropZoneProps> = ({ onFileSelected, isLoading })
       const blobUrl = URL.createObjectURL(file);
       const filePath = (file as unknown as { path?: string }).path || file.name;
       onFileSelected(filePath, blobUrl);
+      e.target.value = "";
     }
   };
 
   return (
     <div
-      onClick={handleClickZone}
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
-      className={`relative w-full max-w-xl py-16 px-8 flex flex-col items-center justify-center rounded-2xl border transition-all cursor-pointer select-none ${
-        isDragOver
-          ? "border-white bg-white/[0.06]"
-          : "border-white/[0.08] hover:border-white/[0.18] bg-[#111114]"
-      }`}
+      className="relative flex-1 w-full h-full flex flex-col items-center justify-center bg-[#0f1012] select-none overflow-hidden"
     >
-      <input
-        type="file"
-        accept="video/mp4,video/x-matroska,video/quicktime,video/webm"
-        className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
-        onChange={handleFileInputChange}
-        disabled={isLoading}
+      {/* Full-workspace drop feedback frame */}
+      <div
+        aria-hidden="true"
+        className={`pointer-events-none absolute inset-4 rounded-xl border transition-[border-color,background-color] duration-150 ${
+          isDragOver
+            ? "border-dashed border-amber-400/70 bg-amber-500/[0.04]"
+            : "border-transparent bg-transparent"
+        }`}
       />
 
+      {!isTauri && (
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept="video/mp4,video/x-matroska,video/quicktime,video/webm"
+          className="hidden"
+          onChange={handleFileInputChange}
+          disabled={isLoading}
+        />
+      )}
+
       {isLoading ? (
-        <div className="flex flex-col items-center gap-3 text-zinc-200 pointer-events-none">
-          <Loader2 className="w-8 h-8 text-white animate-spin" />
-          <div className="text-center">
-            <p className="text-sm font-medium text-white">Demuxing Stream Metadata...</p>
-            <p className="text-xs text-zinc-500 mt-1 font-mono">
-              Indexing GOP keyframes, audio waveform & silence intervals
+        <div className="relative z-10 flex flex-col items-center gap-3 text-center px-6">
+          <Loader2 className="w-7 h-7 text-amber-400 animate-spin" />
+          <div>
+            <p className="text-sm font-medium text-[#eceef2]">Analyzing media...</p>
+            <p className="text-xs text-[#6e7485] mt-1">
+              Indexing keyframes, audio waveform, and silence intervals
             </p>
           </div>
         </div>
       ) : (
-        <div className="flex flex-col items-center gap-4 text-center px-6 pointer-events-none">
-          <div className="w-14 h-14 rounded-2xl bg-white/[0.04] border border-white/[0.08] flex items-center justify-center shadow-inner">
-            <img src="/logo.svg" alt="SnipFlow" className="w-8 h-8 rounded-md" />
+        <div className="relative z-10 flex flex-col items-center text-center max-w-md px-6">
+          <div
+            className={`w-12 h-12 rounded-xl flex items-center justify-center mb-5 border transition-[background-color,border-color,color] duration-150 ${
+              isDragOver
+                ? "bg-amber-500/15 border-amber-400/40 text-amber-300"
+                : "bg-[#16171b] border-white/[0.08] text-[#a1a6b4]"
+            }`}
+          >
+            <Film className="w-5 h-5" />
           </div>
 
-          <div>
-            <h2 className="text-sm font-medium text-zinc-100">
-              Drop a video file here, or click to browse
-            </h2>
-            <p className="text-xs text-zinc-500 mt-1">
-              Supports MP4, MOV, MKV, and WebM with instant lossless stream copy
-            </p>
-          </div>
+          <h1 className="text-[15px] font-medium text-[#eceef2] tracking-[-0.01em]">
+            {isDragOver ? "Release to open video" : "Drop a video file here"}
+          </h1>
 
-          <span className="mt-1 inline-flex items-center gap-2 px-4 py-1.5 rounded-lg bg-white text-black text-xs font-medium shadow-sm">
+          <p className="text-xs text-[#6e7485] mt-1.5 leading-relaxed">
+            Trim, strip silences, and export with smart GOP stream copy.
+          </p>
+
+          <button
+            type="button"
+            onClick={handleOpenPicker}
+            className="mt-5 inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-[#0f1012] text-xs font-semibold shadow-sm active:scale-[0.97] transition-[transform,background-color] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/70 focus-visible:ring-offset-2 focus-visible:ring-offset-[#0f1012] cursor-pointer"
+          >
             <FolderOpen className="w-3.5 h-3.5" />
-            <span>Select Video File</span>
-          </span>
+            <span>Open Video</span>
+          </button>
 
-          <div className="flex items-center gap-2 mt-2 text-[11px] font-mono text-zinc-500">
-            <span>MP4 / MKV / MOV / WEBM</span>
-            <span>·</span>
-            <span>H.264 / HEVC / AV1 / PRORES</span>
+          <div className="mt-6 flex items-center gap-2.5 text-[11px] font-mono text-[#6e7485]">
+            <span>MP4 · MOV · MKV · WebM</span>
+            <span className="text-white/[0.12]">|</span>
+            <span>Ctrl+O</span>
           </div>
         </div>
       )}

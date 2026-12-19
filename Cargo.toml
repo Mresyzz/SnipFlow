@@ -1,19 +1,34 @@
 [package]
 name = "snipflow"
-version = "0.7.3"
+version = "0.7.4"
 edition = "2021"
 authors = ["Mresyzz <dev@snipflow.org>"]
-description = "Ultra-fast, local-first lossless video clipper & silence stripper powered by Rust and FFmpeg."
+description = "A desktop and CLI video trimmer with lossless cutting and silence removal, built with Rust, Tauri, and FFmpeg."
 license = "GPL-3.0-or-later"
 readme = "README.md"
 repository = "https://github.com/Mresyzz/SnipFlow"
 homepage = "https://github.com/Mresyzz/SnipFlow"
 keywords = ["video", "ffmpeg", "lossless-cut", "silence-detect", "keyframes"]
 categories = ["multimedia::video", "command-line-utilities"]
-exclude = [
-    "ui/*",
-    "assets/demo.gif",
+include = [
+    "/Cargo.toml",
+    "/build.rs",
+    "/tauri.conf.json",
+    "/LICENSE",
+    "/README.md",
+    "/src/**/*",
+    "/capabilities/**/*",
+    "/assets/32x32.png",
+    "/assets/128x128.png",
+    "/assets/128x128@2x.png",
+    "/assets/icon.png",
+    "/assets/icon.ico",
+    "/ui/dist/**/*",
 ]
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
 
 [lib]
 name = "snipflow"

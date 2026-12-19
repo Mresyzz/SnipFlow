@@ -96,7 +96,7 @@ fn execute_single_cut(
     let is_mp4_family = is_mp4_family_container(output_path);
 
     if !exact_reencode {
-        // Resilient zero-reencode stream copy with PTS regeneration and multi-track preservation
+        // Stream copy with PTS regeneration and multi-track mapping
         cmd.args([
             "-y",
             "-fflags", "+genpts+igndts+discardcorrupt",
@@ -118,7 +118,7 @@ fn execute_single_cut(
         }
         cmd.arg(output_path);
     } else {
-        // Frame-exact ultra-fast encode for sub-GOP precision
+        // Re-encode segment for frame-exact boundaries
         cmd.args([
             "-y",
             "-fflags", "+genpts+igndts+discardcorrupt",
@@ -269,7 +269,7 @@ pub fn lossless_cut_with_mode(
     }
 }
 
-/// Executes an instantaneous, zero-reencode lossless stream export.
+/// Exports a segment using stream copy without re-encoding.
 pub fn lossless_cut(
     video_path: &Path,
     start: f64,
@@ -279,20 +279,22 @@ pub fn lossless_cut(
     lossless_cut_with_mode(video_path, start, end, output_path, CutMode::StreamCopy)
 }
 
-/// Helper function: Computes active speech spans by inverting silence intervals over total duration.
+/// Computes active segments by inverting silence intervals over total duration.
 pub fn invert_silence(silence_intervals: &[(f64, f64)], total_duration: f64) -> Vec<(f64, f64)> {
     invert_silence_with_padding(silence_intervals, total_duration, 0.0)
 }
 
-/// Computes active speech spans while retaining a natural breath padding (`padding_sec`) around
-/// vocal boundaries to prevent abrupt consonant clipping.
-pub fn invert_silence_with_padding(
+/// Computes active speech spans while retaining natural breath padding (`padding_sec`) and
+/// filtering out micro-noise pops and breath spikes shorter than `min_clip_duration_sec`.
+pub fn invert_silence_with_padding_and_filter(
     silence_intervals: &[(f64, f64)],
     total_duration: f64,
     padding_sec: f64,
+    min_clip_duration_sec: f64,
 ) -> Vec<(f64, f64)> {
     let pad = padding_sec.max(0.0);
-    let mut active = Vec::new();
+    let min_dur = min_clip_duration_sec.max(0.0);
+    let mut raw_active = Vec::new();
     let mut current_pos = 0.0;
 
     for &(silence_start, silence_end) in silence_intervals {
@@ -313,16 +315,33 @@ pub fn invert_silence_with_padding(
         }
 
         if eff_start > current_pos {
-            active.push((current_pos, eff_start.min(total_duration)));
+            raw_active.push((current_pos, eff_start.min(total_duration)));
         }
         current_pos = current_pos.max(eff_end);
     }
 
     if current_pos < total_duration {
-        active.push((current_pos, total_duration));
+        raw_active.push((current_pos, total_duration));
     }
 
-    active
+    if min_dur <= 0.0 {
+        return raw_active;
+    }
+
+    raw_active
+        .into_iter()
+        .filter(|&(s, e)| (e - s) >= min_dur)
+        .collect()
+}
+
+/// Computes active speech spans while retaining a natural breath padding (`padding_sec`) around
+/// vocal boundaries to prevent abrupt consonant clipping.
+pub fn invert_silence_with_padding(
+    silence_intervals: &[(f64, f64)],
+    total_duration: f64,
+    padding_sec: f64,
+) -> Vec<(f64, f64)> {
+    invert_silence_with_padding_and_filter(silence_intervals, total_duration, padding_sec, 0.0)
 }
 
 /// Merges multiple time intervals from source media into a single continuous file with specified cut mode.
@@ -553,7 +572,7 @@ pub fn batch_export_segments_with_mode(
 }
 
 /// Extracts audio stream from video file with optional time range and track selection.
-/// Supports zero-reencode lossless stream copy (.m4a/.aac/.opus) or standard transcode (.mp3/.wav).
+/// Copies the audio stream for compatible containers or transcodes for .mp3/.wav.
 pub fn extract_audio_stream(
     video_path: &Path,
     start: Option<f64>,

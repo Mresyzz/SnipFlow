@@ -1,11 +1,23 @@
 use snipflow::{
     build_highlight_segments, check_keyframe_alignment, find_nearest_keyframe,
     find_next_gop_boundary, generate_cmx3600_edl_string, generate_fcpxml_string, invert_silence,
-    invert_silence_with_padding, lossless_cut_with_mode, merge_and_dedup_peaks,
-    parse_duration_tag_str, parse_ebur128_peaks, parse_showinfo_scene_peaks,
-    parse_silencedetect_logs, parse_volumedetect_output, seconds_to_smpte, CutMode,
+    invert_silence_with_padding, invert_silence_with_padding_and_filter, lossless_cut_with_mode,
+    merge_and_dedup_peaks, parse_duration_tag_str, parse_ebur128_peaks,
+    parse_showinfo_scene_peaks, parse_silencedetect_logs, parse_volumedetect_output,
+    seconds_to_smpte, CutMode,
 };
 use std::path::Path;
+
+#[test]
+fn test_invert_silence_with_padding_and_filter() {
+    // Silence at [2.0, 4.0], then silence at [4.1, 8.0]
+    // Between 4.0 and 4.1 is only 0.1s, should be filtered out by min_duration=0.2
+    let silence = vec![(2.0, 4.0), (4.1, 8.0)];
+    let active = invert_silence_with_padding_and_filter(&silence, 10.0, 0.0, 0.2);
+    assert_eq!(active.len(), 2);
+    assert_eq!(active[0], (0.0, 2.0));
+    assert_eq!(active[1], (8.0, 10.0));
+}
 
 #[test]
 fn test_invert_silence_with_padding() {
@@ -230,4 +242,12 @@ fn test_snapshot_nonexistent_file() {
     let out = Path::new("snapshot.jpg");
     let res = snipflow::extract_frame_snapshot(non_existent, 1.0, out);
     assert!(res.is_err(), "Snapshot of nonexistent media should fail with FileNotFound error");
+}
+
+#[test]
+fn test_nle_fcpxml_escapes_xml_special_chars() {
+    let path = Path::new(r#"C:\Videos\Q&A <session> "1".mp4"#);
+    let xml = generate_fcpxml_string(path, &[(0.0, 2.0)], 5.0);
+    assert!(xml.contains("Q&amp;A &lt;session&gt; &quot;1&quot;.mp4"));
+    assert!(!xml.contains("Q&A <session>"));
 }

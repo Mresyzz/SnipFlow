@@ -4,6 +4,9 @@ import { VideoPlayer } from "./components/VideoPlayer";
 import { TimelineCanvas } from "./components/TimelineCanvas";
 import { Toolbar } from "./components/Toolbar";
 import { MediaInspectorModal } from "./components/MediaInspectorModal";
+import { ExportPopover } from "./components/ExportPopover";
+import { ShortcutsModal } from "./components/ShortcutsModal";
+import { ToastContainer, ToastMessage, ToastVariant } from "./components/ToastContainer";
 import { useShortcuts } from "./hooks/useShortcuts";
 import {
   MediaInspection,
@@ -22,22 +25,21 @@ import {
 import {
   AlertTriangle,
   FolderOpen,
-  X,
   Film,
-  Undo2,
-  Redo2,
-  FileCode,
   Download,
-  Layers,
   Zap,
-  Clock,
+  ChevronDown,
+  Loader2,
+  HelpCircle,
   Info,
-  Music,
 } from "lucide-react";
 
+const isTauriRuntime = () =>
+  typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+
 /**
- * Computes active speech intervals by inverting silent intervals with natural breath padding.
- * Matches backend `invert_silence_with_padding` algorithm.
+ * Computes active speech intervals by inverting silent intervals with breath padding.
+ * Mirrors backend `invert_silence_with_padding`.
  */
 function computeActiveSegmentsWithPadding(
   silenceIntervals: [number, number][],
@@ -77,7 +79,7 @@ function computeActiveSegmentsWithPadding(
 }
 
 /**
- * Converts discrete highlight peaks into merged, non-overlapping clip intervals `[peak - pre, peak + post]`.
+ * Converts detected highlight peaks into merged, non-overlapping clip intervals.
  */
 function buildHighlightSegmentsFromPeaks(
   peaks: number[],
@@ -104,14 +106,15 @@ function buildHighlightSegmentsFromPeaks(
 }
 
 /**
- * Safely constructs an export file path across Windows (`\`) and Unix (`/`)
- * while respecting optional custom output directories and container format overrides.
+ * Builds an export file path across Windows and Unix while honoring optional
+ * custom output directories and container format overrides.
  */
 function buildExportFilePath(
   sourcePath: string,
   customDir: string | null,
   suffix: string,
-  containerFormat: ContainerFormat
+  containerFormat: ContainerFormat,
+  explicitExt?: string
 ): string {
   const sep = sourcePath.includes("\\") ? "\\" : "/";
   const parts = sourcePath.split(/[/\\]/);
@@ -121,13 +124,39 @@ function buildExportFilePath(
   const dotIdx = fileName.lastIndexOf(".");
   const stem = dotIdx > 0 ? fileName.slice(0, dotIdx) : fileName;
   const origExt = dotIdx > 0 ? fileName.slice(dotIdx + 1) : "mp4";
-  const targetExt = containerFormat === "auto" ? origExt : containerFormat;
+  const targetExt = explicitExt ?? (containerFormat === "auto" ? origExt : containerFormat);
 
   const outFileName = `${stem}${suffix}.${targetExt}`;
   return dir ? `${dir}${sep}${outFileName}` : outFileName;
 }
 
+function formatMediaBadge(inspection: MediaInspection | null): string | null {
+  const v = inspection?.validation;
+  if (!v) return null;
+
+  const parts: string[] = [];
+  if (v.height) {
+    if (v.height >= 2160) parts.push("4K");
+    else if (v.height >= 1440) parts.push("1440p");
+    else parts.push(`${v.height}p`);
+  }
+  if (v.video_codec) {
+    parts.push(v.video_codec.toUpperCase());
+  }
+  return parts.length > 0 ? parts.join(" · ") : null;
+}
+
+function cutModeDisplayName(mode: CutMode): string {
+  if (mode === "stream_copy") return "Lossless";
+  if (mode === "smart_copy") return "Smart Cut";
+  return "Exact";
+}
+
 export const App: React.FC = () => {
+  const isTauri = isTauriRuntime();
+  const browserFileInputRef = useRef<HTMLInputElement | null>(null);
+  const exportMenuTriggerRef = useRef<HTMLButtonElement | null>(null);
+
   const [filePath, setFilePath] = useState<string | null>(null);
   const [videoUrl, setVideoUrl] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(false);
@@ -149,7 +178,7 @@ export const App: React.FC = () => {
   const [peakHighlights, setPeakHighlights] = useState<number[]>([]);
   const [waveformPeaks, setWaveformPeaks] = useState<number[]>([]);
 
-  // Non-destructive Undo / Redo stacks for activeSegments edits
+  // Undo / Redo stacks for activeSegments edits
   const [undoStack, setUndoStack] = useState<[number, number][][]>([]);
   const [redoStack, setRedoStack] = useState<[number, number][][]>([]);
 
@@ -161,21 +190,50 @@ export const App: React.FC = () => {
   const [zoomLevel, setZoomLevel] = useState<number>(1);
   const [customOutputDir, setCustomOutputDir] = useState<string | null>(null);
 
-  // Tri-State Cut Engine, Container Format, and Auto-Calibration states
   const [cutMode, setCutMode] = useState<CutMode>("smart_copy");
   const [containerFormat, setContainerFormat] = useState<ContainerFormat>("auto");
   const [isCalibrating, setIsCalibrating] = useState<boolean>(false);
   const [inspectionData, setInspectionData] = useState<MediaInspection | null>(null);
   const [isInspectorOpen, setIsInspectorOpen] = useState<boolean>(false);
+  const [isShortcutsOpen, setIsShortcutsOpen] = useState<boolean>(false);
+  const [isExportMenuOpen, setIsExportMenuOpen] = useState<boolean>(false);
   const [volumeProfile, setVolumeProfile] = useState<AudioVolumeProfile | null>(null);
 
   const [isExporting, setIsExporting] = useState<boolean>(false);
-  const [lastExportElapsedMs, setLastExportElapsedMs] = useState<number | null>(null);
-  const [statusMessage, setStatusMessage] = useState<string>("READY");
+  const [statusMessage, setStatusMessage] = useState<string>("Ready");
+  const [statusTone, setStatusTone] = useState<"idle" | "busy" | "error">("idle");
+  const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
-  // Monotonic request ID & debounce timer for race-condition-free silence rescanning
   const rescanReqIdRef = useRef<number>(0);
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const toastSeqRef = useRef<number>(0);
+
+  useEffect(() => {
+    return () => {
+      if (debounceTimerRef.current) {
+        clearTimeout(debounceTimerRef.current);
+      }
+    };
+  }, []);
+
+  const dismissToast = useCallback((id: string) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  const pushToast = useCallback(
+    (payload: {
+      variant: ToastVariant;
+      title: string;
+      description?: string;
+      elapsedMs?: number;
+      filePath?: string;
+      durationMs?: number;
+    }) => {
+      const id = `toast-${++toastSeqRef.current}`;
+      setToasts((prev) => [...prev.slice(-3), { id, ...payload }]);
+    },
+    []
+  );
 
   const pushUndoSnapshot = useCallback((snapshot: [number, number][]) => {
     setUndoStack((prev) => [...prev.slice(-29), snapshot]);
@@ -185,7 +243,8 @@ export const App: React.FC = () => {
   const handleUndo = useCallback(() => {
     setUndoStack((prevUndo) => {
       if (prevUndo.length === 0) {
-        setStatusMessage("NOTHING TO UNDO");
+        setStatusMessage("Nothing to undo");
+        setStatusTone("idle");
         return prevUndo;
       }
       const previousState = prevUndo[prevUndo.length - 1];
@@ -196,8 +255,11 @@ export const App: React.FC = () => {
         setSelectedClipIndex(idx);
         setInPoint(previousState[idx][0]);
         setOutPoint(previousState[idx][1]);
+      } else {
+        setSelectedClipIndex(null);
       }
-      setStatusMessage(`UNDO OK -> RESTORED ${previousState.length} CLIPS`);
+      setStatusMessage(`Undid edit (${previousState.length} clips)`);
+      setStatusTone("idle");
       return prevUndo.slice(0, -1);
     });
   }, [activeSegments, selectedClipIndex]);
@@ -205,7 +267,8 @@ export const App: React.FC = () => {
   const handleRedo = useCallback(() => {
     setRedoStack((prevRedo) => {
       if (prevRedo.length === 0) {
-        setStatusMessage("NOTHING TO REDO");
+        setStatusMessage("Nothing to redo");
+        setStatusTone("idle");
         return prevRedo;
       }
       const nextState = prevRedo[prevRedo.length - 1];
@@ -216,13 +279,15 @@ export const App: React.FC = () => {
         setSelectedClipIndex(idx);
         setInPoint(nextState[idx][0]);
         setOutPoint(nextState[idx][1]);
+      } else {
+        setSelectedClipIndex(null);
       }
-      setStatusMessage(`REDO OK -> RESTORED ${nextState.length} CLIPS`);
+      setStatusMessage(`Redid edit (${nextState.length} clips)`);
+      setStatusTone("idle");
       return prevRedo.slice(0, -1);
     });
   }, [activeSegments, selectedClipIndex]);
 
-  // Update In-Point and synchronize with active selected clip
   const handleUpdateInPoint = useCallback(
     (newIn: number) => {
       setInPoint(newIn);
@@ -241,7 +306,6 @@ export const App: React.FC = () => {
     [selectedClipIndex]
   );
 
-  // Update Out-Point and synchronize with active selected clip
   const handleUpdateOutPoint = useCallback(
     (newOut: number) => {
       setOutPoint(newOut);
@@ -260,10 +324,10 @@ export const App: React.FC = () => {
     [selectedClipIndex]
   );
 
-  // Check multimedia runtime environment on startup
+  // Check FFmpeg availability on startup
   useEffect(() => {
     async function checkEnv() {
-      if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+      if (isTauriRuntime()) {
         try {
           const { invoke } = await import("@tauri-apps/api/core");
           const status = await invoke<EnvironmentStatus>("check_environment_cmd");
@@ -276,24 +340,25 @@ export const App: React.FC = () => {
     checkEnv();
   }, []);
 
-  // Load and inspect media file via Tauri IPC (Parallel multi-thread stream demuxing)
+  // Load and inspect media file via Tauri IPC
   const handleFileSelected = useCallback(
     async (selectedPath: string, blobUrl?: string) => {
       setFilePath(selectedPath);
       setIsLoading(true);
+      setIsPlaying(false);
       setUndoStack([]);
       setRedoStack([]);
       setSelectedClipIndex(0);
-      setStatusMessage("PARALLEL DEMUXING STREAM & SCANNING INTERVALS...");
+      setVolumeProfile(null);
+      setStatusMessage("Analyzing media...");
+      setStatusTone("busy");
 
       try {
-        if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
-          const { invoke } = await import("@tauri-apps/api/core");
+        if (isTauriRuntime()) {
+          const { invoke, convertFileSrc } = await import("@tauri-apps/api/core");
 
           try {
-            const { convertFileSrc } = await import("@tauri-apps/api/core");
-            const assetUrl = convertFileSrc(selectedPath);
-            setVideoUrl(assetUrl);
+            setVideoUrl(convertFileSrc(selectedPath));
           } catch {
             if (blobUrl) setVideoUrl(blobUrl);
           }
@@ -307,6 +372,7 @@ export const App: React.FC = () => {
 
           setInspectionData(res);
           setDuration(res.duration);
+          setCurrentTime(0);
           setKeyframes(res.keyframes);
           setSilenceIntervals(res.silence_intervals);
           setActiveSegments(res.active_segments);
@@ -324,31 +390,40 @@ export const App: React.FC = () => {
             setOutPoint(Math.min(res.duration, 10));
           }
 
-          const audioNote =
+          const trackNote =
             res.audio_tracks.length === 0
-              ? " (SILENT VIDEO: VISUAL SCENE HIGHLIGHTS ACTIVE)"
-              : ` · ${res.audio_tracks.length} TRACKS`;
+              ? "no audio track"
+              : `${res.audio_tracks.length} audio ${res.audio_tracks.length === 1 ? "track" : "tracks"}`;
 
           setStatusMessage(
-            `PARSED: ${res.keyframes.length} I-FRAMES · ${res.silence_intervals.length} SILENCES${audioNote}`
+            `Ready · ${res.keyframes.length} I-frames · ${res.silence_intervals.length} silences · ${trackNote}`
           );
+          setStatusTone("idle");
         } else {
           if (blobUrl) setVideoUrl(blobUrl);
-          setStatusMessage("RUNNING IN BROWSER: DESKTOP TAURI RUNTIME REQUIRED FOR STREAM DEMUXING");
+          setStatusMessage("Browser preview mode (Tauri runtime required for media processing)");
+          setStatusTone("idle");
         }
       } catch (err) {
         console.error("Failed to inspect media:", err);
-        setStatusMessage(`ERROR: ${err}`);
+        const message = String(err);
+        setStatusMessage("Failed to analyze media");
+        setStatusTone("error");
+        pushToast({
+          variant: "error",
+          title: "Could not open media",
+          description: message,
+        });
       } finally {
         setIsLoading(false);
       }
     },
-    [noiseDb, minSilenceDuration, selectedTrackIndex]
+    [noiseDb, minSilenceDuration, selectedTrackIndex, pushToast]
   );
 
-  // Open native file dialog to switch/open another video (Shortcut: Ctrl+O)
+  // Open native file dialog (Ctrl+O)
   const handleOpenMediaDialog = useCallback(async () => {
-    if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+    if (isTauriRuntime()) {
       try {
         const { invoke } = await import("@tauri-apps/api/core");
         const selected = await invoke<string | null>("select_video_file_cmd");
@@ -358,13 +433,15 @@ export const App: React.FC = () => {
       } catch (e) {
         console.error("Open file dialog error:", e);
       }
+    } else {
+      browserFileInputRef.current?.click();
     }
   }, [handleFileSelected]);
 
-  // Listen for native OS window file drop events
+  // Listen for native OS window drag-drop events
   useEffect(() => {
     let unlisten: (() => void) | undefined;
-    if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+    if (isTauriRuntime()) {
       import("@tauri-apps/api/event").then(({ listen }) => {
         listen<{ paths: string[] }>("tauri://drag-drop", (event) => {
           if (event.payload?.paths?.length > 0) {
@@ -380,23 +457,40 @@ export const App: React.FC = () => {
     };
   }, [handleFileSelected]);
 
-  // Pick custom output destination directory
+  // Pick custom output directory
   const handleSelectOutputDir = useCallback(async () => {
-    if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+    if (isTauriRuntime()) {
       try {
         const { invoke } = await import("@tauri-apps/api/core");
         const dir = await invoke<string | null>("select_output_directory_cmd");
         if (dir) {
           setCustomOutputDir(dir);
-          setStatusMessage(`OUTPUT DIRECTORY: ${dir}`);
+          setStatusMessage(`Output folder set to ${dir}`);
+          setStatusTone("idle");
+          pushToast({
+            variant: "info",
+            title: "Output folder updated",
+            filePath: dir,
+          });
         }
       } catch (e) {
         console.error("Directory dialog error:", e);
       }
     }
-  }, []);
+  }, [pushToast]);
 
-  // Race-condition-safe helper for running silence rescan (and optional waveform refresh)
+  const handleClearOutputDir = useCallback(() => {
+    setCustomOutputDir(null);
+    setStatusMessage("Output folder reset to source directory");
+    setStatusTone("idle");
+    pushToast({
+      variant: "info",
+      title: "Output folder reset",
+      description: "Exports will be saved next to the source video.",
+    });
+  }, [pushToast]);
+
+  // Race-condition-safe silence rescan helper
   const executeSilenceRescan = useCallback(
     async (
       targetDb: number,
@@ -408,7 +502,7 @@ export const App: React.FC = () => {
       const reqId = ++rescanReqIdRef.current;
 
       try {
-        if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+        if (isTauriRuntime()) {
           const { invoke } = await import("@tauri-apps/api/core");
 
           if (refreshWaveform) {
@@ -436,8 +530,9 @@ export const App: React.FC = () => {
               setOutPoint(updatedActive[0][1]);
             }
             setStatusMessage(
-              `SWITCHED TRACK #${targetTrack + 1}: ${silences.length} SILENCES · ${updatedActive.length} ACTIVE CLIPS`
+              `Track A${targetTrack + 1} · ${silences.length} silences · ${updatedActive.length} clips`
             );
+            setStatusTone("idle");
           } else {
             const silences = await invoke<[number, number][]>("rescan_silence_cmd", {
               filePath,
@@ -451,26 +546,28 @@ export const App: React.FC = () => {
             const updatedActive = computeActiveSegmentsWithPadding(silences, duration, 0.06);
             setActiveSegments(updatedActive);
             setStatusMessage(
-              `RESCANNED (${targetDb}dB, MIN ${targetMinDur}s): ${silences.length} SILENCES · ${updatedActive.length} ACTIVE CLIPS`
+              `Threshold ${targetDb} dB (${targetMinDur}s) · ${silences.length} silences · ${updatedActive.length} clips`
             );
+            setStatusTone("idle");
           }
         }
       } catch (e) {
         console.error("Rescan failed", e);
+        setStatusTone("error");
+        setStatusMessage("Silence rescan failed");
       }
     },
     [filePath, duration]
   );
 
-  // Switch active audio track and concurrently recompute silence + waveform envelope
   const handleSelectTrack = async (trackIdx: number) => {
     setSelectedTrackIndex(trackIdx);
     if (!filePath) return;
-    setStatusMessage(`SCANNING TRACK #${trackIdx + 1} SILENCE & WAVEFORM...`);
+    setStatusMessage(`Scanning audio track A${trackIdx + 1}...`);
+    setStatusTone("busy");
     await executeSilenceRescan(noiseDb, minSilenceDuration, trackIdx, true);
   };
 
-  // Debounced silence threshold slider adjustment (prevents FFmpeg process storm & race conditions)
   const handleNoiseDbChange = useCallback(
     (newDb: number) => {
       setNoiseDb(newDb);
@@ -486,7 +583,6 @@ export const App: React.FC = () => {
     [filePath, minSilenceDuration, selectedTrackIndex, executeSilenceRescan]
   );
 
-  // Adjust minimum silence duration
   const handleMinSilenceDurationChange = useCallback(
     (newMinDur: number) => {
       setMinSilenceDuration(newMinDur);
@@ -496,22 +592,23 @@ export const App: React.FC = () => {
     [filePath, noiseDb, selectedTrackIndex, executeSilenceRescan]
   );
 
-  // Jump to next peak highlight moment
   const handleNextHighlight = useCallback(() => {
     if (peakHighlights.length === 0) {
-      setStatusMessage("NO PEAK HIGHLIGHT DETECTED");
+      setStatusMessage("No peak highlights detected");
+      setStatusTone("idle");
       return;
     }
     const nextPeak = peakHighlights.find((p) => p > currentTime + 0.5);
     const target = nextPeak !== undefined ? nextPeak : peakHighlights[0];
     setCurrentTime(target);
-    setStatusMessage(`JUMPED TO PEAK AT ${target.toFixed(2)}s`);
+    setStatusMessage(`Jumped to highlight peak at ${target.toFixed(2)}s`);
+    setStatusTone("idle");
   }, [peakHighlights, currentTime]);
 
-  // Convert all detected peak highlights into active highlight reel clips (-2.5s to +4.5s)
   const handleBuildHighlightReel = useCallback(() => {
     if (peakHighlights.length === 0) {
-      setStatusMessage("NO PEAK HIGHLIGHTS AVAILABLE FOR REEL");
+      setStatusMessage("No highlight peaks available");
+      setStatusTone("idle");
       return;
     }
     const reelSegments = buildHighlightSegmentsFromPeaks(peakHighlights, duration, 2.5, 4.5);
@@ -523,12 +620,10 @@ export const App: React.FC = () => {
     setInPoint(reelSegments[0][0]);
     setOutPoint(reelSegments[0][1]);
     setCurrentTime(reelSegments[0][0]);
-    setStatusMessage(
-      `BUILT HIGHLIGHT REEL: ${reelSegments.length} CLIPS FROM ${peakHighlights.length} PEAKS (CTRL+Z TO RESTORE)`
-    );
+    setStatusMessage(`Created ${reelSegments.length} highlight clips (Ctrl+Z to undo)`);
+    setStatusTone("idle");
   }, [peakHighlights, duration, activeSegments, pushUndoSnapshot]);
 
-  // Snap In-point to closest keyframe (I-frame)
   const handleSnapInToKeyframe = useCallback(() => {
     if (keyframes.length === 0 || inPoint === null) return;
     let closest = keyframes[0];
@@ -543,16 +638,17 @@ export const App: React.FC = () => {
     pushUndoSnapshot(activeSegments);
     handleUpdateInPoint(closest);
     setCurrentTime(closest);
-    setStatusMessage(`SNAPPED IN-POINT TO I-FRAME AT ${closest.toFixed(3)}s`);
+    setStatusMessage(`Snapped In point to I-frame at ${closest.toFixed(3)}s`);
+    setStatusTone("idle");
   }, [keyframes, inPoint, activeSegments, pushUndoSnapshot, handleUpdateInPoint]);
 
-  // Seek to previous / next I-frame (Shift + Left / Right)
   const handleSeekPrevKeyframe = useCallback(() => {
     if (keyframes.length === 0) return;
     const prev = [...keyframes].reverse().find((kf) => kf < currentTime - 0.05);
     const target = prev !== undefined ? prev : keyframes[0];
     setCurrentTime(target);
-    setStatusMessage(`SEEKED PREVIOUS I-FRAME: ${target.toFixed(3)}s`);
+    setStatusMessage(`Previous I-frame: ${target.toFixed(3)}s`);
+    setStatusTone("idle");
   }, [keyframes, currentTime]);
 
   const handleSeekNextKeyframe = useCallback(() => {
@@ -560,10 +656,10 @@ export const App: React.FC = () => {
     const next = keyframes.find((kf) => kf > currentTime + 0.05);
     const target = next !== undefined ? next : keyframes[keyframes.length - 1];
     setCurrentTime(target);
-    setStatusMessage(`SEEKED NEXT I-FRAME: ${target.toFixed(3)}s`);
+    setStatusMessage(`Next I-frame: ${target.toFixed(3)}s`);
+    setStatusTone("idle");
   }, [keyframes, currentTime]);
 
-  // Slice active segment at playhead (Shortcut: X or Split button) with Undo support
   const handleSliceAtPlayhead = useCallback(() => {
     if (activeSegments.length === 0) return;
     const nextSegments: [number, number][] = [];
@@ -590,42 +686,42 @@ export const App: React.FC = () => {
         setInPoint(nextSegments[newSelectedIdx][0]);
         setOutPoint(nextSegments[newSelectedIdx][1]);
       }
-      setStatusMessage(`SPLIT CLIP AT PLAYHEAD (${currentTime.toFixed(2)}s) -> ${nextSegments.length} CLIPS`);
+      setStatusMessage(`Split clip at ${currentTime.toFixed(2)}s (${nextSegments.length} clips)`);
+      setStatusTone("idle");
     } else {
-      setStatusMessage("PLAYHEAD MUST BE INSIDE AN ACTIVE CLIP TO SPLIT (X)");
+      setStatusMessage("Move playhead inside an active clip to split");
+      setStatusTone("idle");
     }
   }, [activeSegments, currentTime, selectedClipIndex, pushUndoSnapshot]);
 
-  // Cycle playback speed 1.0x -> 1.5x -> 2.0x -> 4.0x
   const handleCyclePlaybackRate = useCallback(() => {
     setPlaybackRate((prev) => {
       const next = prev === 1.0 ? 1.5 : prev === 1.5 ? 2.0 : prev === 2.0 ? 4.0 : 1.0;
-      setStatusMessage(`PLAYBACK SPEED: ${next.toFixed(1)}x`);
+      setStatusMessage(`Playback speed: ${next.toFixed(1)}x`);
+      setStatusTone("idle");
       return next;
     });
   }, []);
 
-  // Toggle live skip-silence audition mode
   const handleToggleSkipSilencePreview = useCallback(() => {
     setSkipSilencePreview((prev) => {
       const next = !prev;
       setStatusMessage(
-        next
-          ? "LIVE SKIP-SILENCE AUDITION: ON (Playback automatically jumps across silent regions)"
-          : "LIVE SKIP-SILENCE AUDITION: OFF"
+        next ? "Skip-silence preview enabled" : "Skip-silence preview disabled"
       );
+      setStatusTone("idle");
       return next;
     });
   }, []);
 
-  // Auto calibrate background noise floor using FFmpeg volumedetect
   const handleAutoCalibrateNoiseFloor = useCallback(async () => {
     if (!filePath) return;
     setIsCalibrating(true);
-    setStatusMessage("PROBING AUDIO VOLUME PROFILE (85Hz-7800Hz Bandpass + volumedetect)...");
+    setStatusMessage("Measuring audio loudness...");
+    setStatusTone("busy");
 
     try {
-      if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+      if (isTauriRuntime()) {
         const { invoke } = await import("@tauri-apps/api/core");
         const profile = await invoke<AudioVolumeProfile>("calibrate_silence_threshold_cmd", {
           filePath,
@@ -655,18 +751,37 @@ export const App: React.FC = () => {
         }
 
         setStatusMessage(
-          `AUTO-CALIBRATED: MEAN ${profile.mean_volume_db}dB · MAX ${profile.max_volume_db}dB · REC ${profile.recommended_silence_db}dB (${updatedActive.length} CLIPS)`
+          `Calibrated threshold to ${profile.recommended_silence_db} dB (${updatedActive.length} clips)`
         );
+        setStatusTone("idle");
+        pushToast({
+          variant: "success",
+          title: `Threshold calibrated to ${profile.recommended_silence_db} dB`,
+          description: `Mean ${profile.mean_volume_db} dB · Max ${profile.max_volume_db} dB · ${updatedActive.length} active clips`,
+        });
       }
     } catch (e) {
       console.error("Auto calibration failed", e);
-      setStatusMessage(`CALIBRATION FAILED: ${e}`);
+      setStatusMessage("Threshold calibration failed");
+      setStatusTone("error");
+      pushToast({
+        variant: "error",
+        title: "Calibration failed",
+        description: String(e),
+      });
     } finally {
       setIsCalibrating(false);
     }
-  }, [filePath, selectedTrackIndex, minSilenceDuration, duration, activeSegments, pushUndoSnapshot]);
+  }, [
+    filePath,
+    selectedTrackIndex,
+    minSilenceDuration,
+    duration,
+    activeSegments,
+    pushUndoSnapshot,
+    pushToast,
+  ]);
 
-  // Recompute and restore all active speech segments from current silence intervals
   const handleStripSilence = useCallback(() => {
     if (duration <= 0) return;
     const restoredSegments = computeActiveSegmentsWithPadding(silenceIntervals, duration, 0.06);
@@ -678,23 +793,24 @@ export const App: React.FC = () => {
       setOutPoint(restoredSegments[0][1]);
       setCurrentTime(restoredSegments[0][0]);
       setStatusMessage(
-        `STRIPPED ${silenceIntervals.length} SILENCES -> ${restoredSegments.length} ACTIVE SPEECH CLIPS`
+        `Applied silence removal: ${restoredSegments.length} active clips kept`
       );
+      setStatusTone("idle");
     } else {
-      setStatusMessage("NO SILENT INTERVALS DETECTED");
+      setStatusMessage("No silent intervals detected");
+      setStatusTone("idle");
     }
   }, [silenceIntervals, duration, activeSegments, pushUndoSnapshot]);
 
-  // Jump to specific segment and bind it for active In/Out handle trimming
   const handleSelectSegment = useCallback((idx: number, start: number, end: number) => {
     setSelectedClipIndex(idx);
     setInPoint(start);
     setOutPoint(end);
     setCurrentTime(start);
-    setStatusMessage(`SELECTED CLIP #${idx + 1}: ${start.toFixed(2)}s -> ${end.toFixed(2)}s`);
+    setStatusMessage(`Clip #${idx + 1} selected (${start.toFixed(2)}s – ${end.toFixed(2)}s)`);
+    setStatusTone("idle");
   }, []);
 
-  // Double-click timeline to automatically select the clip containing that timestamp
   const handleDoubleClickTimeline = useCallback(
     (time: number) => {
       const idx = activeSegments.findIndex(([s, e]) => time >= s && time <= e);
@@ -706,7 +822,6 @@ export const App: React.FC = () => {
     [activeSegments, handleSelectSegment]
   );
 
-  // Remove segment from active batch with Undo support
   const handleRemoveSegment = useCallback(
     (indexToRemove: number) => {
       pushUndoSnapshot(activeSegments);
@@ -714,37 +829,44 @@ export const App: React.FC = () => {
         const next = prev.filter((_, idx) => idx !== indexToRemove);
         if (next.length === 0) {
           setSelectedClipIndex(null);
-        } else if (selectedClipIndex !== null && selectedClipIndex >= next.length) {
-          setSelectedClipIndex(next.length - 1);
-          setInPoint(next[next.length - 1][0]);
-          setOutPoint(next[next.length - 1][1]);
+        } else if (selectedClipIndex !== null) {
+          if (selectedClipIndex === indexToRemove) {
+            const nextIdx = Math.min(indexToRemove, next.length - 1);
+            setSelectedClipIndex(nextIdx);
+            setInPoint(next[nextIdx][0]);
+            setOutPoint(next[nextIdx][1]);
+          } else if (selectedClipIndex > indexToRemove) {
+            setSelectedClipIndex(selectedClipIndex - 1);
+          }
         }
         return next;
       });
-      setStatusMessage(`REMOVED CLIP #${indexToRemove + 1} (CTRL+Z TO UNDO)`);
+      setStatusMessage(`Removed clip #${indexToRemove + 1} (Ctrl+Z to undo)`);
+      setStatusTone("idle");
     },
     [activeSegments, selectedClipIndex, pushUndoSnapshot]
   );
 
-  // Single cut export
+  // Single range cut export
   const handleExport = useCallback(async () => {
     if (!filePath) return;
     const start = inPoint ?? 0;
     const end = outPoint ?? duration;
 
     if (start >= end) {
-      setStatusMessage("INVALID RANGE: IN-POINT MUST PRECEDE OUT-POINT");
+      setStatusMessage("In point must be before Out point");
+      setStatusTone("error");
+      pushToast({
+        variant: "warning",
+        title: "Invalid range",
+        description: "Set the In point before the Out point to export.",
+      });
       return;
     }
 
     setIsExporting(true);
-    setStatusMessage(
-      cutMode === "stream_copy"
-        ? "EXECUTING STREAM COPY (-c copy)..."
-        : cutMode === "smart_copy"
-        ? "EXECUTING HYBRID SMART-GOP CUT (LEADING GOP MICRO-RENDER + STREAM COPY)..."
-        : "EXECUTING EXACT FAST RENDER (libx264 ultrafast)..."
-    );
+    setStatusMessage(`Exporting range (${cutModeDisplayName(cutMode)})...`);
+    setStatusTone("busy");
 
     const defaultOutput = buildExportFilePath(
       filePath,
@@ -754,7 +876,7 @@ export const App: React.FC = () => {
     );
 
     try {
-      if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+      if (isTauriRuntime()) {
         const { invoke } = await import("@tauri-apps/api/core");
         const res = await invoke<CutResult>("lossless_cut_cmd", {
           sourcePath: filePath,
@@ -764,29 +886,43 @@ export const App: React.FC = () => {
           cutMode,
         });
 
-        setLastExportElapsedMs(res.elapsed_ms);
-        setStatusMessage(
-          `EXPORT OK [${cutMode.toUpperCase()}]: ${res.elapsed_ms.toFixed(1)}ms -> ${res.output_path}`
-        );
+        setStatusMessage(`Exported cut in ${res.elapsed_ms.toFixed(0)}ms`);
+        setStatusTone("idle");
+        pushToast({
+          variant: "success",
+          title: `Exported (${cutModeDisplayName(cutMode)})`,
+          elapsedMs: res.elapsed_ms,
+          filePath: res.output_path,
+        });
       } else {
-        setStatusMessage("DESKTOP TAURI RUNTIME REQUIRED FOR STREAM EXPORT");
+        setStatusMessage("Tauri desktop runtime required for export");
+        setStatusTone("idle");
       }
     } catch (err) {
-      setStatusMessage(`EXPORT FAILED: ${err}`);
+      setStatusMessage("Export failed");
+      setStatusTone("error");
+      pushToast({
+        variant: "error",
+        title: "Export failed",
+        description: String(err),
+      });
     } finally {
       setIsExporting(false);
     }
-  }, [filePath, inPoint, outPoint, duration, customOutputDir, cutMode, containerFormat]);
+  }, [filePath, inPoint, outPoint, duration, customOutputDir, cutMode, containerFormat, pushToast]);
 
-  // Batch multi-clip export
+  // Batch separate clips export
   const handleBatchExport = useCallback(async () => {
     if (!filePath || activeSegments.length === 0) return;
 
     setIsExporting(true);
-    setStatusMessage(`BATCH EXPORTING ${activeSegments.length} CLIPS [${cutMode.toUpperCase()}]...`);
+    setStatusMessage(
+      `Batch exporting ${activeSegments.length} clips (${cutModeDisplayName(cutMode)})...`
+    );
+    setStatusTone("busy");
 
     try {
-      if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+      if (isTauriRuntime()) {
         const { invoke } = await import("@tauri-apps/api/core");
         const res = await invoke<BatchExportResult>("batch_export_segments_cmd", {
           sourcePath: filePath,
@@ -796,26 +932,42 @@ export const App: React.FC = () => {
           containerFormat: containerFormat === "auto" ? null : containerFormat,
         });
 
-        setLastExportElapsedMs(res.total_elapsed_ms);
         setStatusMessage(
-          `BATCH OK [${cutMode.toUpperCase()}]: ${res.exported_count} CLIPS IN ${res.total_elapsed_ms.toFixed(1)}ms -> ${res.output_dir}`
+          `Batch exported ${res.exported_count} clips in ${res.total_elapsed_ms.toFixed(0)}ms`
         );
+        setStatusTone("idle");
+        pushToast({
+          variant: "success",
+          title: `Exported ${res.exported_count} clips`,
+          elapsedMs: res.total_elapsed_ms,
+          filePath: res.output_dir,
+        });
       } else {
-        setStatusMessage("DESKTOP TAURI RUNTIME REQUIRED FOR BATCH EXPORT");
+        setStatusMessage("Tauri desktop runtime required for batch export");
+        setStatusTone("idle");
       }
     } catch (err) {
-      setStatusMessage(`BATCH EXPORT FAILED: ${err}`);
+      setStatusMessage("Batch export failed");
+      setStatusTone("error");
+      pushToast({
+        variant: "error",
+        title: "Batch export failed",
+        description: String(err),
+      });
     } finally {
       setIsExporting(false);
     }
-  }, [filePath, activeSegments, customOutputDir, cutMode, containerFormat]);
+  }, [filePath, activeSegments, customOutputDir, cutMode, containerFormat, pushToast]);
 
   // Seamless merge export
   const handleSeamlessMerge = useCallback(async () => {
     if (!filePath || activeSegments.length === 0) return;
 
     setIsExporting(true);
-    setStatusMessage(`SEAMLESS CONCATENATING ${activeSegments.length} ACTIVE SEGMENTS [${cutMode.toUpperCase()}]...`);
+    setStatusMessage(
+      `Merging ${activeSegments.length} clips (${cutModeDisplayName(cutMode)})...`
+    );
+    setStatusTone("busy");
 
     const outputPathOverride = buildExportFilePath(
       filePath,
@@ -825,7 +977,7 @@ export const App: React.FC = () => {
     );
 
     try {
-      if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+      if (isTauriRuntime()) {
         const { invoke } = await import("@tauri-apps/api/core");
         const res = await invoke<SeamlessMergeResult>("export_seamless_merge_cmd", {
           sourcePath: filePath,
@@ -834,21 +986,34 @@ export const App: React.FC = () => {
           cutMode,
         });
 
-        setLastExportElapsedMs(res.total_elapsed_ms);
         setStatusMessage(
-          `SEAMLESS MERGE OK [${cutMode.toUpperCase()}]: ${res.merged_segments_count} SEGMENTS IN ${res.total_elapsed_ms.toFixed(1)}ms -> ${res.output_path}`
+          `Merged ${res.merged_segments_count} clips in ${res.total_elapsed_ms.toFixed(0)}ms`
         );
+        setStatusTone("idle");
+        pushToast({
+          variant: "success",
+          title: `Merged ${res.merged_segments_count} clips (${cutModeDisplayName(cutMode)})`,
+          elapsedMs: res.total_elapsed_ms,
+          filePath: res.output_path,
+        });
       } else {
-        setStatusMessage("DESKTOP TAURI RUNTIME REQUIRED FOR SEAMLESS MERGE");
+        setStatusMessage("Tauri desktop runtime required for merge export");
+        setStatusTone("idle");
       }
     } catch (err) {
-      setStatusMessage(`SEAMLESS MERGE FAILED: ${err}`);
+      setStatusMessage("Merge export failed");
+      setStatusTone("error");
+      pushToast({
+        variant: "error",
+        title: "Merge export failed",
+        description: String(err),
+      });
     } finally {
       setIsExporting(false);
     }
-  }, [filePath, activeSegments, customOutputDir, cutMode, containerFormat]);
+  }, [filePath, activeSegments, customOutputDir, cutMode, containerFormat, pushToast]);
 
-  // Export NLE Timeline (CMX 3600 EDL + FCPXML v1.9)
+  // Export NLE timeline (.edl + .fcpxml)
   const handleExportNleTimeline = useCallback(async () => {
     if (!filePath) return;
     const segmentsToExport: [number, number][] =
@@ -857,10 +1022,11 @@ export const App: React.FC = () => {
         : [[inPoint ?? 0, outPoint ?? duration]];
 
     setIsExporting(true);
-    setStatusMessage("EXPORTING NLE TIMELINE (CMX 3600 .EDL + FCPXML v1.9 .FCPXML)...");
+    setStatusMessage("Exporting NLE timeline (.edl & .fcpxml)...");
+    setStatusTone("busy");
 
     try {
-      if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+      if (isTauriRuntime()) {
         const { invoke } = await import("@tauri-apps/api/core");
         const res = await invoke<NleExportResult>("export_nle_timeline_cmd", {
           sourcePath: filePath,
@@ -869,75 +1035,137 @@ export const App: React.FC = () => {
           outputDirOverride: customOutputDir,
         });
 
-        setStatusMessage(
-          `NLE TIMELINE EXPORTED (${res.events_count} EVENTS): ${res.edl_path} & ${res.fcpxml_path}`
-        );
+        setStatusMessage(`Exported NLE timeline (${res.events_count} events)`);
+        setStatusTone("idle");
+        pushToast({
+          variant: "success",
+          title: `NLE timeline exported (${res.events_count} events)`,
+          description: "Saved both .edl and .fcpxml files.",
+          filePath: res.fcpxml_path,
+        });
       } else {
-        setStatusMessage("DESKTOP TAURI RUNTIME REQUIRED FOR NLE PROJECT EXPORT");
+        setStatusMessage("Tauri desktop runtime required for NLE export");
+        setStatusTone("idle");
       }
     } catch (err) {
-      setStatusMessage(`NLE EXPORT FAILED: ${err}`);
+      setStatusMessage("NLE timeline export failed");
+      setStatusTone("error");
+      pushToast({
+        variant: "error",
+        title: "NLE export failed",
+        description: String(err),
+      });
     } finally {
       setIsExporting(false);
     }
-  }, [filePath, activeSegments, inPoint, outPoint, duration, customOutputDir]);
+  }, [filePath, activeSegments, inPoint, outPoint, duration, customOutputDir, pushToast]);
 
-  // Capture full-resolution video frame snapshot at playhead
+  // Save full-resolution video frame snapshot
   const handleExportFrameSnapshot = useCallback(async () => {
     if (!filePath) return;
-    setStatusMessage(`CAPTURING HIGH-FIDELITY FRAME SNAPSHOT AT ${currentTime.toFixed(2)}s...`);
+    setStatusMessage(`Saving frame snapshot at ${currentTime.toFixed(2)}s...`);
+    setStatusTone("busy");
+
+    const outputPathOverride = customOutputDir
+      ? buildExportFilePath(
+          filePath,
+          customOutputDir,
+          `_snapshot_${currentTime.toFixed(2).replace(".", "_")}s`,
+          "auto",
+          "jpg"
+        )
+      : null;
+
     try {
-      if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+      if (isTauriRuntime()) {
         const { invoke } = await import("@tauri-apps/api/core");
         const res = await invoke<SnapshotResult>("export_frame_snapshot_cmd", {
           sourcePath: filePath,
           timestampSec: currentTime,
-          outputPathOverride: null,
+          outputPathOverride,
         });
-        setStatusMessage(`SNAPSHOT SAVED (${res.elapsed_ms.toFixed(1)}ms): ${res.output_path}`);
+
+        setStatusMessage(`Snapshot saved in ${res.elapsed_ms.toFixed(0)}ms`);
+        setStatusTone("idle");
+        pushToast({
+          variant: "success",
+          title: "Frame snapshot saved",
+          elapsedMs: res.elapsed_ms,
+          filePath: res.output_path,
+        });
       } else {
-        setStatusMessage("DESKTOP TAURI RUNTIME REQUIRED FOR FRAME SNAPSHOT");
+        setStatusMessage("Tauri desktop runtime required for snapshots");
+        setStatusTone("idle");
       }
     } catch (err) {
-      setStatusMessage(`SNAPSHOT FAILED: ${err}`);
+      setStatusMessage("Snapshot failed");
+      setStatusTone("error");
+      pushToast({
+        variant: "error",
+        title: "Snapshot failed",
+        description: String(err),
+      });
     }
-  }, [filePath, currentTime]);
+  }, [filePath, currentTime, customOutputDir, pushToast]);
 
-  // Extract audio-only stream losslessly or transcode
+  // Extract audio stream
   const handleExportAudioOnly = useCallback(
     async (format: string = "m4a") => {
       if (!filePath) return;
       setIsExporting(true);
-      setStatusMessage(`EXTRACTING AUDIO STREAM [${format.toUpperCase()}]...`);
+      setStatusMessage(`Extracting audio track (.${format})...`);
+      setStatusTone("busy");
+
+      const rangeSuffix =
+        inPoint !== null && outPoint !== null
+          ? `_${inPoint.toFixed(1)}s_${outPoint.toFixed(1)}s`
+          : "";
+      const outputPathOverride = customOutputDir
+        ? buildExportFilePath(filePath, customOutputDir, `${rangeSuffix}_audio`, "auto", format)
+        : null;
+
       try {
-        if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+        if (isTauriRuntime()) {
           const { invoke } = await import("@tauri-apps/api/core");
           const res = await invoke<AudioExportResult>("export_audio_only_cmd", {
             sourcePath: filePath,
             start: inPoint,
             end: outPoint,
-            outputPathOverride: null,
+            outputPathOverride,
             trackIndex: selectedTrackIndex,
             formatOverride: format,
           });
-          setLastExportElapsedMs(res.elapsed_ms);
-          setStatusMessage(
-            `AUDIO EXTRACTED (${res.elapsed_ms.toFixed(1)}ms): ${res.output_path}`
-          );
+
+          setStatusMessage(`Audio extracted in ${res.elapsed_ms.toFixed(0)}ms`);
+          setStatusTone("idle");
+          pushToast({
+            variant: "success",
+            title: `Audio extracted (.${format})`,
+            elapsedMs: res.elapsed_ms,
+            filePath: res.output_path,
+          });
         } else {
-          setStatusMessage("DESKTOP TAURI RUNTIME REQUIRED FOR AUDIO EXTRACTION");
+          setStatusMessage("Tauri desktop runtime required for audio extraction");
+          setStatusTone("idle");
         }
       } catch (err) {
-        setStatusMessage(`AUDIO EXTRACTION FAILED: ${err}`);
+        setStatusMessage("Audio extraction failed");
+        setStatusTone("error");
+        pushToast({
+          variant: "error",
+          title: "Audio extraction failed",
+          description: String(err),
+        });
       } finally {
         setIsExporting(false);
       }
     },
-    [filePath, inPoint, outPoint, selectedTrackIndex]
+    [filePath, inPoint, outPoint, selectedTrackIndex, customOutputDir, pushToast]
   );
 
-  // Keyboard shortcuts
+  // Global keyboard shortcuts (paused while modals are open)
   useShortcuts({
+    enabled: !isInspectorOpen && !isShortcutsOpen,
     togglePlay: () => setIsPlaying((prev) => !prev),
     markIn: () => {
       pushUndoSnapshot(activeSegments);
@@ -969,35 +1197,70 @@ export const App: React.FC = () => {
     redo: handleRedo,
     openFile: handleOpenMediaDialog,
     exportSnapshot: handleExportFrameSnapshot,
-    toggleInspector: () => setIsInspectorOpen((prev) => !prev),
+    toggleInspector: () => {
+      if (filePath) setIsInspectorOpen((prev) => !prev);
+    },
+    deleteCurrentClip: () => {
+      if (selectedClipIndex !== null) {
+        handleRemoveSegment(selectedClipIndex);
+      }
+    },
   });
 
   const fileNameOnly = filePath ? filePath.split(/[/\\]/).pop() : null;
+  const mediaBadge = formatMediaBadge(inspectionData);
   const totalKeptSec = activeSegments.reduce(
     (acc, [s, e]) => acc + Math.max(0, e - s),
     0
   );
   const savedSec = Math.max(0, duration - totalKeptSec);
+  const selectionDurationSec =
+    inPoint !== null && outPoint !== null ? Math.max(0, outPoint - inPoint) : null;
+  const isMultiClip = activeSegments.length > 1;
+  const hasCustomExportOptions = containerFormat !== "auto" || customOutputDir !== null;
 
   return (
-    <div className="flex flex-col h-screen w-screen bg-[#0c0c0e] text-zinc-200 select-none overflow-hidden font-sans antialiased">
-      {/* Warning Bar if FFmpeg is missing */}
+    <div className="flex flex-col h-screen w-screen bg-[#0f1012] text-[#eceef2] select-none overflow-hidden font-sans antialiased">
+      {/* Browser-preview fallback file picker (never rendered in Tauri desktop runtime) */}
+      {!isTauri && (
+        <input
+          ref={browserFileInputRef}
+          type="file"
+          accept="video/mp4,video/x-matroska,video/quicktime,video/webm"
+          className="hidden"
+          onChange={(e) => {
+            if (e.target.files && e.target.files.length > 0) {
+              const file = e.target.files[0];
+              const blobUrl = URL.createObjectURL(file);
+              const path = (file as unknown as { path?: string }).path || file.name;
+              handleFileSelected(path, blobUrl);
+              e.target.value = "";
+            }
+          }}
+        />
+      )}
+
+      {/* FFmpeg Missing Banner */}
       {envStatus && !envStatus.ffmpeg_available && (
-        <div className="flex items-center justify-between px-4 py-1.5 bg-zinc-900 border-b border-white/[0.12] text-zinc-200 text-xs font-mono">
-          <div className="flex items-center gap-2">
-            <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-white" />
-            <span>
-              FFmpeg binaries not found.
+        <div className="flex items-center justify-between gap-3 px-4 py-1.5 bg-amber-500/10 border-b border-amber-500/25 text-amber-200 text-xs shrink-0">
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-amber-400" />
+            <span className="truncate">
+              FFmpeg was not found.
               {envStatus.install_hint && (
-                <span className="ml-2 text-zinc-300">
-                  Quick install:{" "}
+                <span className="ml-2 text-amber-100/80">
+                  Install:{" "}
                   <code
                     onClick={() => {
-                      navigator.clipboard.writeText(envStatus.install_hint!);
-                      setStatusMessage(`COPIED INSTALL COMMAND: ${envStatus.install_hint}`);
+                      navigator.clipboard.writeText(envStatus.install_hint!).catch(() => {});
+                      pushToast({
+                        variant: "info",
+                        title: "Install command copied",
+                        description: envStatus.install_hint!,
+                      });
                     }}
                     title="Click to copy install command"
-                    className="px-1.5 py-0.5 rounded bg-black/60 border border-white/20 text-white cursor-pointer hover:border-white/50"
+                    className="px-1.5 py-0.5 rounded bg-black/40 border border-amber-400/25 text-amber-100 cursor-pointer hover:border-amber-300/50 transition-colors duration-150"
                   >
                     {envStatus.install_hint}
                   </code>
@@ -1005,89 +1268,89 @@ export const App: React.FC = () => {
               )}
             </span>
           </div>
-          <div className="flex items-center gap-2">
-            <button
-              onClick={() => alert(`Target binary directory: ${envStatus.internal_bin_dir}`)}
-              className="flex items-center gap-1 px-2 py-0.5 bg-white text-black rounded text-[10px] font-medium cursor-pointer"
-            >
-              <FolderOpen className="w-3 h-3" />
-              <span>Directory</span>
-            </button>
-          </div>
+          <button
+            type="button"
+            onClick={() => {
+              pushToast({
+                variant: "info",
+                title: "FFmpeg binary directory",
+                description: "Place ffmpeg and ffprobe binaries inside this folder and restart.",
+                filePath: envStatus.internal_bin_dir,
+                durationMs: 8000,
+              });
+            }}
+            className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/30 text-amber-100 text-[11px] font-medium shrink-0 active:scale-[0.97] transition-[transform,background-color] duration-150 cursor-pointer"
+          >
+            <FolderOpen className="w-3 h-3" />
+            <span>Binary Folder</span>
+          </button>
         </div>
       )}
 
-      {/* Top Monochrome Studio Navigation Bar */}
-      <header className="h-12 px-4 bg-[#111114] border-b border-white/[0.06] flex items-center justify-between shrink-0">
-        {/* Left: Monochrome Logo, Brand, File Switcher & Undo/Redo */}
-        <div className="flex items-center gap-3">
-          <div className="flex items-center gap-2">
-            <img src="/logo.svg" alt="SnipFlow Logo" className="w-6 h-6 rounded-md" />
-            <span className="font-semibold text-sm text-white tracking-tight">
+      {/* Top Navigation Bar (44px, 3-column desktop layout safe at 960px+) */}
+      <header className="h-11 px-3.5 bg-[#16171b] border-b border-white/[0.07] flex items-center justify-between gap-3 shrink-0">
+        {/* Left: Brand, Active File Switcher & Compact Media Badge */}
+        <div className="flex items-center gap-2.5 flex-1 min-w-0">
+          <div className="flex items-center gap-2 shrink-0">
+            <img src="/logo.svg" alt="SnipFlow" className="w-5 h-5 rounded" />
+            <span className="font-semibold text-[13px] text-[#eceef2] tracking-[-0.015em]">
               SnipFlow
             </span>
-            <span className="text-[10px] font-mono text-zinc-500 px-1.5 py-0.5 rounded bg-white/[0.04] border border-white/[0.06]">
-              v0.7.3
-            </span>
           </div>
 
-          <div className="h-4 w-px bg-white/[0.08]" />
+          <div className="h-4 w-px bg-white/[0.08] shrink-0" />
 
           <button
+            type="button"
             onClick={handleOpenMediaDialog}
-            className="flex items-center gap-2 px-2.5 py-1 rounded-md bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.08] text-xs text-zinc-200 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white transition cursor-pointer"
-            title="Open or switch video file (Ctrl+O)"
+            className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md hover:bg-[#262932] text-xs text-[#d8dce6] hover:text-white active:scale-[0.98] transition-[transform,background-color,color] duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-400/70 min-w-0 max-w-[230px] cursor-pointer"
+            title={filePath ? `${filePath} (Click to switch · Ctrl+O)` : "Open video (Ctrl+O)"}
           >
-            <Film className="w-3.5 h-3.5 text-zinc-400" />
-            <span className="truncate max-w-[200px]">
-              {fileNameOnly || "Open Video..."}
-            </span>
-            {fileNameOnly && (
-              <span className="text-[11px] text-zinc-500">Change</span>
-            )}
+            <Film className="w-3.5 h-3.5 text-[#6e7485] shrink-0" />
+            <span className="truncate">{fileNameOnly || "Open Video"}</span>
           </button>
 
-          {/* Undo / Redo */}
-          <div className="flex items-center gap-0.5 ml-0.5">
+          {filePath && (
             <button
-              onClick={handleUndo}
-              disabled={undoStack.length === 0}
-              aria-label="Undo (Ctrl+Z)"
-              title={`Undo (Ctrl+Z) · ${undoStack.length} steps`}
-              className="p-1.5 rounded-md text-zinc-400 hover:text-white hover:bg-white/[0.06] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white disabled:opacity-30 transition cursor-pointer"
+              type="button"
+              onClick={() => setIsInspectorOpen(true)}
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#1e2026] hover:bg-[#262932] border border-white/[0.07] font-mono text-[10px] text-[#a1a6b4] hover:text-[#eceef2] active:scale-[0.97] transition-[transform,background-color,color] duration-150 shrink-0 cursor-pointer"
+              title="Media Info (Ctrl+I)"
             >
-              <Undo2 className="w-3.5 h-3.5" />
+              {mediaBadge ? (
+                <span>{mediaBadge}</span>
+              ) : (
+                <>
+                  <Info className="w-3 h-3" />
+                  <span>Info</span>
+                </>
+              )}
             </button>
-            <button
-              onClick={handleRedo}
-              disabled={redoStack.length === 0}
-              aria-label="Redo (Ctrl+Y)"
-              title={`Redo (Ctrl+Y) · ${redoStack.length} steps`}
-              className="p-1.5 rounded-md text-zinc-400 hover:text-white hover:bg-white/[0.06] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white disabled:opacity-30 transition cursor-pointer"
-            >
-              <Redo2 className="w-3.5 h-3.5" />
-            </button>
-          </div>
+          )}
         </div>
 
-        {/* Center: Segmented Tri-State Cut Engine Mode Control */}
-        <div className="flex items-center p-0.5 rounded-lg bg-[#09090b] border border-white/[0.08] text-xs">
+        {/* Center: Tri-State Cut Mode Segmented Control */}
+        <div
+          role="radiogroup"
+          aria-label="Cut mode"
+          className="inline-flex items-center p-0.5 rounded-lg bg-[#0f1012] border border-white/[0.07] text-[11px] shrink-0"
+        >
           {(
             [
               {
                 id: "smart_copy",
                 label: "Smart Cut",
-                desc: "Micro-renders partial leading GOP + zero-reencode stream copy body",
+                desc: "Re-encode only the partial leading GOP, stream-copy the rest",
               },
               {
                 id: "stream_copy",
                 label: "Lossless",
-                desc: "Instant zero-reencoding (-c copy) snapped to GOP keyframes",
+                desc: "Instant stream copy snapped to keyframes",
               },
               {
                 id: "exact_frame",
-                label: "Frame Exact",
-                desc: "Full segment ultra-fast re-encode",
+                label: "Exact",
+                desc: "Frame-accurate fast re-encode",
               },
             ] as const
           ).map((item) => {
@@ -1095,21 +1358,19 @@ export const App: React.FC = () => {
             return (
               <button
                 key={item.id}
+                type="button"
+                role="radio"
+                aria-checked={active}
                 onClick={() => {
                   setCutMode(item.id);
-                  setStatusMessage(
-                    item.id === "stream_copy"
-                      ? "MODE: LOSSLESS STREAM COPY (Instant zero-reencoding, snapped to GOP I-frames)"
-                      : item.id === "smart_copy"
-                      ? "MODE: SMART CUT (Micro-renders partial leading GOP + zero-reencode stream copy body)"
-                      : "MODE: FRAME EXACT (Full segment ultra-fast re-encode)"
-                  );
+                  setStatusMessage(`Cut mode: ${item.label}`);
+                  setStatusTone("idle");
                 }}
                 title={item.desc}
-                className={`px-3 py-1 rounded-md font-medium focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white transition cursor-pointer ${
+                className={`px-2.5 py-1 rounded-md font-medium whitespace-nowrap active:scale-[0.98] transition-[transform,background-color,color] duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-400/70 cursor-pointer ${
                   active
-                    ? "bg-white text-black shadow-sm"
-                    : "text-zinc-400 hover:text-zinc-200"
+                    ? "bg-[#262932] text-[#eceef2] shadow-[inset_0_1px_0_rgba(255,255,255,0.08)]"
+                    : "text-[#6e7485] hover:text-[#c9cdd8]"
                 }`}
               >
                 {item.label}
@@ -1118,135 +1379,107 @@ export const App: React.FC = () => {
           })}
         </div>
 
-        {/* Right: Output Directory, Container Remux Format & Export Actions */}
-        <div className="flex items-center gap-2">
-          <button
-            onClick={handleSelectOutputDir}
-            aria-label={
-              customOutputDir
-                ? `Custom export directory: ${customOutputDir}`
-                : "Set custom export directory"
-            }
-            title={
-              customOutputDir
-                ? `Output Directory: ${customOutputDir}`
-                : "Set Custom Export Directory"
-            }
-            className={`p-1.5 rounded-md border focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white transition cursor-pointer ${
-              customOutputDir
-                ? "bg-white text-black border-white"
-                : "bg-white/[0.04] hover:bg-white/[0.08] border-white/[0.08] text-zinc-300"
-            }`}
-          >
-            <FolderOpen className="w-3.5 h-3.5" />
-          </button>
+        {/* Right: Primary Export Button + Export Options Popover */}
+        <div className="flex items-center justify-end flex-1 shrink-0">
+          <div className="relative inline-flex items-center gap-1">
+            <button
+              type="button"
+              onClick={isMultiClip ? handleSeamlessMerge : handleExport}
+              disabled={!filePath || isExporting}
+              className="inline-flex items-center gap-1.5 h-7 px-3 rounded-md bg-amber-500 hover:bg-amber-400 text-[#0f1012] font-semibold text-xs disabled:opacity-40 active:scale-[0.97] transition-[transform,background-color] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/70 whitespace-nowrap cursor-pointer disabled:cursor-not-allowed"
+              title={
+                isMultiClip
+                  ? `Merge and export ${activeSegments.length} active clips`
+                  : "Export selected range (Enter)"
+              }
+            >
+              {isExporting ? (
+                <>
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  <span>Exporting...</span>
+                </>
+              ) : isMultiClip ? (
+                <>
+                  <Zap className="w-3.5 h-3.5" />
+                  <span>Merge &amp; Export</span>
+                  <span className="font-mono text-[10px] px-1 rounded bg-black/15 tabular-nums">
+                    {activeSegments.length}
+                  </span>
+                </>
+              ) : (
+                <>
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Export Cut</span>
+                </>
+              )}
+            </button>
 
-          <select
-            aria-label="Output container format"
-            value={containerFormat}
-            onChange={(e) => {
-              const fmt = e.target.value as ContainerFormat;
-              setContainerFormat(fmt);
-              setStatusMessage(
-                fmt === "auto"
-                  ? "CONTAINER FORMAT: AUTO (Preserve source container)"
-                  : `CONTAINER FORMAT: .${fmt.toUpperCase()} (Zero-reencode stream remux)`
-              );
-            }}
-            className="bg-white/[0.04] hover:bg-white/[0.08] text-zinc-200 border border-white/[0.08] rounded-md px-2.5 py-1 text-xs focus:outline-none focus-visible:ring-1 focus-visible:ring-white cursor-pointer"
-            title="Output Container Format (Original or lossless MP4/MKV/MOV remux)"
-          >
-            <option value="auto" className="bg-zinc-900">Format: Original</option>
-            <option value="mp4" className="bg-zinc-900">Format: MP4</option>
-            <option value="mkv" className="bg-zinc-900">Format: MKV</option>
-            <option value="mov" className="bg-zinc-900">Format: MOV</option>
-          </select>
+            <button
+              ref={exportMenuTriggerRef}
+              type="button"
+              onClick={() => setIsExportMenuOpen((prev) => !prev)}
+              aria-haspopup="menu"
+              aria-expanded={isExportMenuOpen}
+              aria-label="Export options and more actions"
+              title="More export actions & output settings"
+              className={`relative inline-flex items-center justify-center h-7 w-7 rounded-md border active:scale-[0.96] transition-[transform,background-color,border-color,color] duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-400/70 cursor-pointer ${
+                isExportMenuOpen
+                  ? "bg-[#262932] border-white/[0.16] text-[#eceef2]"
+                  : "bg-[#1e2026] hover:bg-[#262932] border-white/[0.08] text-[#a1a6b4] hover:text-[#eceef2]"
+              }`}
+            >
+              <ChevronDown
+                className={`w-3.5 h-3.5 transition-transform duration-150 ${
+                  isExportMenuOpen ? "rotate-180" : ""
+                }`}
+              />
+              {hasCustomExportOptions && (
+                <span
+                  aria-hidden="true"
+                  className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full bg-amber-400"
+                />
+              )}
+            </button>
 
-          <button
-            onClick={handleExportNleTimeline}
-            disabled={!filePath || isExporting}
-            className="flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.08] text-xs text-zinc-200 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white disabled:opacity-40 transition cursor-pointer"
-            title="Export Non-Destructive NLE Timeline (.edl + .fcpxml) for DaVinci Resolve, Premiere Pro & Final Cut Pro"
-          >
-            <FileCode className="w-3.5 h-3.5 text-zinc-400" />
-            <span>NLE XML</span>
-          </button>
-
-          <button
-            onClick={() => handleExportAudioOnly("m4a")}
-            disabled={!filePath || isExporting}
-            className="flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.08] text-xs text-zinc-200 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white disabled:opacity-40 transition cursor-pointer"
-            title="Extract Lossless Audio Stream (.m4a / .aac)"
-          >
-            <Music className="w-3.5 h-3.5 text-zinc-400" />
-            <span>Audio</span>
-          </button>
-
-          <button
-            onClick={() => setIsInspectorOpen(true)}
-            disabled={!filePath}
-            className="p-1.5 rounded-md bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.08] text-zinc-300 hover:text-white focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white disabled:opacity-40 transition cursor-pointer"
-            title="Technical Media Inspector (Ctrl+I)"
-            aria-label="Inspect media details"
-          >
-            <Info className="w-3.5 h-3.5" />
-          </button>
-
-          {activeSegments.length > 1 && (
-            <>
-              <button
-                onClick={handleSeamlessMerge}
-                disabled={!filePath || isExporting}
-                className="flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-white/[0.08] hover:bg-white/[0.14] border border-white/20 text-xs text-white font-medium focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white disabled:opacity-40 transition cursor-pointer"
-                title="Remove all silent pauses and merge into a single seamless continuous video"
-              >
-                <Zap className="w-3.5 h-3.5" />
-                <span>Merge ({activeSegments.length})</span>
-              </button>
-
-              <button
-                onClick={handleBatchExport}
-                disabled={!filePath || isExporting}
-                className="flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.08] text-xs text-zinc-200 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white disabled:opacity-40 transition cursor-pointer"
-                title="Batch Export All Active Clips as Separate Files"
-              >
-                <Layers className="w-3.5 h-3.5 text-zinc-400" />
-                <span>Batch</span>
-              </button>
-            </>
-          )}
-
-          <button
-            onClick={handleExport}
-            disabled={!filePath || isExporting}
-            className="flex items-center gap-1.5 px-3.5 py-1 rounded-md bg-white hover:bg-zinc-200 text-black font-medium text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white disabled:opacity-40 transition shadow-sm cursor-pointer"
-            title="Export Active Selection (Enter)"
-          >
-            {isExporting ? (
-              <>
-                <Clock className="w-3.5 h-3.5 animate-spin" />
-                <span>Exporting...</span>
-              </>
-            ) : (
-              <>
-                <Download className="w-3.5 h-3.5" />
-                <span>Export Cut</span>
-              </>
-            )}
-          </button>
+            <ExportPopover
+              isOpen={isExportMenuOpen}
+              onClose={() => setIsExportMenuOpen(false)}
+              triggerRef={exportMenuTriggerRef}
+              disabled={!filePath}
+              isExporting={isExporting}
+              activeSegmentCount={activeSegments.length}
+              selectionDurationSec={selectionDurationSec}
+              containerFormat={containerFormat}
+              customOutputDir={customOutputDir}
+              onExportCut={handleExport}
+              onSeamlessMerge={handleSeamlessMerge}
+              onBatchExport={handleBatchExport}
+              onExportNleTimeline={handleExportNleTimeline}
+              onExportAudioOnly={handleExportAudioOnly}
+              onChangeContainerFormat={(fmt) => {
+                setContainerFormat(fmt);
+                setStatusMessage(
+                  fmt === "auto"
+                    ? "Container format: Original"
+                    : `Container format: .${fmt.toUpperCase()}`
+                );
+                setStatusTone("idle");
+              }}
+              onSelectOutputDir={handleSelectOutputDir}
+              onClearOutputDir={handleClearOutputDir}
+            />
+          </div>
         </div>
       </header>
 
-      {/* Main Studio Workspace */}
-      <main className="flex-1 flex flex-col p-3 gap-3 overflow-hidden min-h-0">
+      {/* Main Workspace */}
+      <main className="flex-1 flex flex-col overflow-hidden min-h-0">
         {!filePath ? (
-          <div className="flex-1 flex items-center justify-center p-4">
-            <DropZone onFileSelected={handleFileSelected} isLoading={isLoading} />
-          </div>
+          <DropZone onFileSelected={handleFileSelected} isLoading={isLoading} />
         ) : (
           <>
-            {/* Video Preview Monitor */}
-            <div className="flex-1 min-h-0 w-full flex items-center justify-center">
+            {/* Video Monitor */}
+            <div className="flex-1 min-h-0 w-full flex items-center justify-center bg-black">
               {videoUrl ? (
                 <VideoPlayer
                   src={videoUrl}
@@ -1257,22 +1490,24 @@ export const App: React.FC = () => {
                   skipSilencePreview={skipSilencePreview}
                   silenceIntervals={silenceIntervals}
                   onTimeUpdate={setCurrentTime}
-                  onTogglePlay={() => setIsPlaying(!isPlaying)}
+                  onTogglePlay={() => setIsPlaying((prev) => !prev)}
                   onEnded={() => setIsPlaying(false)}
                   onCyclePlaybackRate={handleCyclePlaybackRate}
                   onToggleSkipSilencePreview={handleToggleSkipSilencePreview}
                   onSnapshot={handleExportFrameSnapshot}
                 />
               ) : (
-                <div className="w-full h-full flex items-center justify-center bg-[#070709] rounded-xl border border-white/[0.06] font-mono text-xs text-zinc-500">
-                  NO VIDEO SIGNAL
+                <div className="w-full h-full flex items-center justify-center bg-black text-xs text-[#6e7485]">
+                  No video preview available
                 </div>
               )}
             </div>
 
-            {/* Unified Monochrome Timeline & Editing Dock */}
-            <div className="rounded-xl bg-[#111115] border border-white/[0.06] flex flex-col overflow-hidden shrink-0">
-              {/* Editing & Silence Detection Control Strip */}
+            {/* Editing Toolbar & 4-Track Timeline Dock */}
+            <section
+              aria-label="Timeline workspace"
+              className="bg-[#16171b] border-t border-white/[0.07] flex flex-col shrink-0"
+            >
               <Toolbar
                 inPoint={inPoint}
                 outPoint={outPoint}
@@ -1289,9 +1524,13 @@ export const App: React.FC = () => {
                 highlightCount={peakHighlights.length}
                 totalKeptSec={totalKeptSec}
                 savedSec={savedSec}
+                undoCount={undoStack.length}
+                redoCount={redoStack.length}
+                onUndo={handleUndo}
+                onRedo={handleRedo}
                 onAutoCalibrateNoiseFloor={handleAutoCalibrateNoiseFloor}
                 onSelectTrack={handleSelectTrack}
-                onToggleMagneticSnap={() => setIsMagneticSnapEnabled(!isMagneticSnapEnabled)}
+                onToggleMagneticSnap={() => setIsMagneticSnapEnabled((prev) => !prev)}
                 onNoiseDbChange={handleNoiseDbChange}
                 onMinSilenceDurationChange={handleMinSilenceDurationChange}
                 onZoomIn={() => setZoomLevel((z) => Math.min(16, z * 2))}
@@ -1317,7 +1556,6 @@ export const App: React.FC = () => {
                 onBuildHighlightReel={handleBuildHighlightReel}
               />
 
-              {/* High-Density 1200-Bin Monochrome Timeline Canvas */}
               <TimelineCanvas
                 duration={duration}
                 currentTime={currentTime}
@@ -1329,11 +1567,14 @@ export const App: React.FC = () => {
                 selectedClipIndex={selectedClipIndex}
                 peakHighlights={peakHighlights}
                 waveformPeaks={waveformPeaks}
+                noiseDb={noiseDb}
                 isMagneticSnapEnabled={isMagneticSnapEnabled}
                 zoomLevel={zoomLevel}
                 onSeek={(t) => setCurrentTime(t)}
                 onChangeInPoint={handleUpdateInPoint}
                 onChangeOutPoint={handleUpdateOutPoint}
+                onSelectSegment={handleSelectSegment}
+                onRemoveSegment={handleRemoveSegment}
                 onTrimDragStart={() => pushUndoSnapshot(activeSegments)}
                 onWheelZoom={(dir) =>
                   setZoomLevel((z) => (dir === "in" ? Math.min(16, z * 2) : Math.max(1, z / 2)))
@@ -1341,132 +1582,45 @@ export const App: React.FC = () => {
                 onDoubleClickTime={handleDoubleClickTimeline}
                 onDragStart={() => setIsPlaying(false)}
               />
-
-              {/* Active Clips Ribbon */}
-              {activeSegments.length > 0 && (
-                <div className="h-10 px-3.5 bg-[#111115] border-t border-white/[0.06] flex items-center justify-between gap-2 text-xs">
-                  <div className="flex items-center gap-1.5 overflow-x-auto custom-scrollbar">
-                    <span className="text-zinc-500 mr-1 flex items-center gap-1 shrink-0">
-                      <Layers className="w-3.5 h-3.5" />
-                      <span>Clips ({activeSegments.length})</span>
-                    </span>
-                    {activeSegments.map(([s, e], idx) => {
-                      const clipDur = Math.max(0, e - s);
-                      const isCurrent = selectedClipIndex === idx;
-                      return (
-                        <div
-                          key={idx}
-                          onClick={() => handleSelectSegment(idx, s, e)}
-                          title={`Select Clip #${idx + 1} (${s.toFixed(2)}s - ${e.toFixed(2)}s) for trimming`}
-                          className={`flex items-center gap-2 px-2.5 py-1 rounded-md border text-xs transition cursor-pointer shrink-0 ${
-                            isCurrent
-                              ? "bg-white text-black border-white font-medium"
-                              : "bg-white/[0.02] border-white/[0.08] text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.05]"
-                          }`}
-                        >
-                          <span>Clip #{idx + 1}</span>
-                          <span
-                            className={`font-mono text-[11px] tabular-nums ${
-                              isCurrent ? "text-zinc-700" : "text-zinc-500"
-                            }`}
-                          >
-                            {clipDur.toFixed(1)}s
-                          </span>
-                          <button
-                            onClick={(ev) => {
-                              ev.stopPropagation();
-                              handleRemoveSegment(idx);
-                            }}
-                            aria-label={`Remove clip #${idx + 1}`}
-                            title="Exclude clip from export (Ctrl+Z to Undo)"
-                            className={`transition cursor-pointer ${
-                              isCurrent
-                                ? "text-zinc-600 hover:text-black"
-                                : "text-zinc-500 hover:text-white"
-                            }`}
-                          >
-                            <X className="w-3 h-3" />
-                          </button>
-                        </div>
-                      );
-                    })}
-                  </div>
-
-                  {lastExportElapsedMs !== null && (
-                    <span className="font-mono text-[11px] text-white bg-white/[0.06] border border-white/[0.12] px-2 py-0.5 rounded shrink-0">
-                      Last Export: {lastExportElapsedMs.toFixed(1)}ms
-                    </span>
-                  )}
-                </div>
-              )}
-            </div>
+            </section>
           </>
         )}
       </main>
 
-      {/* Monochrome Status Footer */}
-      <footer className="h-6 px-4 bg-[#09090b] border-t border-white/[0.06] flex items-center justify-between font-mono text-[10px] text-zinc-500 shrink-0">
-        <div className="truncate text-zinc-400">
-          <span>&gt; {statusMessage}</span>
+      {/* Minimal 26px Status Bar */}
+      <footer className="h-[26px] px-3.5 bg-[#131418] border-t border-white/[0.07] flex items-center justify-between gap-3 text-[11px] text-[#6e7485] shrink-0">
+        <div className="flex items-center gap-2 min-w-0">
+          <span
+            aria-hidden="true"
+            className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+              statusTone === "busy"
+                ? "bg-amber-400 animate-pulse"
+                : statusTone === "error"
+                ? "bg-red-400"
+                : "bg-[#4b5060]"
+            }`}
+          />
+          <span className="truncate text-[#a1a6b4]">{statusMessage}</span>
         </div>
 
-        <div className="flex items-center gap-2.5 text-zinc-500 shrink-0">
-          <span>
-            <kbd className="px-1 py-0.2 rounded bg-white/[0.05] border border-white/[0.08] text-zinc-300">
-              SPACE
-            </kbd>{" "}
-            Play
-          </span>
-          <span>
-            <kbd className="px-1 py-0.2 rounded bg-white/[0.05] border border-white/[0.08] text-zinc-300">
-              J/K/L
-            </kbd>{" "}
-            Shuttle
-          </span>
-          <span>
-            <kbd className="px-1 py-0.2 rounded bg-white/[0.05] border border-white/[0.08] text-zinc-300">
-              S
-            </kbd>{" "}
-            Skip Silence
-          </span>
-          <span>
-            <kbd className="px-1 py-0.2 rounded bg-white/[0.05] border border-white/[0.08] text-zinc-300">
-              X
-            </kbd>{" "}
-            Split
-          </span>
-          <span>
-            <kbd className="px-1 py-0.2 rounded bg-white/[0.05] border border-white/[0.08] text-zinc-300">
-              P
-            </kbd>{" "}
-            Snapshot
-          </span>
-          <span>
-            <kbd className="px-1 py-0.2 rounded bg-white/[0.05] border border-white/[0.08] text-zinc-300">
-              CTRL+Z/Y
-            </kbd>{" "}
-            Undo/Redo
-          </span>
-          <span>
-            <kbd className="px-1 py-0.2 rounded bg-white/[0.05] border border-white/[0.08] text-zinc-300">
-              CTRL+O
-            </kbd>{" "}
-            Open
-          </span>
-          <span>
-            <kbd className="px-1 py-0.2 rounded bg-white/[0.05] border border-white/[0.08] text-zinc-300">
-              CTRL+I
-            </kbd>{" "}
-            Info
-          </span>
-          <span>
-            <kbd className="px-1 py-0.2 rounded bg-white/[0.05] border border-white/[0.08] text-zinc-300">
-              ENTER
-            </kbd>{" "}
-            Export
-          </span>
+        <div className="flex items-center gap-2.5 shrink-0">
+          {filePath && (
+            <span className="font-mono text-[10px] text-[#6e7485] tabular-nums">
+              {activeSegments.length} {activeSegments.length === 1 ? "clip" : "clips"}
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={() => setIsShortcutsOpen(true)}
+            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] text-[#a1a6b4] hover:text-[#eceef2] hover:bg-white/[0.06] active:scale-[0.97] transition-[transform,color,background-color] duration-150 cursor-pointer"
+          >
+            <HelpCircle className="w-3 h-3" />
+            <span>Shortcuts</span>
+          </button>
         </div>
       </footer>
+
+      <ToastContainer toasts={toasts} onDismiss={dismissToast} />
 
       <MediaInspectorModal
         isOpen={isInspectorOpen}
@@ -1474,8 +1628,15 @@ export const App: React.FC = () => {
         inspection={inspectionData}
         volumeProfile={volumeProfile}
         duration={duration}
+        silenceCount={silenceIntervals.length}
+        activeClipCount={activeSegments.length}
         totalKeptSec={totalKeptSec}
         savedSec={savedSec}
+      />
+
+      <ShortcutsModal
+        isOpen={isShortcutsOpen}
+        onClose={() => setIsShortcutsOpen(false)}
       />
     </div>
   );

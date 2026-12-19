@@ -4,25 +4,20 @@ export default {
   theme: {
     extend: {
       colors: {
-        dark: {
-          950: "#0b0c10",
-          900: "#12151e",
-          850: "#171b26",
-          800: "#1f2433",
-          700: "#2d3449",
+        surface: {
+          0: "#0f1012",
+          1: "#16171b",
+          2: "#1e2026",
+          3: "#262932",
         },
-        zinc: {
-          650: "#494950",
-          750: "#333338",
-          850: "#1f1f23",
+        ink: {
+          primary: "#eceef2",
+          secondary: "#a1a6b4",
+          muted: "#6e7485",
         },
-        cyan: {
-          400: "#00f2fe",
-          500: "#00d5df",
-        },
-        danger: {
-          500: "#ff0844",
-        },
+      },
+      transitionTimingFunction: {
+        snappy: "cubic-bezier(0.23, 1, 0.32, 1)",
       },
     },
   },

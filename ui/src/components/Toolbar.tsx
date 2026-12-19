@@ -8,7 +8,9 @@ import {
   Sparkles,
   Activity,
   Flame,
-  Sliders,
+  Undo2,
+  Redo2,
+  SlidersHorizontal,
 } from "lucide-react";
 import { AudioStreamInfo } from "../types";
 
@@ -28,6 +30,10 @@ interface ToolbarProps {
   highlightCount: number;
   totalKeptSec: number;
   savedSec: number;
+  undoCount: number;
+  redoCount: number;
+  onUndo: () => void;
+  onRedo: () => void;
   onAutoCalibrateNoiseFloor: () => void;
   onSelectTrack: (trackIndex: number) => void;
   onToggleMagneticSnap: () => void;
@@ -59,6 +65,10 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   highlightCount,
   totalKeptSec,
   savedSec,
+  undoCount,
+  redoCount,
+  onUndo,
+  onRedo,
   onAutoCalibrateNoiseFloor,
   onSelectTrack,
   onToggleMagneticSnap,
@@ -77,7 +87,6 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   const selectionDuration =
     inPoint !== null && outPoint !== null ? Math.max(0, outPoint - inPoint) : null;
 
-  // Calculate millisecond drift relative to nearest keyframe for In-point
   let nearestKf: number | null = null;
   let driftMs: number | null = null;
   let isKeyframeAligned = false;
@@ -100,73 +109,103 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   const formatSec = (s: number | null) => (s !== null ? `${s.toFixed(2)}s` : "--");
 
   return (
-    <div className="min-h-10 px-3.5 py-1.5 bg-[#111115] border-b border-white/[0.06] flex flex-wrap items-center justify-between gap-2 text-xs select-none">
-      {/* Left: Split, Snap, In/Out Trim Markers & I-Frame Alignment */}
-      <div className="flex items-center gap-1.5">
+    <div className="min-h-9 px-2 py-1 bg-[#16171b] border-b border-white/[0.07] flex flex-wrap items-center justify-between gap-x-1.5 gap-y-1.5 text-xs select-none">
+      {/* Left Group: History, Split, Snap, In/Out & I-Frame Alignment */}
+      <div className="flex items-center gap-1">
         <button
+          type="button"
+          onClick={onUndo}
+          disabled={undoCount === 0}
+          aria-label="Undo"
+          title={`Undo (Ctrl+Z)${undoCount > 0 ? ` · ${undoCount}` : ""}`}
+          className="p-1 rounded-md text-[#a1a6b4] hover:text-[#eceef2] hover:bg-[#262932] disabled:opacity-30 active:scale-[0.95] transition-[transform,color,background-color] duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-400/70 cursor-pointer disabled:cursor-default"
+        >
+          <Undo2 className="w-3.5 h-3.5" />
+        </button>
+        <button
+          type="button"
+          onClick={onRedo}
+          disabled={redoCount === 0}
+          aria-label="Redo"
+          title={`Redo (Ctrl+Y)${redoCount > 0 ? ` · ${redoCount}` : ""}`}
+          className="p-1 rounded-md text-[#a1a6b4] hover:text-[#eceef2] hover:bg-[#262932] disabled:opacity-30 active:scale-[0.95] transition-[transform,color,background-color] duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-400/70 cursor-pointer disabled:cursor-default"
+        >
+          <Redo2 className="w-3.5 h-3.5" />
+        </button>
+
+        <div className="h-3.5 w-px bg-white/[0.08]" />
+
+        <button
+          type="button"
           onClick={onSliceAtPlayhead}
-          className="flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.08] text-zinc-200 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white transition cursor-pointer"
+          className="inline-flex items-center gap-1 px-1.5 py-1 rounded-md text-[#d8dce6] hover:text-white hover:bg-[#262932] active:scale-[0.97] transition-[transform,color,background-color] duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-400/70 cursor-pointer"
           title="Split active clip at playhead (X)"
         >
-          <Scissors className="w-3.5 h-3.5 text-zinc-400" />
+          <Scissors className="w-3.5 h-3.5 text-[#a1a6b4]" />
           <span>Split</span>
         </button>
 
         <button
+          type="button"
           onClick={onToggleMagneticSnap}
           aria-pressed={isMagneticSnapEnabled}
-          className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md border focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white transition cursor-pointer ${
+          className={`inline-flex items-center gap-1 px-1.5 py-1 rounded-md border active:scale-[0.97] transition-[transform,background-color,border-color,color] duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-sky-400/70 cursor-pointer ${
             isMagneticSnapEnabled
-              ? "bg-white text-black border-white font-medium"
-              : "bg-white/[0.03] border-white/[0.08] text-zinc-400 hover:text-zinc-200"
+              ? "bg-sky-500/15 border-sky-400/35 text-sky-300 font-medium"
+              : "bg-transparent border-transparent text-[#a1a6b4] hover:text-[#eceef2] hover:bg-[#262932]"
           }`}
-          title="Toggle Keyframe Magnetic Snap"
+          title="Snap scrubbing and trim handles to I-frames"
         >
           <Magnet className="w-3.5 h-3.5" />
           <span>Snap</span>
         </button>
 
-        <div className="h-3.5 w-px bg-white/[0.08] mx-0.5" />
+        <div className="h-3.5 w-px bg-white/[0.08]" />
 
         <button
+          type="button"
           onClick={onMarkIn}
-          className="px-2 py-1 rounded-md bg-white/[0.04] hover:bg-white/[0.08] text-zinc-200 border border-white/[0.08] font-mono text-[11px] tabular-nums focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white transition cursor-pointer"
-          title="Set In-Point at Playhead (I)"
+          className="inline-flex items-center gap-1 px-1.5 py-1 rounded-md bg-[#1e2026] hover:bg-[#262932] border border-white/[0.07] font-mono text-[11px] tabular-nums active:scale-[0.97] transition-[transform,background-color] duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-400/70 cursor-pointer"
+          title="Set In point at playhead (I)"
         >
-          IN {formatSec(inPoint)}
+          <span className="text-amber-400 font-semibold">IN</span>
+          <span className="text-[#eceef2]">{formatSec(inPoint)}</span>
         </button>
+
         <button
+          type="button"
           onClick={onMarkOut}
-          className="px-2 py-1 rounded-md bg-white/[0.04] hover:bg-white/[0.08] text-zinc-200 border border-white/[0.08] font-mono text-[11px] tabular-nums focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white transition cursor-pointer"
-          title="Set Out-Point at Playhead (O)"
+          className="inline-flex items-center gap-1 px-1.5 py-1 rounded-md bg-[#1e2026] hover:bg-[#262932] border border-white/[0.07] font-mono text-[11px] tabular-nums active:scale-[0.97] transition-[transform,background-color] duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-400/70 cursor-pointer"
+          title="Set Out point at playhead (O)"
         >
-          OUT {formatSec(outPoint)}
+          <span className="text-amber-400 font-semibold">OUT</span>
+          <span className="text-[#eceef2]">{formatSec(outPoint)}</span>
         </button>
 
         {selectionDuration !== null && (
-          <span className="text-[11px] text-zinc-400 font-mono tabular-nums px-1">
-            [{selectionDuration.toFixed(2)}s]
+          <span className="text-[11px] text-[#6e7485] font-mono tabular-nums">
+            {selectionDuration.toFixed(2)}s
           </span>
         )}
 
-        {/* I-Frame Alignment Status Badge with exact millisecond drift */}
         {inPoint !== null && keyframes.length > 0 && driftMs !== null && (
           <button
+            type="button"
             onClick={onSnapInToKeyframe}
-            className={`flex items-center gap-1.5 px-2 py-1 rounded-md font-mono text-[10px] border focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white transition cursor-pointer ${
+            className={`inline-flex items-center gap-1 px-1.5 py-1 rounded-md font-mono text-[10px] border active:scale-[0.97] transition-[transform,background-color,border-color,color] duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-400/70 cursor-pointer ${
               isKeyframeAligned
-                ? "bg-white/[0.08] border-white/25 text-white"
-                : "bg-white/[0.03] border-white/[0.08] text-zinc-400 hover:text-white hover:border-white/20"
+                ? "bg-emerald-500/10 border-emerald-500/25 text-emerald-300"
+                : "bg-amber-500/10 border-amber-500/30 text-amber-300 hover:bg-amber-500/15"
             }`}
             title={
               isKeyframeAligned
-                ? "In-point is accurately aligned to physical GOP I-frame (zero demux offset)"
-                : `Drift from GOP boundary: ${driftMs > 0 ? "+" : ""}${driftMs.toFixed(0)}ms. Click to snap to nearest I-frame`
+                ? "In point is aligned to a keyframe"
+                : `Offset from nearest I-frame: ${driftMs > 0 ? "+" : ""}${driftMs.toFixed(0)}ms. Click to snap`
             }
           >
             <span
               className={`w-1.5 h-1.5 rounded-full ${
-                isKeyframeAligned ? "bg-white" : "bg-zinc-500"
+                isKeyframeAligned ? "bg-emerald-400" : "bg-amber-400"
               }`}
             />
             <span>
@@ -178,33 +217,29 @@ export const Toolbar: React.FC<ToolbarProps> = ({
         )}
       </div>
 
-      {/* Center: Audio Track, Silence Threshold, Auto-Detect & Highlight Reel */}
-      <div className="flex items-center gap-2">
+      {/* Center Group: Audio Track, Silence Controls & Highlights */}
+      <div className="flex items-center gap-1.5 flex-wrap">
         {audioTracks.length > 1 && (
-          <div className="flex items-center gap-1 bg-white/[0.04] px-2 py-1 rounded-md border border-white/[0.08] text-[11px] text-zinc-300">
-            <Disc className="w-3 h-3 text-zinc-400" />
+          <div className="inline-flex items-center gap-1 bg-[#1e2026] px-1.5 py-1 rounded-md border border-white/[0.07] text-[11px] text-[#d8dce6]">
+            <Disc className="w-3 h-3 text-[#6e7485] shrink-0" />
             <select
-              aria-label="Select audio track"
-              title="Select Audio Track"
+              aria-label="Audio track"
+              title="Select audio track"
               value={selectedTrackIndex}
               onChange={(e) => onSelectTrack(Number(e.target.value))}
-              className="bg-transparent text-zinc-200 text-[11px] focus:outline-none focus-visible:ring-1 focus-visible:ring-white rounded cursor-pointer"
+              className="bg-transparent text-[#eceef2] text-[11px] focus:outline-none cursor-pointer max-w-[84px]"
             >
               {audioTracks.map((t) => (
-                <option key={t.track_index} value={t.track_index} className="bg-zinc-900">
-                  {t.title ? `${t.title}` : `Track A${t.track_index + 1}`}
+                <option key={t.track_index} value={t.track_index} className="bg-[#1e2026]">
+                  {t.title ? t.title : `Track A${t.track_index + 1}`}
                 </option>
               ))}
             </select>
           </div>
         )}
 
-        {/* Silence Threshold Slider */}
-        <div className="flex items-center gap-2 text-xs text-zinc-400">
-          <Sliders className="w-3.5 h-3.5 text-zinc-400" />
-          <label htmlFor="silence-threshold" className="text-zinc-400 cursor-pointer">
-            Threshold
-          </label>
+        <div className="inline-flex items-center gap-1">
+          <SlidersHorizontal className="w-3.5 h-3.5 text-[#6e7485]" />
           <input
             id="silence-threshold"
             type="range"
@@ -213,65 +248,70 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             step="1"
             value={noiseDb}
             onChange={(e) => onNoiseDbChange(Number(e.target.value))}
-            aria-label="Silence threshold"
-            title={`Silence Threshold: ${noiseDb}dB`}
-            className="w-20 h-1 bg-zinc-800 rounded-lg appearance-none cursor-pointer accent-white focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white"
+            aria-label="Silence threshold in dB"
+            title={`Silence threshold: ${noiseDb} dB`}
+            className="nle-slider w-14"
           />
-          <span className="font-mono text-[11px] text-zinc-200 w-11 text-right tabular-nums">
-            {noiseDb} dB
+          <span className="font-mono text-[11px] text-[#d8dce6] w-9 text-right tabular-nums">
+            {noiseDb}dB
           </span>
 
-          {/* Minimum Silence Duration Selector */}
           <select
             aria-label="Minimum silence duration"
             value={minSilenceDuration}
             onChange={(e) => onMinSilenceDurationChange(Number(e.target.value))}
-            className="bg-white/[0.04] hover:bg-white/[0.08] text-zinc-200 border border-white/[0.08] rounded-md px-2 py-1 text-xs font-mono focus:outline-none focus-visible:ring-1 focus-visible:ring-white cursor-pointer"
-            title="Minimum Pause Duration to Treat as Silence"
+            className="bg-[#1e2026] hover:bg-[#262932] text-[#d8dce6] border border-white/[0.07] rounded-md px-1 py-1 text-[11px] font-mono focus:outline-none focus-visible:ring-1 focus-visible:ring-amber-400/70 transition-colors duration-150 cursor-pointer"
+            title="Minimum pause duration to treat as silence"
           >
-            <option value={0.3} className="bg-zinc-900">Min 0.3s</option>
-            <option value={0.5} className="bg-zinc-900">Min 0.5s</option>
-            <option value={0.8} className="bg-zinc-900">Min 0.8s</option>
-            <option value={1.2} className="bg-zinc-900">Min 1.2s</option>
+            <option value={0.3} className="bg-[#1e2026]">0.3s</option>
+            <option value={0.5} className="bg-[#1e2026]">0.5s</option>
+            <option value={0.8} className="bg-[#1e2026]">0.8s</option>
+            <option value={1.2} className="bg-[#1e2026]">1.2s</option>
           </select>
 
-          {/* Auto Calibration Button */}
           <button
+            type="button"
             onClick={onAutoCalibrateNoiseFloor}
             disabled={isCalibrating}
-            className="flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-white/[0.04] hover:bg-white/[0.08] text-zinc-200 border border-white/[0.08] text-xs focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white cursor-pointer disabled:opacity-40 transition"
-            title="Analyze background noise floor via volumedetect and calculate optimal threshold"
+            className="inline-flex items-center gap-1 px-1.5 py-1 rounded-md bg-[#1e2026] hover:bg-[#262932] text-[#d8dce6] border border-white/[0.07] text-[11px] disabled:opacity-40 active:scale-[0.97] transition-[transform,background-color] duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-400/70 cursor-pointer"
+            title="Measure track loudness and suggest silence threshold"
           >
-            <Activity className={`w-3 h-3 ${isCalibrating ? "animate-spin text-white" : "text-zinc-400"}`} />
-            <span>{isCalibrating ? "Calibrating..." : "Auto Detect"}</span>
+            <Activity
+              className={`w-3 h-3 ${isCalibrating ? "animate-spin text-amber-400" : "text-[#a1a6b4]"}`}
+            />
+            <span>{isCalibrating ? "Auto..." : "Auto"}</span>
           </button>
 
-          {/* Purge / Restore Speech Segments */}
           <button
+            type="button"
             onClick={onStripSilence}
-            className="flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-white/[0.04] hover:bg-white/[0.08] text-zinc-200 border border-white/[0.08] text-xs focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white cursor-pointer transition"
-            title="Recompute and restore all non-silent speech clips from current silence intervals"
+            className="inline-flex items-center gap-1 px-1.5 py-1 rounded-md bg-[#1e2026] hover:bg-[#262932] text-[#eceef2] border border-white/[0.07] text-[11px] active:scale-[0.97] transition-[transform,background-color] duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-400/70 cursor-pointer"
+            title="Rebuild active clips from detected silence intervals"
           >
-            <Scissors className="w-3 h-3 text-zinc-400" />
-            <span>Strip Silence ({silenceCount})</span>
+            <Scissors className="w-3 h-3 text-red-400/90" />
+            <span>Strip</span>
+            <span className="font-mono text-[10px] text-[#a1a6b4] tabular-nums">
+              {silenceCount}
+            </span>
           </button>
         </div>
 
-        {/* Multimodal Peak Highlights & Highlight Reel Builder */}
         {highlightCount > 0 && (
-          <div className="flex items-center gap-1">
+          <div className="inline-flex items-center gap-1 pl-1 border-l border-white/[0.08]">
             <button
+              type="button"
               onClick={onNextHighlight}
-              className="flex items-center gap-1 px-2 py-1 rounded-md bg-white/[0.04] hover:bg-white/[0.08] text-zinc-200 border border-white/[0.08] text-xs focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white cursor-pointer transition"
-              title="Jump to Next Peak Highlight (H)"
+              className="inline-flex items-center gap-1 px-1.5 py-1 rounded-md hover:bg-[#262932] text-[#d8dce6] text-[11px] active:scale-[0.97] transition-[transform,background-color] duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-400/70 cursor-pointer"
+              title="Jump to next highlight peak (H)"
             >
-              <Sparkles className="w-3 h-3 text-zinc-300" />
-              <span>Peak ({highlightCount})</span>
+              <Sparkles className="w-3 h-3 text-orange-400" />
+              <span className="font-mono tabular-nums">{highlightCount}</span>
             </button>
             <button
+              type="button"
               onClick={onBuildHighlightReel}
-              className="flex items-center gap-1 px-2 py-1 rounded-md bg-white text-black hover:bg-zinc-200 font-medium text-xs focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white cursor-pointer transition"
-              title="Convert all detected multimodal peaks into active highlight clips (-2.5s to +4.5s around each peak) for instant Highlight Reel export (Ctrl+Z to Undo)"
+              className="inline-flex items-center gap-1 px-1.5 py-1 rounded-md bg-orange-500/15 hover:bg-orange-500/25 border border-orange-400/30 text-orange-300 font-medium text-[11px] active:scale-[0.97] transition-[transform,background-color] duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-orange-400/70 cursor-pointer"
+              title="Create highlight clips around detected peaks (Ctrl+Z to undo)"
             >
               <Flame className="w-3 h-3" />
               <span>Reel</span>
@@ -280,19 +320,19 @@ export const Toolbar: React.FC<ToolbarProps> = ({
         )}
       </div>
 
-      {/* Right: Compression Summary & Timeline Zoom */}
-      <div className="flex items-center gap-3">
-        <div className="flex items-center gap-2 text-xs">
-          <span className="text-zinc-400">
+      {/* Right Group: Duration Summary & Timeline Zoom */}
+      <div className="flex items-center gap-1.5">
+        <div className="flex items-center gap-1.5 text-[11px]">
+          <span className="text-[#6e7485]">
             Kept{" "}
-            <strong className="text-zinc-200 font-medium font-mono tabular-nums">
+            <strong className="text-[#d8dce6] font-medium font-mono tabular-nums">
               {totalKeptSec.toFixed(1)}s
             </strong>
           </span>
-          <span className="text-zinc-600">·</span>
-          <span className="text-zinc-400">
+          <span className="text-white/[0.15]">·</span>
+          <span className="text-[#6e7485]">
             Saved{" "}
-            <strong className="text-white font-medium font-mono tabular-nums">
+            <strong className="text-emerald-400 font-medium font-mono tabular-nums">
               {savedSec.toFixed(1)}s
             </strong>
           </span>
@@ -300,25 +340,27 @@ export const Toolbar: React.FC<ToolbarProps> = ({
 
         <div className="h-3.5 w-px bg-white/[0.08]" />
 
-        <div className="flex items-center gap-1">
+        <div className="flex items-center gap-0.5">
           <button
+            type="button"
             onClick={onZoomOut}
             disabled={zoomLevel <= 1}
-            aria-label="Zoom out timeline (-)"
-            className="p-1 rounded text-zinc-400 hover:text-zinc-200 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white disabled:opacity-30 cursor-pointer"
-            title="Zoom Out (- or Mouse Wheel)"
+            aria-label="Zoom out timeline"
+            className="p-1 rounded-md text-[#a1a6b4] hover:text-[#eceef2] hover:bg-[#262932] disabled:opacity-30 active:scale-[0.95] transition-[transform,color,background-color] duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-400/70 cursor-pointer disabled:cursor-default"
+            title="Zoom out (-)"
           >
             <ZoomOut className="w-3.5 h-3.5" />
           </button>
-          <span className="font-mono text-[11px] text-zinc-300 w-8 text-center tabular-nums">
+          <span className="font-mono text-[11px] text-[#a1a6b4] w-7 text-center tabular-nums">
             {zoomLevel}x
           </span>
           <button
+            type="button"
             onClick={onZoomIn}
             disabled={zoomLevel >= 16}
-            aria-label="Zoom in timeline (+)"
-            className="p-1 rounded text-zinc-400 hover:text-zinc-200 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white disabled:opacity-30 cursor-pointer"
-            title="Zoom In (+ or Mouse Wheel)"
+            aria-label="Zoom in timeline"
+            className="p-1 rounded-md text-[#a1a6b4] hover:text-[#eceef2] hover:bg-[#262932] disabled:opacity-30 active:scale-[0.95] transition-[transform,color,background-color] duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-400/70 cursor-pointer disabled:cursor-default"
+            title="Zoom in (+)"
           >
             <ZoomIn className="w-3.5 h-3.5" />
           </button>

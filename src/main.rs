@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 use snipflow::{
     detect_silence, export_cmx3600_edl, export_fcpxml, get_duration, get_keyframes,
-    invert_silence_with_padding, lossless_cut_with_mode, probe_audio_volume,
+    invert_silence_with_padding_and_filter, lossless_cut_with_mode, probe_audio_volume,
     seamless_merge_with_mode, CutMode,
 };
 
@@ -24,60 +24,58 @@ fn is_supported_video_file(path: &Path) -> bool {
 }
 
 fn print_cli_help() {
-    println!("SnipFlow v0.7.3 - Zero-Reencode Video Clipper & Silence Stripper");
+    println!("SnipFlow v{} - Video clipper and silence remover", env!("CARGO_PKG_VERSION"));
     println!();
     println!("USAGE:");
-    println!("  snipflow                                      Launch desktop studio GUI");
-    println!("  snipflow --cli <input> [output]               Single-file silence strip & cut");
-    println!("  snipflow --batch <dir_or_files...> [options]  Headless batch silence stripping");
-    println!("  snipflow --snapshot <input> <sec> [output]    Extract high-fidelity frame snapshot");
-    println!("  snipflow --audio <input> [output.m4a/mp3]     Extract audio stream losslessly");
+    println!("  snipflow                                      Launch desktop GUI");
+    println!("  snipflow --cli <input> [output]               Trim silences from a single file");
+    println!("  snipflow --batch <dir_or_files...> [options]  Batch trim silences");
+    println!("  snipflow --snapshot <input> <sec> [output]    Extract frame snapshot");
+    println!("  snipflow --audio <input> [output.m4a/mp3]     Extract audio stream");
     println!();
     println!("BATCH OPTIONS:");
-    println!("  --out-dir <dir>       Output directory for cleaned videos");
-    println!("  --db <float>          Silence threshold in dB (default: auto-calibrated via volumedetect)");
+    println!("  --out-dir <dir>       Output directory for exported videos");
+    println!("  --db <float>          Silence threshold in dB (default: auto via volumedetect)");
     println!("  --min-silence <sec>   Minimum silence duration in seconds (default: 0.5)");
-    println!("  --mode <mode>         Cut engine: copy | smart | exact (default: smart)");
-    println!("  --nle                 Also export CMX 3600 (.edl) & Final Cut (.fcpxml) timelines");
+    println!("  --mode <mode>         Cut mode: copy | smart | exact (default: smart)");
+    println!("  --nle                 Also export .edl and .fcpxml timelines");
 }
 
 fn run_cli_mode(video_path: PathBuf, output_path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
-    println!("--------------------------------------------------");
-    println!("  SnipFlow Core Engine - Media Triage Pipeline    ");
-    println!("--------------------------------------------------");
-    println!("[*] Source Asset: {}", video_path.display());
+    println!("Input: {}", video_path.display());
 
     let duration = get_duration(&video_path)?;
-    println!("[OK] Stream Duration: {:.3}s ({:.2} min)", duration, duration / 60.0);
+    println!("Duration: {:.3}s ({:.2} min)", duration, duration / 60.0);
 
     let t0 = Instant::now();
     let keyframes = get_keyframes(&video_path)?;
     println!(
-        "[OK] Extracted {} keyframes in {:.2}ms",
+        "Keyframes: {} ({:.2}ms)",
         keyframes.len(),
         t0.elapsed().as_secs_f64() * 1000.0
     );
 
     let profile = probe_audio_volume(&video_path, None)?;
     println!(
-        "[OK] Audio Profile: mean {:.1}dB, max {:.1}dB -> calibrated threshold {:.1}dB",
+        "Audio profile: mean {:.1}dB, max {:.1}dB -> threshold {:.1}dB",
         profile.mean_volume_db, profile.max_volume_db, profile.recommended_silence_db
     );
 
     let t1 = Instant::now();
     let silence_intervals = detect_silence(&video_path, profile.recommended_silence_db, 0.5)?;
     println!(
-        "[OK] Found {} silent regions in {:.2}ms",
+        "Silences: {} ({:.2}ms)",
         silence_intervals.len(),
         t1.elapsed().as_secs_f64() * 1000.0
     );
 
-    let active_segments = invert_silence_with_padding(&silence_intervals, duration, 0.06);
+    let active_segments =
+        invert_silence_with_padding_and_filter(&silence_intervals, duration, 0.06, 0.2);
     let t2 = Instant::now();
 
     if active_segments.len() > 1 {
         println!(
-            "[*] Seamless merging {} active speech segments -> {}",
+            "Merging {} segments -> {}",
             active_segments.len(),
             output_path.display()
         );
@@ -88,7 +86,7 @@ fn run_cli_mode(video_path: PathBuf, output_path: PathBuf) -> Result<(), Box<dyn
             .copied()
             .unwrap_or((0.0, duration));
         println!(
-            "[*] Exporting segment [{:.3}s -> {:.3}s] -> {}",
+            "Exporting [{:.3}s -> {:.3}s] -> {}",
             cut_start,
             cut_end,
             output_path.display()
@@ -96,11 +94,7 @@ fn run_cli_mode(video_path: PathBuf, output_path: PathBuf) -> Result<(), Box<dyn
         lossless_cut_with_mode(&video_path, cut_start, cut_end, &output_path, CutMode::SmartCopy)?;
     }
 
-    println!(
-        "[OK] Export completed in {:.2}ms",
-        t2.elapsed().as_secs_f64() * 1000.0
-    );
-    println!("--------------------------------------------------");
+    println!("Done in {:.2}ms", t2.elapsed().as_secs_f64() * 1000.0);
 
     Ok(())
 }
@@ -168,12 +162,7 @@ fn run_batch_mode(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         return Err("No valid video files found for --batch processing.".into());
     }
 
-    println!("--------------------------------------------------");
-    println!(
-        "  SnipFlow Headless Batch Pipeline ({} files)",
-        input_targets.len()
-    );
-    println!("--------------------------------------------------");
+    println!("Batch processing {} files", input_targets.len());
 
     let batch_start = Instant::now();
     let mut processed_count = 0usize;
@@ -205,7 +194,7 @@ fn run_batch_mode(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         let active = if silences.is_empty() {
             vec![(0.0, duration)]
         } else {
-            invert_silence_with_padding(&silences, duration, 0.06)
+            invert_silence_with_padding_and_filter(&silences, duration, 0.06, 0.2)
         };
 
         let stem = video_path.file_stem().unwrap_or_default().to_string_lossy();
@@ -251,9 +240,8 @@ fn run_batch_mode(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    println!("--------------------------------------------------");
     println!(
-        "[OK] Batch finished: {}/{} files exported in {:.2}s",
+        "Batch finished: {}/{} exported in {:.2}s",
         processed_count,
         input_targets.len(),
         batch_start.elapsed().as_secs_f64()
@@ -295,7 +283,7 @@ fn main() {
                     eprintln!("[!] Snapshot extraction failed: {e}");
                     std::process::exit(1);
                 }
-                println!("[OK] Extracted snapshot at {:.2}s -> {}", sec, output_path.display());
+                println!("Saved snapshot at {:.2}s -> {}", sec, output_path.display());
                 return;
             }
             "--audio" => {
@@ -315,7 +303,7 @@ fn main() {
                     eprintln!("[!] Audio extraction failed: {e}");
                     std::process::exit(1);
                 }
-                println!("[OK] Audio stream extracted -> {}", output_path.display());
+                println!("Saved audio -> {}", output_path.display());
                 return;
             }
             "--batch" => {
@@ -359,7 +347,7 @@ fn main() {
         }
     }
 
-    // Default: Launch Tauri v2 desktop application
+    // Launch Tauri desktop application
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             commands::media::check_environment_cmd,

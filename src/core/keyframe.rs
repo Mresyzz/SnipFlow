@@ -55,8 +55,7 @@ pub fn check_keyframe_alignment(keyframes: &[f64], target_sec: f64) -> Option<Ke
 
 /// Extracts all I-frame (keyframe) presentation timestamps (PTS) in seconds.
 ///
-/// Executes an ultra-fast demux scan with `-skip_frame nokey`, bypassing non-keyframe
-/// decoding entirely to scan hours of 4K footage in milliseconds.
+/// Uses `-skip_frame nokey` so ffprobe only inspects keyframes without full decoding.
 pub fn get_keyframes(video_path: &Path) -> Result<Vec<f64>> {
     if !video_path.exists() {
         return Err(SnipFlowError::FileNotFound(video_path.to_path_buf()));
@@ -65,7 +64,7 @@ pub fn get_keyframes(video_path: &Path) -> Result<Vec<f64>> {
     let ffprobe_path = find_binary("ffprobe")?;
     let mut cmd = Command::new(ffprobe_path);
 
-    // Fast packet PTS extraction for keyframes only
+    // Read PTS timestamps for keyframes only
     cmd.args([
         "-v", "error",
         "-select_streams", "v:0",

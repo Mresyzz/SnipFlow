@@ -1,0 +1,254 @@
+import React, { useEffect, useRef, useState } from "react";
+import {
+  Scissors,
+  Layers,
+  Zap,
+  FileCode,
+  Music,
+  FolderOpen,
+  RotateCcw,
+} from "lucide-react";
+import { ContainerFormat } from "../types";
+
+interface ExportPopoverProps {
+  isOpen: boolean;
+  onClose: () => void;
+  triggerRef: React.RefObject<HTMLButtonElement | null>;
+  disabled: boolean;
+  isExporting: boolean;
+  activeSegmentCount: number;
+  selectionDurationSec: number | null;
+  containerFormat: ContainerFormat;
+  customOutputDir: string | null;
+  onExportCut: () => void;
+  onSeamlessMerge: () => void;
+  onBatchExport: () => void;
+  onExportNleTimeline: () => void;
+  onExportAudioOnly: (format?: string) => void;
+  onChangeContainerFormat: (format: ContainerFormat) => void;
+  onSelectOutputDir: () => void;
+  onClearOutputDir: () => void;
+}
+
+const CONTAINER_OPTIONS: { value: ContainerFormat; label: string }[] = [
+  { value: "auto", label: "Original" },
+  { value: "mp4", label: "MP4" },
+  { value: "mkv", label: "MKV" },
+  { value: "mov", label: "MOV" },
+];
+
+export const ExportPopover: React.FC<ExportPopoverProps> = ({
+  isOpen,
+  onClose,
+  triggerRef,
+  disabled,
+  isExporting,
+  activeSegmentCount,
+  selectionDurationSec,
+  containerFormat,
+  customOutputDir,
+  onExportCut,
+  onSeamlessMerge,
+  onBatchExport,
+  onExportNleTimeline,
+  onExportAudioOnly,
+  onChangeContainerFormat,
+  onSelectOutputDir,
+  onClearOutputDir,
+}) => {
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  const [mounted, setMounted] = useState(false);
+
+  useEffect(() => {
+    if (!isOpen) {
+      setMounted(false);
+      return;
+    }
+
+    const raf = requestAnimationFrame(() => setMounted(true));
+
+    const handlePointerDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (
+        panelRef.current &&
+        !panelRef.current.contains(target) &&
+        (!triggerRef.current || !triggerRef.current.contains(target))
+      ) {
+        onClose();
+      }
+    };
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onClose();
+      }
+    };
+
+    document.addEventListener("mousedown", handlePointerDown);
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      cancelAnimationFrame(raf);
+      document.removeEventListener("mousedown", handlePointerDown);
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [isOpen, onClose, triggerRef]);
+
+  if (!isOpen) return null;
+
+  const runAndClose = (fn: () => void) => {
+    onClose();
+    fn();
+  };
+
+  const actionDisabled = disabled || isExporting;
+
+  return (
+    <div
+      ref={panelRef}
+      data-open={mounted}
+      role="menu"
+      aria-label="Export options"
+      className="popover-surface absolute right-0 top-[calc(100%+6px)] z-40 w-[296px] rounded-xl bg-[#1e2026] border border-white/[0.11] shadow-[0_18px_44px_rgba(0,0,0,0.6)] overflow-hidden text-xs"
+    >
+      {/* Export Actions */}
+      <div className="p-1.5 space-y-0.5">
+        <div className="px-2.5 pt-1 pb-1 text-[10px] font-medium text-[#6e7485]">
+          Export Actions
+        </div>
+
+        <button
+          role="menuitem"
+          disabled={actionDisabled}
+          onClick={() => runAndClose(onExportCut)}
+          className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md text-left text-[#eceef2] hover:bg-[#262932] disabled:opacity-40 active:scale-[0.99] transition-[transform,background-color] duration-150 cursor-pointer disabled:cursor-not-allowed"
+        >
+          <span className="flex items-center gap-2 min-w-0">
+            <Scissors className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+            <span className="truncate">Export Selected Range</span>
+          </span>
+          <span className="font-mono text-[10px] text-[#6e7485] tabular-nums shrink-0">
+            {selectionDurationSec !== null ? `${selectionDurationSec.toFixed(1)}s` : "Enter"}
+          </span>
+        </button>
+
+        <button
+          role="menuitem"
+          disabled={actionDisabled || activeSegmentCount === 0}
+          onClick={() => runAndClose(onSeamlessMerge)}
+          className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md text-left text-[#eceef2] hover:bg-[#262932] disabled:opacity-40 active:scale-[0.99] transition-[transform,background-color] duration-150 cursor-pointer disabled:cursor-not-allowed"
+        >
+          <span className="flex items-center gap-2 min-w-0">
+            <Zap className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+            <span className="truncate">Merge Active Clips</span>
+          </span>
+          <span className="font-mono text-[10px] text-[#6e7485] tabular-nums shrink-0">
+            {activeSegmentCount} clips
+          </span>
+        </button>
+
+        <button
+          role="menuitem"
+          disabled={actionDisabled || activeSegmentCount === 0}
+          onClick={() => runAndClose(onBatchExport)}
+          className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md text-left text-[#eceef2] hover:bg-[#262932] disabled:opacity-40 active:scale-[0.99] transition-[transform,background-color] duration-150 cursor-pointer disabled:cursor-not-allowed"
+        >
+          <span className="flex items-center gap-2 min-w-0">
+            <Layers className="w-3.5 h-3.5 text-[#a1a6b4] shrink-0" />
+            <span className="truncate">Batch Export Clips</span>
+          </span>
+          <span className="font-mono text-[10px] text-[#6e7485] shrink-0">Separate</span>
+        </button>
+
+        <button
+          role="menuitem"
+          disabled={actionDisabled}
+          onClick={() => runAndClose(onExportNleTimeline)}
+          className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md text-left text-[#eceef2] hover:bg-[#262932] disabled:opacity-40 active:scale-[0.99] transition-[transform,background-color] duration-150 cursor-pointer disabled:cursor-not-allowed"
+        >
+          <span className="flex items-center gap-2 min-w-0">
+            <FileCode className="w-3.5 h-3.5 text-[#a1a6b4] shrink-0" />
+            <span className="truncate">Export NLE Timeline</span>
+          </span>
+          <span className="font-mono text-[10px] text-[#6e7485] shrink-0">.edl / .fcpxml</span>
+        </button>
+
+        <button
+          role="menuitem"
+          disabled={actionDisabled}
+          onClick={() => runAndClose(() => onExportAudioOnly("m4a"))}
+          className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md text-left text-[#eceef2] hover:bg-[#262932] disabled:opacity-40 active:scale-[0.99] transition-[transform,background-color] duration-150 cursor-pointer disabled:cursor-not-allowed"
+        >
+          <span className="flex items-center gap-2 min-w-0">
+            <Music className="w-3.5 h-3.5 text-[#a1a6b4] shrink-0" />
+            <span className="truncate">Extract Audio Track</span>
+          </span>
+          <span className="font-mono text-[10px] text-[#6e7485] shrink-0">.m4a</span>
+        </button>
+      </div>
+
+      {/* Output Settings */}
+      <div className="border-t border-white/[0.07] bg-[#16171b] p-3 space-y-3">
+        {/* Container Format */}
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between">
+            <span className="text-[11px] font-medium text-[#a1a6b4]">Container Format</span>
+            <span className="font-mono text-[10px] text-[#6e7485]">
+              {containerFormat === "auto" ? "Keep source" : `.${containerFormat}`}
+            </span>
+          </div>
+          <div className="grid grid-cols-4 gap-1 p-0.5 rounded-lg bg-[#0f1012] border border-white/[0.06]">
+            {CONTAINER_OPTIONS.map((opt) => {
+              const selected = containerFormat === opt.value;
+              return (
+                <button
+                  key={opt.value}
+                  onClick={() => onChangeContainerFormat(opt.value)}
+                  className={`py-1 rounded-md text-[11px] font-medium active:scale-[0.97] transition-[transform,background-color,color] duration-150 cursor-pointer ${
+                    selected
+                      ? "bg-[#262932] text-[#eceef2] shadow-[inset_0_1px_0_rgba(255,255,255,0.08)]"
+                      : "text-[#6e7485] hover:text-[#c9cdd8]"
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Output Directory */}
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between">
+            <span className="text-[11px] font-medium text-[#a1a6b4]">Output Folder</span>
+            {customOutputDir && (
+              <button
+                onClick={onClearOutputDir}
+                className="inline-flex items-center gap-1 text-[10px] text-[#a1a6b4] hover:text-[#eceef2] transition-colors duration-150 cursor-pointer"
+                title="Reset to source file folder"
+              >
+                <RotateCcw className="w-2.5 h-2.5" />
+                <span>Reset</span>
+              </button>
+            )}
+          </div>
+          <div className="flex items-center gap-1.5">
+            <div
+              className="flex-1 min-w-0 px-2 py-1 rounded-md bg-[#0f1012] border border-white/[0.06] font-mono text-[10px] text-[#a1a6b4] truncate"
+              title={customOutputDir ?? "Same folder as source video"}
+            >
+              {customOutputDir ?? "Same as source"}
+            </div>
+            <button
+              onClick={onSelectOutputDir}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-[#262932] hover:bg-[#303440] text-[#eceef2] text-[11px] font-medium border border-white/[0.08] active:scale-[0.97] transition-[transform,background-color] duration-150 shrink-0 cursor-pointer"
+            >
+              <FolderOpen className="w-3 h-3 text-[#a1a6b4]" />
+              <span>Choose</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};

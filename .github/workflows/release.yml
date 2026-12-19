@@ -82,7 +82,7 @@ jobs:
           key: ${{ matrix.target }}
 
       - name: Build release binary
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --release --features custom-protocol --target ${{ matrix.target }}
 
       - name: Strip debug symbols (Unix)
         if: runner.os != 'Windows'
@@ -189,6 +189,18 @@ jobs:
           prerelease: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Setup Node.js for crate frontend assets
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Build Frontend Dist for Crates.io package
+        shell: bash
+        run: |
+          cd ui
+          npm install
+          npm run build
 
       - name: Publish Crate to Crates.io
         env:

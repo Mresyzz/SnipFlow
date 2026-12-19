@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useEffect, useState } from "react";
 import { X, Film, Volume2, Layers, CheckCircle2, Copy, Check } from "lucide-react";
 import { MediaInspection, AudioVolumeProfile } from "../types";
 
@@ -8,6 +8,8 @@ interface MediaInspectorModalProps {
   inspection: MediaInspection | null;
   volumeProfile: AudioVolumeProfile | null;
   duration: number;
+  silenceCount?: number;
+  activeClipCount?: number;
   totalKeptSec: number;
   savedSec: number;
 }
@@ -18,23 +20,48 @@ export const MediaInspectorModal: React.FC<MediaInspectorModalProps> = ({
   inspection,
   volumeProfile,
   duration,
+  silenceCount,
+  activeClipCount,
   totalKeptSec,
   savedSec,
 }) => {
-  const [copied, setCopied] = React.useState(false);
+  const [copied, setCopied] = useState(false);
+  const [mounted, setMounted] = useState(false);
+
+  useEffect(() => {
+    if (!isOpen || !inspection) {
+      setMounted(false);
+      return;
+    }
+
+    const raf = requestAnimationFrame(() => setMounted(true));
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onClose();
+      }
+    };
+
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      cancelAnimationFrame(raf);
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [isOpen, inspection, onClose]);
 
   if (!isOpen || !inspection) return null;
 
   const validation = inspection.validation;
   const keyframeCount = inspection.keyframes.length;
   const avgGopSec = keyframeCount > 1 ? (duration / keyframeCount).toFixed(2) : "--";
-  const compressionRatio = duration > 0 ? ((savedSec / duration) * 100).toFixed(1) : "0";
+  const savedPercent = duration > 0 ? ((savedSec / duration) * 100).toFixed(1) : "0";
 
   const handleCopyPath = () => {
     if (inspection.path) {
-      navigator.clipboard.writeText(inspection.path);
+      navigator.clipboard.writeText(inspection.path).catch(() => {});
       setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
+      setTimeout(() => setCopied(false), 1800);
     }
   };
 
@@ -45,26 +72,37 @@ export const MediaInspectorModal: React.FC<MediaInspectorModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-in fade-in duration-150">
+    <div
+      data-open={mounted}
+      onClick={onClose}
+      className="modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm"
+    >
       <div
-        className="w-full max-w-2xl bg-[#0e0e11] border border-white/[0.12] rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[85vh]"
+        data-open={mounted}
+        onClick={(e) => e.stopPropagation()}
+        className="modal-panel w-full max-w-2xl bg-[#1e2026] border border-white/[0.1] rounded-xl shadow-[0_24px_60px_rgba(0,0,0,0.65)] overflow-hidden flex flex-col max-h-[85vh]"
         role="dialog"
         aria-modal="true"
+        aria-labelledby="media-info-title"
       >
         {/* Header */}
-        <div className="flex items-center justify-between px-5 py-3.5 border-b border-white/[0.08] bg-white/[0.02]">
-          <div className="flex items-center gap-2">
-            <Film className="w-4 h-4 text-white" />
-            <span className="text-sm font-semibold text-white tracking-wide">
-              Technical Media Inspector
-            </span>
-            <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-white/[0.06] text-zinc-400 border border-white/[0.08]">
-              {validation?.format_name.toUpperCase() || "MEDIA"}
-            </span>
+        <div className="flex items-center justify-between px-5 py-3.5 border-b border-white/[0.07]">
+          <div className="flex items-center gap-2.5">
+            <Film className="w-4 h-4 text-[#a1a6b4]" />
+            <h2 id="media-info-title" className="text-[13px] font-semibold text-[#eceef2]">
+              Media Info
+            </h2>
+            {validation?.format_name && (
+              <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-[#262932] text-[#a1a6b4] border border-white/[0.07]">
+                {validation.format_name.split(",")[0].toUpperCase()}
+              </span>
+            )}
           </div>
           <button
+            type="button"
             onClick={onClose}
-            className="text-zinc-400 hover:text-white p-1 rounded-md hover:bg-white/[0.06] transition cursor-pointer"
+            aria-label="Close Media Info"
+            className="text-[#6e7485] hover:text-[#eceef2] p-1 rounded-md hover:bg-white/[0.07] active:scale-[0.95] transition-[transform,color,background-color] duration-150 cursor-pointer"
             title="Close (Esc)"
           >
             <X className="w-4 h-4" />
@@ -72,93 +110,103 @@ export const MediaInspectorModal: React.FC<MediaInspectorModalProps> = ({
         </div>
 
         {/* Content Body */}
-        <div className="p-5 space-y-5 overflow-y-auto font-sans text-xs text-zinc-300">
-          {/* File Path Card */}
-          <div className="p-3 rounded-lg bg-black/40 border border-white/[0.06] flex items-center justify-between gap-3">
+        <div className="p-5 space-y-4 overflow-y-auto text-xs text-[#c9cdd8]">
+          {/* Source File Path */}
+          <div className="p-3 rounded-lg bg-[#16171b] border border-white/[0.06] flex items-center justify-between gap-3">
             <div className="truncate min-w-0">
-              <div className="text-[10px] uppercase font-mono tracking-wider text-zinc-500 mb-0.5">
-                Source File Path
-              </div>
-              <div className="font-mono text-zinc-200 text-[11px] truncate" title={inspection.path}>
+              <div className="text-[10px] font-medium text-[#6e7485] mb-0.5">Source File</div>
+              <div
+                className="font-mono text-[#eceef2] text-[11px] truncate"
+                title={inspection.path}
+              >
                 {inspection.path}
               </div>
             </div>
             <button
+              type="button"
               onClick={handleCopyPath}
-              className="flex items-center gap-1 shrink-0 px-2.5 py-1 rounded bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.08] text-[11px] text-zinc-300 transition cursor-pointer"
-              title="Copy path to clipboard"
+              className="inline-flex items-center gap-1 shrink-0 px-2.5 py-1 rounded-md bg-[#262932] hover:bg-[#303440] border border-white/[0.08] text-[11px] text-[#eceef2] active:scale-[0.97] transition-[transform,background-color] duration-150 cursor-pointer"
+              title="Copy path"
             >
-              {copied ? <Check className="w-3.5 h-3.5 text-white" /> : <Copy className="w-3.5 h-3.5" />}
+              {copied ? (
+                <Check className="w-3.5 h-3.5 text-emerald-400" />
+              ) : (
+                <Copy className="w-3.5 h-3.5 text-[#a1a6b4]" />
+              )}
               <span>{copied ? "Copied" : "Copy"}</span>
             </button>
           </div>
 
-          {/* Grid: Video vs Audio streams */}
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            {/* Video Stream Column */}
-            <div className="p-4 rounded-lg bg-white/[0.02] border border-white/[0.06] space-y-3">
-              <div className="flex items-center gap-2 text-white font-medium pb-2 border-b border-white/[0.06]">
-                <Film className="w-3.5 h-3.5" />
+          {/* Video & Audio Details */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+            <div className="p-4 rounded-lg bg-[#16171b] border border-white/[0.06] space-y-2.5">
+              <div className="flex items-center gap-2 text-[#eceef2] font-medium pb-2 border-b border-white/[0.06]">
+                <Film className="w-3.5 h-3.5 text-[#a1a6b4]" />
                 <span>Video Stream</span>
               </div>
-              <div className="space-y-2 font-mono text-[11px]">
+              <div className="space-y-2 font-mono text-[11px] tabular-nums">
                 <div className="flex justify-between">
-                  <span className="text-zinc-500">Codec</span>
-                  <span className="text-zinc-200 font-semibold">{validation?.video_codec?.toUpperCase() || "RAW"}</span>
+                  <span className="text-[#6e7485]">Codec</span>
+                  <span className="text-[#eceef2] font-medium">
+                    {validation?.video_codec?.toUpperCase() || "N/A"}
+                  </span>
                 </div>
                 <div className="flex justify-between">
-                  <span className="text-zinc-500">Resolution</span>
-                  <span className="text-zinc-200">
+                  <span className="text-[#6e7485]">Resolution</span>
+                  <span className="text-[#d8dce6]">
                     {validation?.width && validation?.height
                       ? `${validation.width} × ${validation.height}`
                       : "N/A"}
                   </span>
                 </div>
                 <div className="flex justify-between">
-                  <span className="text-zinc-500">Duration</span>
-                  <span className="text-zinc-200">{duration.toFixed(2)}s ({formatTime(duration)})</span>
+                  <span className="text-[#6e7485]">Duration</span>
+                  <span className="text-[#d8dce6]">
+                    {duration.toFixed(2)}s ({formatTime(duration)})
+                  </span>
                 </div>
                 <div className="flex justify-between">
-                  <span className="text-zinc-500">Keyframes (I-Frames)</span>
-                  <span className="text-zinc-200">{keyframeCount}</span>
+                  <span className="text-[#6e7485]">Keyframes (I-Frames)</span>
+                  <span className="text-[#d8dce6]">{keyframeCount}</span>
                 </div>
                 <div className="flex justify-between">
-                  <span className="text-zinc-500">Average GOP Span</span>
-                  <span className="text-zinc-200">~{avgGopSec}s</span>
+                  <span className="text-[#6e7485]">Average GOP Span</span>
+                  <span className="text-[#d8dce6]">~{avgGopSec}s</span>
                 </div>
               </div>
             </div>
 
-            {/* Audio Stream Column */}
-            <div className="p-4 rounded-lg bg-white/[0.02] border border-white/[0.06] space-y-3">
-              <div className="flex items-center gap-2 text-white font-medium pb-2 border-b border-white/[0.06]">
-                <Volume2 className="w-3.5 h-3.5" />
-                <span>Audio Stream & Tracks</span>
+            <div className="p-4 rounded-lg bg-[#16171b] border border-white/[0.06] space-y-2.5">
+              <div className="flex items-center gap-2 text-[#eceef2] font-medium pb-2 border-b border-white/[0.06]">
+                <Volume2 className="w-3.5 h-3.5 text-[#a1a6b4]" />
+                <span>Audio Stream</span>
               </div>
-              <div className="space-y-2 font-mono text-[11px]">
+              <div className="space-y-2 font-mono text-[11px] tabular-nums">
                 <div className="flex justify-between">
-                  <span className="text-zinc-500">Codec</span>
-                  <span className="text-zinc-200 font-semibold">{validation?.audio_codec?.toUpperCase() || "N/A"}</span>
+                  <span className="text-[#6e7485]">Codec</span>
+                  <span className="text-[#eceef2] font-medium">
+                    {validation?.audio_codec?.toUpperCase() || "N/A"}
+                  </span>
                 </div>
                 <div className="flex justify-between">
-                  <span className="text-zinc-500">Tracks Detected</span>
-                  <span className="text-zinc-200">{inspection.audio_tracks.length} track(s)</span>
+                  <span className="text-[#6e7485]">Tracks</span>
+                  <span className="text-[#d8dce6]">{inspection.audio_tracks.length}</span>
                 </div>
                 <div className="flex justify-between">
-                  <span className="text-zinc-500">Integrated Mean Vol</span>
-                  <span className="text-zinc-200">
+                  <span className="text-[#6e7485]">Mean Volume</span>
+                  <span className="text-[#d8dce6]">
                     {volumeProfile ? `${volumeProfile.mean_volume_db} dB` : "--"}
                   </span>
                 </div>
                 <div className="flex justify-between">
-                  <span className="text-zinc-500">Max True Peak</span>
-                  <span className="text-zinc-200">
+                  <span className="text-[#6e7485]">Max Volume</span>
+                  <span className="text-[#d8dce6]">
                     {volumeProfile ? `${volumeProfile.max_volume_db} dB` : "--"}
                   </span>
                 </div>
                 <div className="flex justify-between">
-                  <span className="text-zinc-500">Calibrated Noise Floor</span>
-                  <span className="text-zinc-200 font-semibold text-white">
+                  <span className="text-[#6e7485]">Recommended Threshold</span>
+                  <span className="text-amber-300 font-medium">
                     {volumeProfile ? `${volumeProfile.recommended_silence_db} dB` : "--"}
                   </span>
                 </div>
@@ -166,42 +214,51 @@ export const MediaInspectorModal: React.FC<MediaInspectorModalProps> = ({
             </div>
           </div>
 
-          {/* Silence & NLE Pre-cut Triage Analytics */}
-          <div className="p-4 rounded-lg bg-white/[0.02] border border-white/[0.06] space-y-3">
-            <div className="flex items-center gap-2 text-white font-medium pb-2 border-b border-white/[0.06]">
-              <Layers className="w-3.5 h-3.5" />
-              <span>Silence Removal & Pre-Cut Triage Metrics</span>
+          {/* Silence Summary */}
+          <div className="p-4 rounded-lg bg-[#16171b] border border-white/[0.06] space-y-3">
+            <div className="flex items-center gap-2 text-[#eceef2] font-medium pb-2 border-b border-white/[0.06]">
+              <Layers className="w-3.5 h-3.5 text-[#a1a6b4]" />
+              <span>Silence Summary</span>
             </div>
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-center">
-              <div className="p-2.5 rounded bg-black/40 border border-white/[0.04]">
-                <div className="text-[10px] text-zinc-500 font-mono uppercase">Silence Gaps</div>
-                <div className="text-sm font-semibold text-zinc-200 mt-1">{inspection.silence_intervals.length}</div>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-center">
+              <div className="p-2.5 rounded-md bg-[#0f1012] border border-white/[0.05]">
+                <div className="text-[10px] text-[#6e7485]">Silence Gaps</div>
+                <div className="text-sm font-semibold font-mono tabular-nums text-[#eceef2] mt-1">
+                  {silenceCount ?? inspection.silence_intervals.length}
+                </div>
               </div>
-              <div className="p-2.5 rounded bg-black/40 border border-white/[0.04]">
-                <div className="text-[10px] text-zinc-500 font-mono uppercase">Speech Clips</div>
-                <div className="text-sm font-semibold text-zinc-200 mt-1">{inspection.active_segments.length}</div>
+              <div className="p-2.5 rounded-md bg-[#0f1012] border border-white/[0.05]">
+                <div className="text-[10px] text-[#6e7485]">Active Clips</div>
+                <div className="text-sm font-semibold font-mono tabular-nums text-[#eceef2] mt-1">
+                  {activeClipCount ?? inspection.active_segments.length}
+                </div>
               </div>
-              <div className="p-2.5 rounded bg-black/40 border border-white/[0.04]">
-                <div className="text-[10px] text-zinc-500 font-mono uppercase">Kept Time</div>
-                <div className="text-sm font-semibold text-zinc-200 mt-1">{formatTime(totalKeptSec)}</div>
+              <div className="p-2.5 rounded-md bg-[#0f1012] border border-white/[0.05]">
+                <div className="text-[10px] text-[#6e7485]">Kept Time</div>
+                <div className="text-sm font-semibold font-mono tabular-nums text-[#eceef2] mt-1">
+                  {formatTime(totalKeptSec)}
+                </div>
               </div>
-              <div className="p-2.5 rounded bg-black/40 border border-white/[0.04]">
-                <div className="text-[10px] text-zinc-500 font-mono uppercase">Saved ({compressionRatio}%)</div>
-                <div className="text-sm font-semibold text-white mt-1">-{formatTime(savedSec)}</div>
+              <div className="p-2.5 rounded-md bg-[#0f1012] border border-white/[0.05]">
+                <div className="text-[10px] text-[#6e7485]">Saved ({savedPercent}%)</div>
+                <div className="text-sm font-semibold font-mono tabular-nums text-emerald-400 mt-1">
+                  -{formatTime(savedSec)}
+                </div>
               </div>
             </div>
           </div>
         </div>
 
         {/* Footer */}
-        <div className="px-5 py-3 border-t border-white/[0.08] bg-white/[0.02] flex items-center justify-between">
-          <div className="flex items-center gap-1.5 text-zinc-500 text-[11px]">
-            <CheckCircle2 className="w-3.5 h-3.5 text-zinc-400" />
-            <span>Zero-Reencode Lossless Ready</span>
+        <div className="px-5 py-3 border-t border-white/[0.07] bg-[#16171b] flex items-center justify-between">
+          <div className="flex items-center gap-1.5 text-[#a1a6b4] text-[11px]">
+            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+            <span>Ready for stream copy</span>
           </div>
           <button
+            type="button"
             onClick={onClose}
-            className="px-4 py-1.5 rounded-md bg-white text-black font-medium text-xs hover:bg-zinc-200 transition cursor-pointer"
+            className="px-4 py-1.5 rounded-md bg-[#262932] hover:bg-[#303440] border border-white/[0.09] text-[#eceef2] font-medium text-xs active:scale-[0.97] transition-[transform,background-color] duration-150 cursor-pointer"
           >
             Done
           </button>

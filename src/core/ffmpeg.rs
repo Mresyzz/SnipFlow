@@ -290,7 +290,7 @@ struct FFprobeValidationJson {
     streams: Option<Vec<FFprobeStreamSection>>,
 }
 
-/// Performs preflight inspection to validate container integrity and stream health.
+/// Validates container readability and reads basic stream metadata via ffprobe.
 pub fn validate_media_file(video_path: &Path) -> Result<MediaContainerValidation> {
     if !video_path.exists() {
         return Ok(MediaContainerValidation {

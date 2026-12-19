@@ -2,31 +2,164 @@
 @tailwind components;
 @tailwind utilities;
 
+:root {
+  --surface-0: #0f1012;
+  --surface-1: #16171b;
+  --surface-2: #1e2026;
+  --surface-3: #262932;
+  --border-subtle: rgba(255, 255, 255, 0.07);
+  --border-strong: rgba(255, 255, 255, 0.13);
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+}
+
 @layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    background-color: var(--surface-0);
+    color: #eceef2;
+  }
+
   body {
-    background-color: #09090b;
-    color: #e4e4e7;
-    font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
-    letter-spacing: -0.01em;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+    letter-spacing: -0.005em;
   }
 
-  code, kbd, pre, .font-mono {
-    font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  code,
+  kbd,
+  pre,
+  .font-mono {
+    font-family: ui-monospace, "Cascadia Mono", "SFMono-Regular", Menlo, Consolas, monospace;
   }
 }
 
-/* Industrial Studio Custom Scrollbars */
+/* Custom range input for threshold slider */
+input[type="range"].nle-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+input[type="range"].nle-slider::-webkit-slider-runnable-track {
+  height: 3px;
+  border-radius: 9999px;
+  background: rgba(255, 255, 255, 0.14);
+}
+
+input[type="range"].nle-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 11px;
+  height: 11px;
+  margin-top: -4px;
+  border-radius: 9999px;
+  background: #eceef2;
+  border: 1.5px solid #0f1012;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.5);
+  transition: transform 120ms var(--ease-out), background-color 120ms ease;
+}
+
+input[type="range"].nle-slider:hover::-webkit-slider-thumb {
+  background: #fbbf24;
+  transform: scale(1.1);
+}
+
+input[type="range"].nle-slider:active::-webkit-slider-thumb {
+  transform: scale(0.95);
+}
+
+input[type="range"].nle-slider:focus-visible {
+  outline: none;
+}
+
+input[type="range"].nle-slider:focus-visible::-webkit-slider-thumb {
+  box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.55);
+}
+
+/* Origin-aware popover transition */
+.popover-surface {
+  transform-origin: top right;
+  opacity: 0;
+  transform: scale(0.96) translateY(-4px);
+  transition: opacity 150ms var(--ease-out), transform 150ms var(--ease-out);
+}
+
+.popover-surface[data-open="true"] {
+  opacity: 1;
+  transform: scale(1) translateY(0);
+}
+
+/* Centered modal transition */
+.modal-backdrop {
+  opacity: 0;
+  transition: opacity 140ms var(--ease-out);
+}
+
+.modal-backdrop[data-open="true"] {
+  opacity: 1;
+}
+
+.modal-panel {
+  transform-origin: center;
+  opacity: 0.92;
+  transform: scale(0.97) translateY(3px);
+  transition: opacity 140ms var(--ease-out), transform 140ms var(--ease-out);
+}
+
+.modal-panel[data-open="true"] {
+  opacity: 1;
+  transform: scale(1) translateY(0);
+}
+
+/* Toast notification transition */
+.toast-item {
+  opacity: 0;
+  transform: translateY(8px) scale(0.98);
+  transition: opacity 180ms var(--ease-out), transform 180ms var(--ease-out);
+}
+
+.toast-item[data-visible="true"] {
+  opacity: 1;
+  transform: translateY(0) scale(1);
+}
+
+/* Scrollbars */
 ::-webkit-scrollbar {
-  width: 5px;
-  height: 5px;
+  width: 6px;
+  height: 6px;
 }
+
 ::-webkit-scrollbar-track {
-  background: #09090b;
+  background: var(--surface-0);
 }
+
 ::-webkit-scrollbar-thumb {
-  background: #27272a;
-  border-radius: 2px;
+  background: #2b2e38;
+  border-radius: 3px;
 }
+
 ::-webkit-scrollbar-thumb:hover {
-  background: #3f3f46;
+  background: #3d4250;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .popover-surface,
+  .modal-panel,
+  .toast-item {
+    transform: none !important;
+    transition: opacity 120ms ease !important;
+  }
+
+  .modal-backdrop {
+    transition: opacity 120ms ease !important;
+  }
+
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+  }
 }

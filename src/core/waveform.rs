@@ -3,10 +3,9 @@ use std::process::Command;
 use crate::core::ffmpeg::{find_binary, run_command};
 use crate::error::{Result, SnipFlowError};
 
-/// Extracts downsampled RMS waveform energy envelope (normalized 0.0 ~ 1.0) for visual timeline rendering.
+/// Extracts downsampled RMS waveform peaks (normalized 0.0 ~ 1.0) for timeline rendering.
 ///
-/// Executes an ultra-fast raw PCM stream extraction with 1000Hz mono downsampling,
-/// processing hours of audio in milliseconds without video decoding.
+/// Downsamples audio to 1000Hz mono PCM without decoding video.
 pub fn generate_waveform_peaks(
     video_path: &Path,
     samples_count: usize,

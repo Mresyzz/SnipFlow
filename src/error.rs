@@ -5,7 +5,7 @@ pub type Result<T> = std::result::Result<T, SnipFlowError>;
 
 #[derive(Error, Debug)]
 pub enum SnipFlowError {
-    #[error("Required multimedia binary '{binary}' was not found in PATH or environment variables")]
+    #[error("Required binary '{binary}' was not found in PATH or environment variables")]
     BinaryNotFound { binary: String },
 
     #[error("File not found at specified path: {0}")]
@@ -24,6 +24,6 @@ pub enum SnipFlowError {
     #[error("Output parsing failed: {0}")]
     ParseError(String),
 
-    #[error("I/O error encountered: {0}")]
+    #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }

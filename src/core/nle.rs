@@ -14,7 +14,23 @@ pub fn seconds_to_smpte(sec: f64, fps: u32) -> String {
     format!("{hh:02}:{mm:02}:{ss:02}:{ff:02}")
 }
 
-/// Generates an industry-standard CMX 3600 Edit Decision List (`.edl`) string
+/// Escapes characters reserved in XML attribute values.
+fn escape_xml_attr(input: &str) -> String {
+    let mut escaped = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&apos;"),
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
+}
+
+/// Generates a CMX 3600 Edit Decision List (`.edl`) string
 /// compatible with DaVinci Resolve, Adobe Premiere Pro, and Avid Media Composer.
 pub fn generate_cmx3600_edl_string(
     clip_name: &str,
@@ -100,6 +116,9 @@ pub fn generate_fcpxml_string(
         format!("file:///{raw_path}")
     };
 
+    let escaped_clip_name = escape_xml_attr(&clip_name);
+    let escaped_file_uri = escape_xml_attr(&file_uri);
+
     let total_kept: f64 = segments.iter().map(|(s, e)| (e - s).max(0.0)).sum();
     let total_ms = (total_duration.max(1.0) * 1000.0).round() as u64;
     let kept_ms = (total_kept.max(0.1) * 1000.0).round() as u64;
@@ -115,7 +134,7 @@ pub fn generate_fcpxml_string(
         let dur_ms = ((e - s) * 1000.0).round() as u64;
 
         spine_items.push(format!(
-            "            <asset-clip name=\"{clip_name}\" ref=\"r2\" offset=\"{offset_ms}/1000s\" start=\"{start_ms}/1000s\" duration=\"{dur_ms}/1000s\" />"
+            "            <asset-clip name=\"{escaped_clip_name}\" ref=\"r2\" offset=\"{offset_ms}/1000s\" start=\"{start_ms}/1000s\" duration=\"{dur_ms}/1000s\" />"
         ));
         offset_ms += dur_ms;
     }
@@ -126,11 +145,11 @@ pub fn generate_fcpxml_string(
 <fcpxml version="1.9">
   <resources>
     <format id="r1" name="FFVideoFormat1080p30" frameDuration="100/3000s" width="1920" height="1080" />
-    <asset id="r2" name="{clip_name}" src="{file_uri}" start="0s" duration="{total_ms}/1000s" hasVideo="1" hasAudio="1" format="r1" />
+    <asset id="r2" name="{escaped_clip_name}" src="{escaped_file_uri}" start="0s" duration="{total_ms}/1000s" hasVideo="1" hasAudio="1" format="r1" />
   </resources>
   <library>
     <event name="SnipFlow Rough Cut">
-      <project name="SnipFlow_{clip_name}">
+      <project name="SnipFlow_{escaped_clip_name}">
         <sequence format="r1" duration="{kept_ms}/1000s">
           <spine>
 {}

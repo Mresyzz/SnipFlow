@@ -4,9 +4,9 @@ use tauri::command;
 use snipflow::{
     check_keyframe_alignment, detect_peak_highlights, detect_silence_track, find_binary,
     find_nearest_keyframe, generate_waveform_peaks, get_audio_streams, get_duration,
-    get_internal_bin_dir, get_keyframes, invert_silence_with_padding, probe_audio_volume,
-    validate_media_file, AudioStreamInfo, AudioVolumeProfile, KeyframeAlignment,
-    MediaContainerValidation,
+    get_internal_bin_dir, get_keyframes, invert_silence_with_padding_and_filter,
+    probe_audio_volume, validate_media_file, AudioStreamInfo, AudioVolumeProfile,
+    KeyframeAlignment, MediaContainerValidation,
 };
 
 #[derive(Serialize, Clone, Debug)]
@@ -72,7 +72,7 @@ pub async fn select_video_file_cmd() -> Result<Option<String>, String> {
     tokio::task::spawn_blocking(|| {
         let file = rfd::FileDialog::new()
             .add_filter("Video Files", &["mp4", "mkv", "mov", "webm", "avi", "flv", "ts", "m4v"])
-            .set_title("Select Raw Video for Lossless Cut")
+            .set_title("Select Video File")
             .pick_file();
 
         Ok(file.map(|p| p.to_string_lossy().to_string()))
@@ -85,7 +85,7 @@ pub async fn select_video_file_cmd() -> Result<Option<String>, String> {
 pub async fn select_output_directory_cmd() -> Result<Option<String>, String> {
     tokio::task::spawn_blocking(|| {
         let dir = rfd::FileDialog::new()
-            .set_title("Select Export Destination Directory")
+            .set_title("Select Output Folder")
             .pick_folder();
 
         Ok(dir.map(|p| p.to_string_lossy().to_string()))
@@ -140,13 +140,13 @@ pub async fn inspect_media_cmd(
             return Err(format!("File does not exist: {file_path}"));
         }
 
-        // 1. Preflight container validation
+        // Validate container and streams
         let validation = validate_media_file(&path).map_err(|e| e.to_string())?;
         if !validation.is_valid {
             return Err(validation.error_message.unwrap_or_else(|| "Invalid media container".to_string()));
         }
 
-        // 2. Probe total media duration and audio stream metadata
+        // Probe duration and audio stream metadata
         let probed_duration = if validation.duration > 0.0 {
             validation.duration
         } else {
@@ -157,8 +157,7 @@ pub async fn inspect_media_cmd(
         let db = noise_db.unwrap_or(-30.0);
         let min_dur = min_silence_duration.unwrap_or(0.5);
 
-        // 3. Execute read-only demux/analysis passes concurrently across CPU threads
-        // Uses 1200 high-density RMS waveform bins for sub-second precision at 8x-16x zoom
+        // Run read-only analysis passes concurrently across CPU threads
         let (keyframes, peak_highlights, silence_intervals, waveform_peaks) =
             std::thread::scope(|s| {
                 let kf_handle = s.spawn(|| get_keyframes(&path).unwrap_or_default());
@@ -193,9 +192,9 @@ pub async fn inspect_media_cmd(
             keyframes.last().copied().unwrap_or(60.0) + 1.0
         };
 
-        // 4. Invert silence intervals with 60ms natural breath padding to prevent consonant clipping
+        // Invert silence intervals with 60ms breath padding and 0.2s minimum clip filter
         let active_segments = if !silence_intervals.is_empty() {
-            invert_silence_with_padding(&silence_intervals, duration, 0.06)
+            invert_silence_with_padding_and_filter(&silence_intervals, duration, 0.06, 0.2)
         } else {
             vec![(0.0, duration)]
         };

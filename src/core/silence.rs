@@ -89,9 +89,8 @@ pub fn probe_audio_volume(
     parse_volumedetect_output(&stderr)
 }
 
-/// Detects dead-air / silent intervals in an audio/video asset on a specific audio track.
-/// Applies an 85Hz-7800Hz vocal bandpass filter during detection to reject low-frequency HVAC/fan
-/// rumble and high-frequency coil whine without altering the exported audio stream.
+/// Detects silent intervals on a specific audio track using an 85Hz-7800Hz bandpass filter.
+/// The exported audio stream itself is not modified.
 pub fn detect_silence_track(
     video_path: &Path,
     noise_db: f64,
@@ -151,7 +150,7 @@ pub fn detect_silence_track(
     parse_silencedetect_logs(&stderr, total_duration)
 }
 
-/// Detects dead-air / silent intervals on default primary audio track.
+/// Detects silent intervals on the primary audio track.
 pub fn detect_silence(
     video_path: &Path,
     noise_db: f64,

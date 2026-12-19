@@ -1,6 +1,7 @@
 import { useEffect } from "react";
 
 interface ShortcutActions {
+  enabled?: boolean;
   togglePlay: () => void;
   markIn: () => void;
   markOut: () => void;
@@ -21,9 +22,11 @@ interface ShortcutActions {
   openFile?: () => void;
   exportSnapshot?: () => void;
   toggleInspector?: () => void;
+  deleteCurrentClip?: () => void;
 }
 
 export function useShortcuts({
+  enabled = true,
   togglePlay,
   markIn,
   markOut,
@@ -44,8 +47,11 @@ export function useShortcuts({
   openFile,
   exportSnapshot,
   toggleInspector,
+  deleteCurrentClip,
 }: ShortcutActions) {
   useEffect(() => {
+    if (!enabled) return;
+
     const handleKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       if (
@@ -87,6 +93,10 @@ export function useShortcuts({
           e.preventDefault();
           openFile();
         }
+        return;
+      }
+
+      if (e.ctrlKey || e.metaKey || e.altKey) {
         return;
       }
 
@@ -144,6 +154,13 @@ export function useShortcuts({
           e.preventDefault();
           triggerExport();
           break;
+        case "Delete":
+        case "Backspace":
+          if (deleteCurrentClip) {
+            e.preventDefault();
+            deleteCurrentClip();
+          }
+          break;
         case "ArrowRight":
           e.preventDefault();
           if (e.shiftKey && seekNextKeyframe) {
@@ -178,6 +195,7 @@ export function useShortcuts({
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [
+    enabled,
     togglePlay,
     markIn,
     markOut,
@@ -198,5 +216,6 @@ export function useShortcuts({
     openFile,
     exportSnapshot,
     toggleInspector,
+    deleteCurrentClip,
   ]);
 }
