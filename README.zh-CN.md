@@ -21,19 +21,24 @@
   <img src="assets/demo.gif" alt="SnipFlow Screenshot" width="90%" />
 </p>
 
+## 剪辑模式对比
+
+| 模式 | 速度 | 精度 | 重编码范围 | 适用场景 |
+| :--- | :--- | :--- | :--- | :--- |
+| **智能剪辑** (`smart_copy`) | 快 | 入出点精确到帧 | 仅重编码开头到下一 I-frame 的半截 GOP | 日常剪辑默认推荐 |
+| **无损直切** (`stream_copy`) | 秒级 (`-c copy`) | 对齐关键帧 | 不重编码 | 录播按关键帧快速裁切 |
+| **逐帧精确** (`exact_frame`) | 适中 | 逐帧精确 | 全程重编码 (`libx264` CRF 18 / `libvpx-vp9`) | VFR 异常源或卡死单帧 |
+
 ## 主要功能
 
-- **三种导出模式**：
-  - **智能剪辑（`smart_copy`）**：入点落在关键帧之间时，只重编码开头到下一个关键帧的半截 GOP，其余主体走流拷贝拼接。
-  - **无损直切（`stream_copy`）**：直接 `-c copy` 截取封装，带关键帧对齐提示与磁吸吸附。
-  - **逐帧精确（`exact_frame`）**：使用 `libx264`（`-crf 18`，WebM 下为 `libvpx-vp9`）快速重编码，适合必须卡死单帧或异常 VFR 视频。
 - **静音检测与剪辑体验**：
-  - 检测阶段挂载 `85Hz–7800Hz` 语音频段滤波，降低低频底噪误判；导出成品不改原音轨。同时支持视频与常见纯音频格式（`mp3`、`wav`、`m4a`、`flac`、`ogg`、`aac`）。
+  - 检测阶段挂载 `85Hz–7800Hz` 语音频段滤波，降低低频底噪误判；导出成品不改原音轨。兼容常见视频容器及纯音频格式（`mp3`、`wav`、`m4a`、`flac`、`ogg`、`aac`），并自动跳过音频内嵌封面图（`attached_pic`）。
   - 支持多档语音前后留白（`±30ms`–`±200ms`）、一键测算阈值、成片效果预览（`S` 跳过静音与已删片段）、选区循环预览（`R`）、相邻片段合并（`G`）、时间轴空隙点击恢复、最近文件列表与剪辑草稿本地自动保存。
   - 支持桌面端一次性拖入多个音视频开启批量队列处理，带逐文件实时状态及运行中随时秒级取消。
-- **高光标记与 NLE 工程**：
+- **高光、章节与专业工程互通**：
   - 结合频段响度峰值（`120Hz–6000Hz`）和关键帧画面突变（`-skip_frame nokey`）标记候选高光并生成集锦片段。
-  - 导出 **CMX 3600 `.edl`** 与 **FCPXML v1.9 `.fcpxml`**；支持多线程并发批切/合并、保留片段无缝提取干净音轨（`.m4a`/`.mp3`/`.wav`）及单帧截图（`.jpg`）。
+  - 导出按真实帧率量化对齐的 **FCPXML v1.9**（23.976 / 29.97 / 59.94 及整数帧率，纯音频自动标记 `hasVideo="0"`）与 **CMX 3600 `.edl`**。
+  - 支持一键复制 **YouTube/B站 章节时间戳**、导出/导入兼容 LosslessCut 的 **CSV 切点标记**（支持 `Ctrl+Z` 撤销）；合并干净音轨自动应用 10ms 微淡入淡出消除切点爆音，支持单帧截图（`.jpg`）。
 
 ## 安装方式
 
@@ -63,10 +68,14 @@ cargo install snipflow
 
 ```bash
 snipflow                                                          # 启动桌面端
-snipflow --cli input.mp4 output.mp4 --padding 0.12 --mode smart
+snipflow video.mp4                                                # 直接在桌面端打开文件（支持系统“打开方式”）
+snipflow --info input.mp4 --json                                  # 检查编码流、时长与关键帧信息
+snipflow --cut input.mp4 00:12.5 01:05.0 out.mp4 --mode smart     # 按秒数或 HH:MM:SS 裁剪指定区间
+snipflow --cli input.mp4 output.mp4 --padding 0.12 --mode smart   # 单文件命令行自动去静音
 snipflow --batch ./raw --out-dir ./out --db -32 --padding 0.06 --mode smart --nle
-snipflow --snapshot input.mp4 12.5 frame.jpg
+snipflow --snapshot input.mp4 00:12.5 frame.jpg
 snipflow --audio input.mp4 audio.m4a
+snipflow --version
 ```
 
 ## 快捷键

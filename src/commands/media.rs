@@ -1,12 +1,20 @@
 use std::path::PathBuf;
+use std::sync::Mutex;
 use serde::Serialize;
-use tauri::command;
+use tauri::{command, State};
 use snipflow::{
     detect_peak_highlights, detect_silence_track, detect_silence_track_with_duration,
     find_binary, generate_waveform_peaks, get_audio_streams, get_internal_bin_dir, get_keyframes,
-    invert_silence_with_padding_and_filter, probe_audio_volume, probe_media_summary,
-    AudioStreamInfo, AudioVolumeProfile, MediaContainerValidation,
+    invert_silence_with_padding_and_filter, parse_segments_csv_str, probe_audio_volume,
+    probe_media_summary, AudioStreamInfo, AudioVolumeProfile, MediaContainerValidation,
 };
+
+pub struct InitialOpenFile(pub Mutex<Option<String>>);
+
+#[command]
+pub fn take_initial_file_cmd(state: State<'_, InitialOpenFile>) -> Option<String> {
+    state.0.lock().ok().and_then(|mut guard| guard.take())
+}
 
 #[derive(Serialize, Clone, Debug)]
 pub struct EnvironmentStatus {
@@ -431,6 +439,38 @@ pub async fn extract_track_waveform_cmd(
     })
     .await
     .map_err(|e| format!("Waveform extraction failed: {e}"))?
+}
+
+#[command]
+pub async fn import_segments_csv_cmd(
+    max_duration: f64,
+) -> Result<Option<Vec<(f64, f64)>>, String> {
+    tokio::task::spawn_blocking(move || {
+        let file = rfd::FileDialog::new()
+            .add_filter("Segment CSV", &["csv", "txt"])
+            .set_title("Import Cut Segments CSV")
+            .pick_file();
+
+        let Some(path) = file else {
+            return Ok(None);
+        };
+
+        let content = std::fs::read_to_string(&path)
+            .map_err(|e| format!("Failed to read CSV file: {e}"))?;
+        let segments = parse_segments_csv_str(&content, max_duration);
+        if segments.is_empty() {
+            return Err("No valid segments found in selected CSV file.".to_string());
+        }
+        log::info!(
+            target: "media",
+            "Imported {} segments from CSV: {}",
+            segments.len(),
+            path.display()
+        );
+        Ok(Some(segments))
+    })
+    .await
+    .map_err(|e| format!("CSV import failed: {e}"))?
 }
 
 #[command]

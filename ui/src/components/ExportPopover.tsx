@@ -4,6 +4,7 @@ import {
   Layers,
   Zap,
   FileCode,
+  ListOrdered,
   Music,
   FolderOpen,
   RotateCcw,
@@ -25,6 +26,9 @@ interface ExportPopoverProps {
   onSeamlessMerge: () => void;
   onBatchExport: () => void;
   onExportNleTimeline: () => void;
+  onCopyChapters: () => void;
+  onExportSegmentsCsv: () => void;
+  onImportSegmentsCsv: () => void;
   onExportAudioOnly: (format?: string) => void;
   onOpenBatchQueue: () => void;
   onChangeContainerFormat: (format: ContainerFormat) => void;
@@ -46,6 +50,9 @@ export const ExportPopover: React.FC<ExportPopoverProps> = ({
   onSeamlessMerge,
   onBatchExport,
   onExportNleTimeline,
+  onCopyChapters,
+  onExportSegmentsCsv,
+  onImportSegmentsCsv,
   onExportAudioOnly,
   onOpenBatchQueue,
   onChangeContainerFormat,
@@ -113,7 +120,7 @@ export const ExportPopover: React.FC<ExportPopoverProps> = ({
       data-open={mounted}
       role="menu"
       aria-label={t("export.menuAria")}
-      className="popover-surface absolute right-0 top-[calc(100%+6px)] z-40 w-[296px] max-h-[calc(100vh-64px)] overflow-y-auto rounded-xl bg-[#1e2026] border border-white/[0.11] shadow-[0_18px_44px_rgba(0,0,0,0.6)] text-xs"
+      className="popover-surface absolute right-0 top-[calc(100%+6px)] z-40 w-[310px] max-h-[calc(100vh-64px)] overflow-y-auto rounded-xl bg-[#1e2026] border border-white/[0.11] shadow-[0_18px_44px_rgba(0,0,0,0.6)] text-xs"
     >
       <div className="p-1.5 space-y-0.5">
         <div className="px-2.5 pt-1 pb-1 text-[10px] font-medium text-[#6e7485]">
@@ -193,6 +200,42 @@ export const ExportPopover: React.FC<ExportPopoverProps> = ({
           </span>
           <span className="font-mono text-[10px] text-[#6e7485] shrink-0">.edl / .fcpxml</span>
         </button>
+
+        <div className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md text-[#eceef2]">
+          <span className="flex items-center gap-2 min-w-0">
+            <ListOrdered className="w-3.5 h-3.5 text-[#a1a6b4] shrink-0" />
+            <span className="truncate">{t("export.chaptersAndCsv")}</span>
+          </span>
+          <div className="inline-flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              role="menuitem"
+              disabled={actionDisabled || activeSegmentCount === 0}
+              onClick={() => runAndClose(onCopyChapters)}
+              className="px-1.5 py-0.5 rounded bg-[#262932] hover:bg-[#323642] border border-white/[0.08] text-[10px] text-[#d8dce6] hover:text-white disabled:opacity-40 active:scale-[0.96] transition-[transform,background-color,color] duration-150 cursor-pointer disabled:cursor-not-allowed"
+            >
+              {t("export.copyChapters")}
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              disabled={actionDisabled || activeSegmentCount === 0}
+              onClick={() => runAndClose(onExportSegmentsCsv)}
+              className="px-1.5 py-0.5 rounded bg-[#262932] hover:bg-[#323642] border border-white/[0.08] font-mono text-[10px] text-[#d8dce6] hover:text-white disabled:opacity-40 active:scale-[0.96] transition-[transform,background-color,color] duration-150 cursor-pointer disabled:cursor-not-allowed"
+            >
+              {t("export.exportCsv")}
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              disabled={actionDisabled}
+              onClick={() => runAndClose(onImportSegmentsCsv)}
+              className="px-1.5 py-0.5 rounded bg-[#262932] hover:bg-[#323642] border border-white/[0.08] text-[10px] text-[#d8dce6] hover:text-white disabled:opacity-40 active:scale-[0.96] transition-[transform,background-color,color] duration-150 cursor-pointer disabled:cursor-not-allowed"
+            >
+              {t("export.importCsv")}
+            </button>
+          </div>
+        </div>
 
         <div className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md text-[#eceef2]">
           <span className="flex items-center gap-2 min-w-0">

@@ -4,10 +4,11 @@ use serde::Serialize;
 use tauri::{command, AppHandle, Emitter};
 use snipflow::{
     batch_export_segments_with_progress, detect_silence_track_with_duration,
-    export_cmx3600_edl, export_fcpxml_with_meta, extract_audio_stream_cancellable,
-    extract_frame_snapshot, extract_merged_audio_segments, invert_silence_with_padding_and_filter,
-    is_audio_only_ext, lossless_cut_with_mode_cancellable, probe_audio_volume,
-    probe_media_summary, seamless_merge_with_progress, unique_output_path, CutMode, SnipFlowError,
+    export_cmx3600_edl_with_mode, export_fcpxml_full, export_segments_csv,
+    extract_audio_stream_cancellable, extract_frame_snapshot, extract_merged_audio_segments,
+    invert_silence_with_padding_and_filter, is_audio_only_ext,
+    lossless_cut_with_mode_cancellable, probe_audio_volume, probe_media_summary,
+    seamless_merge_with_progress, unique_output_path, CutMode, SnipFlowError,
 };
 
 static EXPORT_CANCEL: AtomicBool = AtomicBool::new(false);
@@ -510,14 +511,21 @@ pub async fn batch_queue_files_cmd(
                 let edl_fps = target_fps.round().clamp(1.0, 240.0) as u32;
                 let width = validation.width.unwrap_or(1920);
                 let height = validation.height.unwrap_or(1080);
-                let _ = export_cmx3600_edl(&src, &active, edl_fps, &edl_path);
-                let _ = export_fcpxml_with_meta(
+                let _ = export_cmx3600_edl_with_mode(
+                    &src,
+                    &active,
+                    edl_fps,
+                    validation.has_video,
+                    &edl_path,
+                );
+                let _ = export_fcpxml_full(
                     &src,
                     &active,
                     duration,
                     width,
                     height,
                     target_fps,
+                    validation.has_video,
                     &fcpxml_path,
                 );
             }
@@ -598,6 +606,7 @@ pub async fn export_nle_timeline_cmd(
     fps: Option<f64>,
     width: Option<u32>,
     height: Option<u32>,
+    has_video: Option<bool>,
 ) -> Result<NleExportResult, String> {
     tokio::task::spawn_blocking(move || {
         let src = PathBuf::from(&source_path);
@@ -620,18 +629,20 @@ pub async fn export_nle_timeline_cmd(
         let edl_fps = target_fps.round().clamp(1.0, 240.0) as u32;
         let target_width = width.unwrap_or(1920);
         let target_height = height.unwrap_or(1080);
+        let include_video = has_video.unwrap_or(true);
 
-        export_cmx3600_edl(&src, &segments, edl_fps, &edl_path).map_err(|e| {
+        export_cmx3600_edl_with_mode(&src, &segments, edl_fps, include_video, &edl_path).map_err(|e| {
             log::error!(target: "cut", "EDL export failed for {source_path}: {e}");
             e.to_string()
         })?;
-        export_fcpxml_with_meta(
+        export_fcpxml_full(
             &src,
             &segments,
             total_duration,
             target_width,
             target_height,
             target_fps,
+            include_video,
             &fcpxml_path,
         )
         .map_err(|e| {
@@ -641,11 +652,12 @@ pub async fn export_nle_timeline_cmd(
 
         log::info!(
             target: "cut",
-            "Exported NLE timeline ({} events, {}x{}@{:.3}fps) -> {}",
+            "Exported NLE timeline ({} events, {}x{}@{:.3}fps, video={}) -> {}",
             segments.len(),
             target_width,
             target_height,
             target_fps,
+            include_video,
             fcpxml_path.display()
         );
 
@@ -657,6 +669,43 @@ pub async fn export_nle_timeline_cmd(
     })
     .await
     .map_err(|e| format!("NLE timeline export failed: {e}"))?
+}
+
+#[command]
+pub async fn export_segments_csv_cmd(
+    source_path: String,
+    segments: Vec<(f64, f64)>,
+    output_dir_override: Option<String>,
+) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        let src = PathBuf::from(&source_path);
+        if !src.exists() {
+            return Err(format!("Source media not found: {source_path}"));
+        }
+
+        let stem = src.file_stem().unwrap_or_default().to_string_lossy();
+        let out_dir = match output_dir_override {
+            Some(d) => PathBuf::from(d),
+            None => src.parent().unwrap_or(PathBuf::from(".").as_path()).to_path_buf(),
+        };
+        std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+
+        let csv_path = unique_output_path(&out_dir.join(format!("{stem}_segments.csv")));
+        export_segments_csv(&segments, &csv_path).map_err(|e| {
+            log::error!(target: "cut", "CSV segments export failed for {source_path}: {e}");
+            e.to_string()
+        })?;
+
+        log::info!(
+            target: "cut",
+            "Exported {} segments CSV -> {}",
+            segments.len(),
+            csv_path.display()
+        );
+        Ok(csv_path.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| format!("Segments CSV export failed: {e}"))?
 }
 
 #[command]

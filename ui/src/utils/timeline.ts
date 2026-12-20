@@ -343,3 +343,62 @@ export function formatBitrate(bps?: number | null): string | null {
   if (bps >= 1_000_000) return `${(bps / 1_000_000).toFixed(2)} Mbps`;
   return `${Math.round(bps / 1_000)} kbps`;
 }
+
+export function formatYouTubeChapters(segments: [number, number][]): string {
+  const valid = segments.filter(
+    ([s, e]) => Number.isFinite(s) && Number.isFinite(e) && s >= 0 && e > s
+  );
+  if (valid.length === 0) return "";
+
+  const totalSec = valid.reduce((acc, [s, e]) => acc + (e - s), 0);
+  const useHours = totalSec >= 3600;
+  let cursor = 0;
+
+  return valid
+    .map(([s, e], idx) => {
+      const rounded = Math.max(0, Math.round(cursor));
+      const hh = Math.floor(rounded / 3600);
+      const mm = Math.floor((rounded % 3600) / 60);
+      const ss = rounded % 60;
+      const stamp = useHours
+        ? `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}:${String(ss).padStart(2, "0")}`
+        : `${String(mm).padStart(2, "0")}:${String(ss).padStart(2, "0")}`;
+      cursor += e - s;
+      return `${stamp} Part ${idx + 1}`;
+    })
+    .join("\n");
+}
+
+export function formatSegmentsCsv(segments: [number, number][]): string {
+  const lines = ["start,end,label"];
+  let clipIdx = 0;
+  for (const [s, e] of segments) {
+    if (!Number.isFinite(s) || !Number.isFinite(e) || s < 0 || e <= s) continue;
+    clipIdx += 1;
+    lines.push(`${s.toFixed(3)},${e.toFixed(3)},Clip ${clipIdx}`);
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+export function parseSegmentsCsv(content: string, maxDuration: number): [number, number][] {
+  const clean = content.replace(/^\uFEFF/, "");
+  const hasCap = Number.isFinite(maxDuration) && maxDuration > 0;
+  const parseCap = hasCap ? maxDuration : Number.MAX_SAFE_INTEGER;
+  const parsed: [number, number][] = [];
+
+  for (const rawLine of clean.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    const cols = line
+      .split(",")
+      .map((c) => c.trim().replace(/^"(.*)"$/, "$1").trim());
+    if (cols.length < 2) continue;
+
+    const start = parseTimecodeInput(cols[0], parseCap);
+    const end = parseTimecodeInput(cols[1], parseCap);
+    if (start === null || end === null || end <= start) continue;
+    parsed.push([start, end]);
+  }
+
+  return parsed.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+}

@@ -4,11 +4,13 @@ mod commands;
 
 use std::env;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Instant;
 use snipflow::{
-    detect_silence, export_cmx3600_edl, export_fcpxml_with_meta, get_duration, get_keyframes,
-    invert_silence_with_padding_and_filter, lossless_cut_with_mode, probe_audio_volume,
-    probe_media_summary, seamless_merge_with_mode, CutMode,
+    detect_silence, export_cmx3600_edl_with_mode, export_fcpxml_full, get_duration,
+    get_keyframes, invert_silence_with_padding_and_filter, lossless_cut_with_mode,
+    parse_time_spec, probe_audio_volume, probe_media_summary, seamless_merge_with_mode,
+    unique_output_path, CutMode,
 };
 
 #[cfg(target_os = "windows")]
@@ -67,15 +69,17 @@ fn export_cli_nle(video_path: &Path, active: &[(f64, f64)], duration: f64, out_d
     let edl_fps = target_fps.round().clamp(1.0, 240.0) as u32;
     let width = meta.as_ref().and_then(|v| v.width).unwrap_or(1920);
     let height = meta.as_ref().and_then(|v| v.height).unwrap_or(1080);
+    let has_video = meta.as_ref().map(|v| v.has_video).unwrap_or(true);
 
-    let _ = export_cmx3600_edl(video_path, active, edl_fps, &edl_file);
-    let _ = export_fcpxml_with_meta(
+    let _ = export_cmx3600_edl_with_mode(video_path, active, edl_fps, has_video, &edl_file);
+    let _ = export_fcpxml_full(
         video_path,
         active,
         duration,
         width,
         height,
         target_fps,
+        has_video,
         &xml_file,
     );
 }
@@ -84,19 +88,156 @@ fn print_cli_help() {
     println!("SnipFlow v{} - Media clipper and silence remover", env!("CARGO_PKG_VERSION"));
     println!();
     println!("USAGE:");
-    println!("  snipflow                                         Launch desktop GUI");
+    println!("  snipflow [file]                                  Launch desktop GUI (optionally open file)");
+    println!("  snipflow --open <file>                           Launch desktop GUI with file loaded");
+    println!("  snipflow --info <input> [--json]                 Inspect streams, codecs, and keyframes");
+    println!("  snipflow --cut <input> <start> <end> [output]    Trim a specific time range (sec or HH:MM:SS)");
     println!("  snipflow --cli <input> [output] [options]        Trim silences from a single file");
     println!("  snipflow --batch <dir_or_files...> [options]     Batch trim silences");
-    println!("  snipflow --snapshot <input> <sec> [output]       Extract frame snapshot");
+    println!("  snipflow --snapshot <input> <time> [output]      Extract frame snapshot (sec or HH:MM:SS)");
     println!("  snipflow --audio <input> [output.m4a/mp3]        Extract audio stream");
+    println!("  snipflow --version | -V                          Print version");
     println!();
-    println!("OPTIONS (--cli / --batch):");
+    println!("OPTIONS (--cli / --batch / --cut):");
     println!("  --out-dir <dir>       Output directory for --batch exports");
     println!("  --db <float>          Silence threshold in dB (default: auto via volumedetect)");
     println!("  --min-silence <sec>   Minimum silence duration in seconds (default: 0.5)");
     println!("  --padding <sec>       Speech margin kept around cuts in seconds (default: 0.06)");
     println!("  --mode <mode>         Cut mode: copy | smart | exact (default: smart)");
     println!("  --nle                 Also export .edl and .fcpxml timelines");
+}
+
+fn run_info_mode(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let mut input_path: Option<PathBuf> = None;
+    let mut as_json = false;
+
+    for arg in args {
+        match arg.as_str() {
+            "--json" => as_json = true,
+            flag if flag.starts_with('-') => {
+                return Err(format!("Unknown option for --info: {flag}").into());
+            }
+            path_arg => {
+                if input_path.is_none() {
+                    input_path = Some(PathBuf::from(path_arg));
+                }
+            }
+        }
+    }
+
+    let path = input_path.ok_or("Missing input file path for --info")?;
+    let (validation, audio_tracks) = probe_media_summary(&path)?;
+    if !validation.is_valid {
+        return Err(validation
+            .error_message
+            .unwrap_or_else(|| "Invalid media container".to_string())
+            .into());
+    }
+
+    let keyframes_count = if validation.has_video {
+        get_keyframes(&path).map(|k| k.len()).unwrap_or(0)
+    } else {
+        0
+    };
+
+    if as_json {
+        let payload = serde_json::json!({
+            "path": path.to_string_lossy(),
+            "validation": validation,
+            "audio_tracks": audio_tracks,
+            "keyframes_count": keyframes_count,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+    } else {
+        println!("File: {}", path.display());
+        println!(
+            "Format: {} | Duration: {:.3}s | Video: {} | Audio tracks: {} | Keyframes: {}",
+            validation.format_name,
+            validation.duration,
+            if validation.has_video {
+                format!(
+                    "{} {}x{} @ {:.3}fps",
+                    validation.video_codec.as_deref().unwrap_or("unknown"),
+                    validation.width.unwrap_or(0),
+                    validation.height.unwrap_or(0),
+                    validation.fps.unwrap_or(0.0)
+                )
+            } else {
+                "none (audio-only)".to_string()
+            },
+            audio_tracks.len(),
+            keyframes_count
+        );
+        if let Some(size) = validation.file_size_bytes {
+            print!("Size: {:.2} MB", (size as f64) / (1024.0 * 1024.0));
+            if let Some(bps) = validation.bit_rate {
+                print!(" | Bitrate: {} kbps", bps / 1000);
+            }
+            println!();
+        }
+    }
+
+    Ok(())
+}
+
+fn run_cut_mode(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let mut positional: Vec<String> = Vec::new();
+    let mut mode = CutMode::SmartCopy;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--mode" if i + 1 < args.len() => {
+                mode = parse_cut_mode_arg(&args[i + 1]);
+                i += 2;
+            }
+            arg if arg.starts_with('-') => {
+                return Err(format!("Unknown option for --cut: {arg}").into());
+            }
+            val => {
+                positional.push(val.to_string());
+                i += 1;
+            }
+        }
+    }
+
+    if positional.len() < 3 {
+        return Err("Usage: snipflow --cut <input> <start> <end> [output] [--mode copy|smart|exact]".into());
+    }
+
+    let input_path = PathBuf::from(&positional[0]);
+    let start = parse_time_spec(&positional[1])
+        .ok_or_else(|| format!("Invalid start time specification: {}", positional[1]))?;
+    let end = parse_time_spec(&positional[2])
+        .ok_or_else(|| format!("Invalid end time specification: {}", positional[2]))?;
+    if end <= start {
+        return Err(format!("End time ({end:.3}s) must be greater than start time ({start:.3}s)").into());
+    }
+
+    let raw_output = if positional.len() > 3 {
+        PathBuf::from(&positional[3])
+    } else {
+        let parent = input_path.parent().unwrap_or_else(|| Path::new("."));
+        let stem = input_path.file_stem().and_then(|s| s.to_str()).unwrap_or("clip");
+        let ext = input_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("mp4");
+        unique_output_path(&parent.join(format!("{stem}_cut.{ext}")))
+    };
+
+    let t0 = Instant::now();
+    lossless_cut_with_mode(&input_path, start, end, &raw_output, mode)?;
+    println!(
+        "Exported [{:.3}s -> {:.3}s] ({:?}) -> {} in {:.2}ms",
+        start,
+        end,
+        mode,
+        raw_output.display(),
+        t0.elapsed().as_secs_f64() * 1000.0
+    );
+    Ok(())
 }
 
 fn run_cli_mode(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
@@ -138,12 +279,12 @@ fn run_cli_mode(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 export_nle = true;
                 i += 1;
             }
-            arg if !arg.starts_with("--") => {
+            arg if !arg.starts_with('-') => {
                 positional.push(PathBuf::from(arg));
                 i += 1;
             }
-            _ => {
-                i += 1;
+            unknown => {
+                return Err(format!("Unknown option for --cli: {unknown}").into());
             }
         }
     }
@@ -321,7 +462,7 @@ fn run_batch_mode(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 export_nle = true;
                 i += 1;
             }
-            arg if !arg.starts_with("--") => {
+            arg if !arg.starts_with('-') => {
                 let p = PathBuf::from(arg);
                 if p.is_dir() {
                     if let Ok(entries) = std::fs::read_dir(&p) {
@@ -337,11 +478,13 @@ fn run_batch_mode(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 }
                 i += 1;
             }
-            _ => {
-                i += 1;
+            unknown => {
+                return Err(format!("Unknown option for --batch: {unknown}").into());
             }
         }
     }
+
+    input_targets.sort();
 
     if input_targets.is_empty() {
         return Err("No valid video files found for --batch processing.".into());
@@ -455,6 +598,8 @@ fn main() {
         if args.len() > 1 { "cli" } else { "gui" }
     );
 
+    let mut initial_gui_file: Option<String> = None;
+
     if args.len() > 1 {
         #[cfg(target_os = "windows")]
         attach_parent_console();
@@ -464,16 +609,43 @@ fn main() {
                 print_cli_help();
                 return;
             }
+            "--version" | "-V" => {
+                println!("snipflow {}", env!("CARGO_PKG_VERSION"));
+                return;
+            }
+            "--info" => {
+                if let Err(e) = run_info_mode(&args[2..]) {
+                    log::error!(target: "cli", "Info inspection failed: {e}");
+                    eprintln!("[!] Info failed: {e}");
+                    std::process::exit(1);
+                }
+                return;
+            }
+            "--cut" => {
+                if let Err(e) = run_cut_mode(&args[2..]) {
+                    log::error!(target: "cli", "Cut execution failed: {e}");
+                    eprintln!("[!] Cut failed: {e}");
+                    std::process::exit(1);
+                }
+                return;
+            }
+            "--open" => {
+                if args.len() < 3 {
+                    eprintln!("[!] Missing file path for --open");
+                    std::process::exit(1);
+                }
+                initial_gui_file = Some(args[2].clone());
+            }
             "--snapshot" => {
                 if args.len() < 4 {
-                    eprintln!("[!] Missing arguments for --snapshot: snipflow --snapshot <input> <sec> [output]");
+                    eprintln!("[!] Missing arguments for --snapshot: snipflow --snapshot <input> <time> [output]");
                     std::process::exit(1);
                 }
                 let input_path = PathBuf::from(&args[2]);
-                let sec = match args[3].parse::<f64>() {
-                    Ok(s) => s,
-                    Err(e) => {
-                        eprintln!("[!] Invalid timestamp seconds: {e}");
+                let sec = match parse_time_spec(&args[3]) {
+                    Some(s) => s,
+                    None => {
+                        eprintln!("[!] Invalid timestamp specification: {}", args[3]);
                         std::process::exit(1);
                     }
                 };
@@ -537,6 +709,9 @@ fn main() {
                 }
                 return;
             }
+            first if args.len() == 2 && is_supported_media_file(Path::new(first)) => {
+                initial_gui_file = Some(first.to_string());
+            }
             first if is_supported_media_file(Path::new(first)) => {
                 if let Err(e) = run_cli_mode(&args[1..]) {
                     log::error!(target: "cli", "Direct file execution failed: {e}");
@@ -545,13 +720,20 @@ fn main() {
                 }
                 return;
             }
+            unknown if unknown.starts_with("--") => {
+                eprintln!("[!] Unknown option: {unknown}");
+                print_cli_help();
+                std::process::exit(1);
+            }
             _ => {}
         }
     }
 
     tauri::Builder::default()
+        .manage(commands::media::InitialOpenFile(Mutex::new(initial_gui_file)))
         .invoke_handler(tauri::generate_handler![
             commands::media::check_environment_cmd,
+            commands::media::take_initial_file_cmd,
             commands::media::select_video_file_cmd,
             commands::media::select_video_files_cmd,
             commands::media::select_output_directory_cmd,
@@ -560,6 +742,7 @@ fn main() {
             commands::media::calibrate_silence_threshold_cmd,
             commands::media::rescan_silence_cmd,
             commands::media::extract_track_waveform_cmd,
+            commands::media::import_segments_csv_cmd,
             commands::media::scan_peak_highlights_cmd,
             commands::cut::lossless_cut_cmd,
             commands::cut::batch_export_segments_cmd,
@@ -567,6 +750,7 @@ fn main() {
             commands::cut::batch_queue_files_cmd,
             commands::cut::cancel_export_cmd,
             commands::cut::export_nle_timeline_cmd,
+            commands::cut::export_segments_csv_cmd,
             commands::cut::export_frame_snapshot_cmd,
             commands::cut::export_audio_only_cmd,
             commands::logs::get_logs_cmd,

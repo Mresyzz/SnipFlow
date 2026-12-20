@@ -289,7 +289,7 @@ fn push_audio_encoder_args(
             if allow_copy && is_m4a_audio_copy_compatible(source_codec) {
                 cmd.args(["-c:a", "copy"]);
             } else {
-                cmd.args(["-c:a", "aac", "-b:a", "192k"]);
+                cmd.args(["-c:a", "aac", "-b:a", "128k"]);
             }
         }
         _ => {
@@ -458,7 +458,7 @@ fn execute_single_cut_with_meta(
                 }
             }
             if meta.audio_codec.is_some() {
-                cmd.args(["-c:a", "aac", "-b:a", "192k"]);
+                cmd.args(["-c:a", "aac", "-b:a", "128k"]);
             }
             cmd.args(["-avoid_negative_ts", "make_zero"]);
             if is_mp4_family {
@@ -1116,10 +1116,18 @@ pub fn build_audio_concat_filter_script(
 
     let mut parts = Vec::with_capacity(valid.len() + 1);
     let mut labels = String::new();
-    for (idx, (s, e)) in valid.iter().enumerate() {
-        parts.push(format!(
-            "[0:a:{track_index}]atrim=start={s:.3}:end={e:.3},asetpts=PTS-STARTPTS[a{idx}]"
-        ));
+    for (idx, &(s, e)) in valid.iter().enumerate() {
+        let dur = e - s;
+        if dur >= 0.08 {
+            let fade_out_start = (dur - 0.010).max(0.0);
+            parts.push(format!(
+                "[0:a:{track_index}]atrim=start={s:.3}:end={e:.3},asetpts=PTS-STARTPTS,afade=t=in:st=0:d=0.010,afade=t=out:st={fade_out_start:.3}:d=0.010[a{idx}]"
+            ));
+        } else {
+            parts.push(format!(
+                "[0:a:{track_index}]atrim=start={s:.3}:end={e:.3},asetpts=PTS-STARTPTS[a{idx}]"
+            ));
+        }
         labels.push_str(&format!("[a{idx}]"));
     }
     parts.push(format!("{labels}concat=n={}:v=0:a=1[aout]", valid.len()));

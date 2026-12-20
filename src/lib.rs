@@ -11,9 +11,10 @@ pub use crate::core::cut::{
     CutMode,
 };
 pub use crate::core::ffmpeg::{
-    find_binary, get_audio_streams, get_duration, get_internal_bin_dir, parse_duration_tag_str,
-    parse_frame_rate, parse_time_base_den, probe_media_summary, run_command_cancellable,
-    summarize_command_stderr, validate_media_file, AudioStreamInfo, MediaContainerValidation,
+    find_binary, get_audio_streams, get_duration, get_internal_bin_dir, is_attached_pic_stream,
+    parse_duration_tag_str, parse_frame_rate, parse_time_base_den, parse_time_spec,
+    probe_media_summary, run_command_cancellable, summarize_command_stderr, validate_media_file,
+    AudioStreamInfo, MediaContainerValidation,
 };
 pub use crate::core::highlight::{
     build_highlight_segments, detect_peak_highlights, detect_visual_scene_highlights,
@@ -28,8 +29,11 @@ pub use crate::core::logger::{
     record_log, resolve_log_file_path, LogEntry, LogsSnapshot,
 };
 pub use crate::core::nle::{
-    export_cmx3600_edl, export_fcpxml, export_fcpxml_with_meta, generate_cmx3600_edl_string,
-    generate_fcpxml_string, generate_fcpxml_string_with_meta, seconds_to_smpte,
+    export_cmx3600_edl, export_cmx3600_edl_with_mode, export_fcpxml, export_fcpxml_full,
+    export_fcpxml_with_meta, export_segments_csv, generate_cmx3600_edl_string,
+    generate_cmx3600_edl_string_with_mode, generate_fcpxml_string, generate_fcpxml_string_full,
+    generate_fcpxml_string_with_meta, generate_segments_csv_string,
+    generate_youtube_chapters_string, parse_segments_csv_str, seconds_to_smpte,
 };
 pub use crate::core::silence::{
     detect_silence, detect_silence_track, detect_silence_track_with_duration,

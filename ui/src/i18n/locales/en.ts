@@ -349,6 +349,17 @@ export const en = {
   "inspector.fileSize": "File Size",
   "inspector.bitrate": "Bitrate",
   "inspector.audioReadyHint": "Ready for clean audio trimming and export",
+  "export.chaptersAndCsv": "Chapters & CSV",
+  "export.copyChapters": "Chapters",
+  "export.exportCsv": "CSV",
+  "export.importCsv": "Import",
+  "toast.chaptersCopied": "Copied YouTube chapters ({count})",
+  "toast.csvExported": "Exported segment markers (.csv)",
+  "toast.csvImported": "Imported {count} cut segments (Ctrl+Z to undo)",
+  "toast.csvImportFailed": "Could not import CSV segments",
+  "status.chaptersCopied": "Copied {count} chapter timestamps to clipboard",
+  "status.csvExported": "Saved segment markers CSV",
+  "status.csvImported": "Imported {count} segments from CSV (Ctrl+Z to undo)",
 } as const;
 
 export type TranslationKey = keyof typeof en;

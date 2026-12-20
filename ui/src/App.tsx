@@ -32,11 +32,14 @@ import {
   computeActiveSegmentsWithPadding,
   cutModeLabelKey,
   formatMediaBadge,
+  formatSegmentsCsv,
+  formatYouTubeChapters,
   insertSegmentSorted,
   isAudioOnlyFileName,
   isSupportedVideoFileName,
   loadSavedPrefs,
   mergeAdjacentSegments,
+  parseSegmentsCsv,
   savePrefs,
   utcNowString,
 } from "./utils/timeline";
@@ -90,6 +93,8 @@ export const App: React.FC = () => {
   const isTauri = isTauriRuntime();
   const browserFileInputRef = useRef<HTMLInputElement | null>(null);
   const browserBatchInputRef = useRef<HTMLInputElement | null>(null);
+  const browserCsvInputRef = useRef<HTMLInputElement | null>(null);
+  const initialFileCheckedRef = useRef<boolean>(false);
   const exportMenuTriggerRef = useRef<HTMLButtonElement | null>(null);
   const languageMenuTriggerRef = useRef<HTMLButtonElement | null>(null);
   const initialPrefsRef = useRef<SavedPrefs | null>(null);
@@ -723,6 +728,18 @@ export const App: React.FC = () => {
     },
     [noiseDb, minSilenceDuration, silencePaddingSec, pushToast, setStatusKey, replaceActiveBlobUrl, t]
   );
+
+  useEffect(() => {
+    if (initialFileCheckedRef.current || !isTauriRuntime()) return;
+    initialFileCheckedRef.current = true;
+    void invokeTauri<string | null>("take_initial_file_cmd")
+      .then((initialPath) => {
+        if (initialPath) {
+          void handleFileSelected(initialPath);
+        }
+      })
+      .catch(() => {});
+  }, [handleFileSelected]);
 
   const handleEnqueueBatchFiles = useCallback((paths: string[]) => {
     const valid = paths.filter(isSupportedVideoFileName);
@@ -1734,6 +1751,7 @@ export const App: React.FC = () => {
           fps: inspectionData?.validation?.fps ?? null,
           width: inspectionData?.validation?.width ?? null,
           height: inspectionData?.validation?.height ?? null,
+          hasVideo: !isAudioOnly,
         });
 
         setStatusKey("status.exportedNle", { count: res.events_count });
@@ -1771,6 +1789,135 @@ export const App: React.FC = () => {
     setStatusKey,
     t,
   ]);
+
+  const applyImportedSegments = useCallback(
+    (segments: [number, number][]) => {
+      if (segments.length === 0) {
+        pushToast({
+          variant: "warning",
+          title: t("toast.csvImportFailed"),
+        });
+        return;
+      }
+      pushUndoSnapshot(activeSegments);
+      setActiveSegments(segments);
+      setSelectedClipIndex(0);
+      setInPoint(segments[0][0]);
+      setOutPoint(segments[0][1]);
+      setStatusKey("status.csvImported", { count: segments.length });
+      setStatusTone("idle");
+      pushToast({
+        variant: "success",
+        title: t("toast.csvImported", { count: segments.length }),
+      });
+    },
+    [activeSegments, pushUndoSnapshot, pushToast, setStatusKey, t]
+  );
+
+  const handleCopyChapters = useCallback(async () => {
+    const segmentsToUse: [number, number][] =
+      activeSegments.length > 0
+        ? activeSegments
+        : duration > 0
+        ? [[inPoint ?? 0, outPoint ?? duration]]
+        : [];
+    const text = formatYouTubeChapters(segmentsToUse);
+    if (!text) return;
+
+    const ok = await copyTextToClipboard(text);
+    if (ok) {
+      setStatusKey("status.chaptersCopied", { count: segmentsToUse.length });
+      setStatusTone("idle");
+      pushToast({
+        variant: "success",
+        title: t("toast.chaptersCopied", { count: segmentsToUse.length }),
+      });
+    }
+  }, [activeSegments, duration, inPoint, outPoint, pushToast, setStatusKey, t]);
+
+  const handleExportSegmentsCsv = useCallback(async () => {
+    if (!filePath) return;
+    const segmentsToExport: [number, number][] =
+      activeSegments.length > 0
+        ? activeSegments
+        : duration > 0
+        ? [[inPoint ?? 0, outPoint ?? duration]]
+        : [];
+    if (segmentsToExport.length === 0) return;
+
+    try {
+      if (isTauriRuntime()) {
+        const csvPath = await invokeTauri<string>("export_segments_csv_cmd", {
+          sourcePath: filePath,
+          segments: segmentsToExport,
+          outputDirOverride: customOutputDir,
+        });
+        setStatusKey("status.csvExported");
+        setStatusTone("idle");
+        pushToast({
+          variant: "success",
+          title: t("toast.csvExported"),
+          filePath: csvPath,
+        });
+      } else {
+        const csvText = formatSegmentsCsv(segmentsToExport);
+        const blob = new Blob([csvText], { type: "text/csv;charset=utf-8" });
+        const url = URL.createObjectURL(blob);
+        const baseName = filePath.split(/[/\\]/).pop()?.replace(/\.[^.]+$/, "") || "segments";
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `${baseName}_segments.csv`;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        URL.revokeObjectURL(url);
+        setStatusKey("status.csvExported");
+        setStatusTone("idle");
+        pushToast({
+          variant: "success",
+          title: t("toast.csvExported"),
+        });
+      }
+    } catch (err) {
+      pushToast({
+        variant: "error",
+        title: t("status.nleExportFailed"),
+        description: String(err),
+      });
+    }
+  }, [
+    filePath,
+    activeSegments,
+    duration,
+    inPoint,
+    outPoint,
+    customOutputDir,
+    pushToast,
+    setStatusKey,
+    t,
+  ]);
+
+  const handleImportSegmentsCsv = useCallback(async () => {
+    if (!filePath) return;
+    if (isTauriRuntime()) {
+      try {
+        const imported = await invokeTauri<[number, number][] | null>("import_segments_csv_cmd", {
+          maxDuration: duration,
+        });
+        if (imported) {
+          applyImportedSegments(imported);
+        }
+      } catch (err) {
+        pushToast({
+          variant: "error",
+          title: t("toast.csvImportFailed"),
+          description: String(err),
+        });
+      }
+    } else {
+      browserCsvInputRef.current?.click();
+    }
+  }, [filePath, duration, applyImportedSegments, pushToast, t]);
 
   const handleExportFrameSnapshot = useCallback(async () => {
     if (!filePath) return;
@@ -2118,6 +2265,22 @@ export const App: React.FC = () => {
               }
             }}
           />
+          <input
+            id="app-csv-input"
+            name="segmentsCsv"
+            ref={browserCsvInputRef}
+            type="file"
+            accept=".csv,.txt,text/csv,text/plain"
+            className="hidden"
+            onChange={async (e) => {
+              const file = e.target.files?.[0];
+              if (file) {
+                const text = await file.text();
+                applyImportedSegments(parseSegmentsCsv(text, duration));
+                e.target.value = "";
+              }
+            }}
+          />
         </>
       )}
 
@@ -2366,6 +2529,9 @@ export const App: React.FC = () => {
               onSeamlessMerge={handleSeamlessMerge}
               onBatchExport={handleBatchExport}
               onExportNleTimeline={handleExportNleTimeline}
+              onCopyChapters={handleCopyChapters}
+              onExportSegmentsCsv={handleExportSegmentsCsv}
+              onImportSegmentsCsv={handleImportSegmentsCsv}
               onExportAudioOnly={handleExportAudioOnly}
               onOpenBatchQueue={() => setIsBatchQueueOpen(true)}
               onChangeContainerFormat={(fmt) => {

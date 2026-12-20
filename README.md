@@ -21,19 +21,24 @@
   <img src="assets/demo.gif" alt="SnipFlow Screenshot" width="90%" />
 </p>
 
+## Cut Modes
+
+| Mode | Speed | Accuracy | Re-encoding | Best For |
+| :--- | :--- | :--- | :--- | :--- |
+| **Smart Cut** (`smart_copy`) | Fast | Frame-accurate In/Out | Only partial leading GOP up to next I-frame | Default daily workflow |
+| **Lossless** (`stream_copy`) | Instant (`-c copy`) | Keyframe-snapped | None | Long recordings cut on I-frames |
+| **Exact** (`exact_frame`) | Moderate | Frame-accurate | Full re-encode (`libx264` CRF 18 / `libvpx-vp9`) | VFR sources or tight cuts |
+
 ## What It Does
 
-- **Cut Modes**:
-  - **Smart Cut (`smart_copy`)**: Re-encodes only the leading partial GOP up to the next keyframe, then stream-copies the rest.
-  - **Lossless (`stream_copy`)**: Direct `-c copy` cut with keyframe snapping.
-  - **Exact (`exact_frame`)**: Fast `libx264` (`-crf 18`) or `libvpx-vp9` (WebM) re-encode for frame-exact cuts or quirky VFR files.
 - **Silence Removal & Editing**:
-  - Runs `silencedetect` and `volumedetect` through an `85Hz–7800Hz` voice bandpass without touching the exported audio. Supports both video files and standalone audio formats (`mp3`, `wav`, `m4a`, `flac`, `ogg`, `aac`).
-  - Configurable speech padding (`±30ms` to `±200ms`), auto threshold calibration, rough-cut preview (`S` skips both silent and deleted gaps), selection loop (`R`), adjacent clip merge (`G`), click-gap restore on the timeline, recent file list, and per-file draft auto-save.
-  - Supports multi-file batch silence removal directly from the desktop queue (drop multiple files at once) with real-time per-item status and immediate export cancellation.
-- **Highlight Detection & NLE Export**:
-  - Combines EBU R128 loudness peaks (`120Hz–6000Hz`) and keyframe scene cuts (`-skip_frame nokey`) to jump or generate highlight clips.
-  - Exports **CMX 3600 `.edl`** and **FCPXML v1.9 `.fcpxml`** timelines, merges or batch-exports segments in parallel, exports gap-free clean audio (`.m4a`/`.mp3`/`.wav`) across kept clips, and saves frame snapshots (`.jpg`).
+  - Runs `silencedetect` and `volumedetect` through an `85Hz–7800Hz` voice bandpass without altering exported audio. Supports video containers and audio formats (`mp3`, `wav`, `m4a`, `flac`, `ogg`, `aac`), including audio files with embedded cover art.
+  - Configurable speech padding (`±30ms` to `±200ms`), auto threshold calibration, rough-cut preview (`S` skips both silent and deleted gaps), selection loop (`R`), adjacent clip merge (`G`), click-gap restore, recent file list, and per-file draft auto-save.
+  - Multi-file batch silence removal queue directly in the desktop UI with live per-item status and immediate subprocess cancellation.
+- **Highlights, Chapters & NLE Interchange**:
+  - Combines EBU R128 loudness peaks (`120Hz–6000Hz`) and keyframe scene cuts (`-skip_frame nokey`) to jump or build highlight reels.
+  - Exports frame-accurate **FCPXML v1.9** (23.976 / 29.97 / 59.94 / integer fps, plus `hasVideo="0"` for audio-only media) and **CMX 3600 `.edl`**.
+  - Copies formatted **YouTube chapters** to the clipboard, exports/imports LosslessCut-compatible **CSV cut segments**, merges clean audio with 10ms anti-click micro-fades, and saves frame snapshots (`.jpg`).
 
 ## Install
 
@@ -63,10 +68,14 @@ cargo install snipflow
 
 ```bash
 snipflow                                                          # Launch GUI
-snipflow --cli input.mp4 output.mp4 --padding 0.12 --mode smart
+snipflow video.mp4                                                # Open file in GUI (also works via "Open With")
+snipflow --info input.mp4 --json                                  # Inspect streams, codecs, and keyframes
+snipflow --cut input.mp4 00:12.5 01:05.0 out.mp4 --mode smart     # Trim range using seconds or HH:MM:SS
+snipflow --cli input.mp4 output.mp4 --padding 0.12 --mode smart   # Strip silences from one file
 snipflow --batch ./raw --out-dir ./out --db -32 --padding 0.06 --mode smart --nle
-snipflow --snapshot input.mp4 12.5 frame.jpg
+snipflow --snapshot input.mp4 00:12.5 frame.jpg
 snipflow --audio input.mp4 audio.m4a
+snipflow --version
 ```
 
 ## Shortcuts

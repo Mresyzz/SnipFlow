@@ -1,16 +1,20 @@
 use snipflow::{
     batch_export_segments_with_progress, build_audio_concat_filter_script,
     build_highlight_segments, check_keyframe_alignment, clear_logs,
-    compute_waveform_peaks_from_pcm_s16le, extract_merged_audio_segments, find_nearest_keyframe,
-    find_next_gop_boundary, format_utc_timestamp, generate_cmx3600_edl_string,
-    generate_fcpxml_string, generate_fcpxml_string_with_meta, get_logs_snapshot, init_logging,
-    invert_silence, invert_silence_with_padding, invert_silence_with_padding_and_filter,
+    compute_waveform_peaks_from_pcm_s16le, export_cmx3600_edl_with_mode,
+    export_fcpxml_full, export_segments_csv, extract_merged_audio_segments,
+    find_nearest_keyframe, find_next_gop_boundary, format_utc_timestamp,
+    generate_cmx3600_edl_string, generate_cmx3600_edl_string_with_mode, generate_fcpxml_string,
+    generate_fcpxml_string_full, generate_fcpxml_string_with_meta, generate_segments_csv_string,
+    generate_youtube_chapters_string, get_logs_snapshot, init_logging, invert_silence,
+    invert_silence_with_padding, invert_silence_with_padding_and_filter, is_attached_pic_stream,
     lossless_cut_with_mode, merge_and_dedup_peaks, parse_duration_tag_str, parse_ebur128_peaks,
     parse_frame_rate, parse_keyframe_frames_compact, parse_keyframe_packets_compact,
-    parse_showinfo_scene_peaks, parse_silencedetect_logs, parse_time_base_den,
-    parse_volumedetect_output, record_log, resolve_log_file_path, run_command_cancellable,
-    seamless_merge_with_progress, seconds_to_smpte, summarize_command_stderr, unique_output_path,
-    AudioStreamInfo, CutMode, MediaContainerValidation, SnipFlowError,
+    parse_segments_csv_str, parse_showinfo_scene_peaks, parse_silencedetect_logs,
+    parse_time_base_den, parse_time_spec, parse_volumedetect_output, record_log,
+    resolve_log_file_path, run_command_cancellable, seamless_merge_with_progress,
+    seconds_to_smpte, summarize_command_stderr, unique_output_path, AudioStreamInfo, CutMode,
+    MediaContainerValidation, SnipFlowError,
 };
 use std::path::Path;
 use std::process::Command;
@@ -185,7 +189,7 @@ fn test_nle_edl_and_fcpxml_generation() {
     assert!(xml.contains("<fcpxml version=\"1.9\">"));
     assert!(xml.contains("demo_lecture.mp4"));
     assert!(xml.contains("<asset-clip name=\"demo_lecture.mp4\""));
-    assert!(xml.contains("offset=\"0/1000s\" start=\"1000/1000s\" duration=\"2500/1000s\""));
+    assert!(xml.contains("offset=\"0s\" start=\"30/30s\" duration=\"75/30s\""));
 }
 
 #[test]
@@ -464,8 +468,8 @@ fn test_nle_fcpxml_uri_encoding_and_sequence_duration() {
     let xml = generate_fcpxml_string_with_meta(path, &segments, 10.0, 1920, 1080, 30.0);
 
     assert!(xml.contains("file:///D:/%E6%B5%8B%E8%AF%95%20%E7%9B%AE%E5%BD%95/my%20clip%20%231.mp4"));
-    assert!(xml.contains("<sequence format=\"r1\" duration=\"3999/1000s\">"));
-    assert!(xml.contains("offset=\"2666/1000s\" start=\"4500/1000s\" duration=\"1333/1000s\""));
+    assert!(xml.contains("<sequence format=\"r1\" duration=\"120/30s\">"));
+    assert!(xml.contains("offset=\"80/30s\" start=\"135/30s\" duration=\"40/30s\""));
 }
 
 #[test]
@@ -579,15 +583,16 @@ fn test_build_audio_concat_filter_script_and_validation() {
     assert!(build_audio_concat_filter_script(&[(2.0, 2.0), (5.0, 3.0)], 0).is_none());
 
     let script = build_audio_concat_filter_script(
-        &[(0.5, 1.5), (4.0, 4.0), (2.25, 3.75), (5.0, 6.5)],
+        &[(0.5, 1.5), (4.0, 4.0), (2.25, 3.75), (5.0, 6.5), (7.0, 7.05)],
         1,
     )
     .expect("valid segments should build filter script");
 
-    assert!(script.contains("[0:a:1]atrim=start=0.500:end=1.500,asetpts=PTS-STARTPTS[a0]"));
-    assert!(script.contains("[0:a:1]atrim=start=2.250:end=3.750,asetpts=PTS-STARTPTS[a1]"));
-    assert!(script.contains("[0:a:1]atrim=start=5.000:end=6.500,asetpts=PTS-STARTPTS[a2]"));
-    assert!(script.ends_with("[a0][a1][a2]concat=n=3:v=0:a=1[aout]"));
+    assert!(script.contains("[0:a:1]atrim=start=0.500:end=1.500,asetpts=PTS-STARTPTS,afade=t=in:st=0:d=0.010,afade=t=out:st=0.990:d=0.010[a0]"));
+    assert!(script.contains("[0:a:1]atrim=start=2.250:end=3.750,asetpts=PTS-STARTPTS,afade=t=in:st=0:d=0.010,afade=t=out:st=1.490:d=0.010[a1]"));
+    assert!(script.contains("[0:a:1]atrim=start=5.000:end=6.500,asetpts=PTS-STARTPTS,afade=t=in:st=0:d=0.010,afade=t=out:st=1.490:d=0.010[a2]"));
+    assert!(script.contains("[0:a:1]atrim=start=7.000:end=7.050,asetpts=PTS-STARTPTS[a3]"));
+    assert!(script.ends_with("[a0][a1][a2][a3]concat=n=4:v=0:a=1[aout]"));
 
     let existing = Path::new("Cargo.toml");
     let same_res = extract_merged_audio_segments(existing, &[(0.0, 1.0)], existing, None, None);
@@ -647,4 +652,115 @@ fn test_validation_new_fields_serde_compat() {
         serde_json::from_str(legacy_json).expect("legacy validation json should parse");
     assert_eq!(v.file_size_bytes, None);
     assert_eq!(v.bit_rate, None);
+}
+
+#[test]
+fn test_is_attached_pic_stream() {
+    let cover: serde_json::Value = serde_json::json!({ "default": 0, "attached_pic": 1 });
+    let normal_video: serde_json::Value = serde_json::json!({ "default": 1, "attached_pic": 0 });
+    let bool_cover: serde_json::Value = serde_json::json!({ "attached_pic": true });
+
+    assert!(is_attached_pic_stream(Some(&cover)));
+    assert!(is_attached_pic_stream(Some(&bool_cover)));
+    assert!(!is_attached_pic_stream(Some(&normal_video)));
+    assert!(!is_attached_pic_stream(None));
+}
+
+#[test]
+fn test_parse_time_spec() {
+    assert_eq!(parse_time_spec("0"), Some(0.0));
+    assert_eq!(parse_time_spec(" 12.5 "), Some(12.5));
+    assert_eq!(parse_time_spec("01:23.5"), Some(83.5));
+    assert_eq!(parse_time_spec("01:02:03.25"), Some(3723.25));
+
+    assert_eq!(parse_time_spec(""), None);
+    assert_eq!(parse_time_spec("-1.5"), None);
+    assert_eq!(parse_time_spec("+2.0"), None);
+    assert_eq!(parse_time_spec("NaN"), None);
+    assert_eq!(parse_time_spec("inf"), None);
+    assert_eq!(parse_time_spec("01:60"), None);
+    assert_eq!(parse_time_spec("01:60:00"), None);
+    assert_eq!(parse_time_spec("01:02:03:04"), None);
+    assert_eq!(parse_time_spec("1.5:00"), None);
+}
+
+#[test]
+fn test_fcpxml_frame_alignment_and_audio_only() {
+    let audio_path = Path::new("podcast.mp3");
+    let segs = vec![(0.0, 2.0), (5.0, 7.5)];
+    let xml = generate_fcpxml_string_full(audio_path, &segs, 10.0, 1920, 1080, 29.97, false);
+    assert!(xml.contains("frameDuration=\"1001/30000s\""));
+    assert!(xml.contains("hasVideo=\"0\" hasAudio=\"1\""));
+
+    let xml_23976 = generate_fcpxml_string_full(
+        Path::new("film.mov"),
+        &[(1.0, 2.0)],
+        10.0,
+        1920,
+        1080,
+        23.976,
+        true,
+    );
+    assert!(xml_23976.contains("frameDuration=\"1001/24000s\""));
+    assert!(xml_23976.contains("offset=\"0s\" start=\"24024/24000s\" duration=\"24024/24000s\""));
+    assert!(xml_23976.contains("hasVideo=\"1\" hasAudio=\"1\""));
+
+    let xml_true_24 = generate_fcpxml_string_full(
+        Path::new("film24.mov"),
+        &[(1.0, 2.0)],
+        10.0,
+        1920,
+        1080,
+        24.0,
+        true,
+    );
+    assert!(xml_true_24.contains("frameDuration=\"1/24s\""));
+
+    let edl_audio = generate_cmx3600_edl_string_with_mode("podcast.mp3", &segs, 30, false);
+    assert!(edl_audio.contains("001  AX       AA    C"));
+    assert!(!edl_audio.contains("AA/V"));
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let tmp_dir = std::env::temp_dir().join(format!("snipflow_nle_test_{stamp}"));
+    let out_edl = tmp_dir.join("out.edl");
+    let out_xml = tmp_dir.join("out.fcpxml");
+    export_cmx3600_edl_with_mode(audio_path, &segs, 30, false, &out_edl).unwrap();
+    export_fcpxml_full(audio_path, &segs, 10.0, 1920, 1080, 60.0, false, &out_xml).unwrap();
+    assert!(std::fs::read_to_string(&out_edl).unwrap().contains("AA  "));
+    assert!(std::fs::read_to_string(&out_xml).unwrap().contains("frameDuration=\"1/60s\""));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_youtube_chapters_and_segments_csv_roundtrip() {
+    let short_segs = vec![(1.0, 4.0), (10.0, 22.0), (30.0, 35.0)];
+    let chapters_short = generate_youtube_chapters_string(&short_segs);
+    assert_eq!(chapters_short, "00:00 Part 1\n00:03 Part 2\n00:15 Part 3");
+
+    let long_segs = vec![(0.0, 3600.0), (3610.0, 3675.0)];
+    let chapters_long = generate_youtube_chapters_string(&long_segs);
+    assert_eq!(chapters_long, "00:00:00 Part 1\n01:00:00 Part 2");
+
+    let csv = generate_segments_csv_string(&short_segs);
+    assert!(csv.starts_with("start,end,label\n"));
+    assert!(csv.contains("1.000,4.000,Clip 1"));
+    assert!(csv.contains("10.000,22.000,Clip 2"));
+
+    let mixed_csv = "\u{feff}# LosslessCut style CSV\nstart,end,name\n00:10.0,00:22.0,\"Intro\"\n1.0,4.0,Hook\nbad,row\n30.0,99.0,Trailing\n5.0,5.0,Empty\n";
+    let parsed = parse_segments_csv_str(mixed_csv, 40.0);
+    assert_eq!(parsed, vec![(1.0, 4.0), (10.0, 22.0), (30.0, 40.0)]);
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let tmp_dir = std::env::temp_dir().join(format!("snipflow_csv_test_{stamp}"));
+    let csv_path = tmp_dir.join("nested").join("cuts.csv");
+    export_segments_csv(&short_segs, &csv_path).unwrap();
+    let disk_parsed = parse_segments_csv_str(&std::fs::read_to_string(&csv_path).unwrap(), 0.0);
+    assert_eq!(disk_parsed, short_segs);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

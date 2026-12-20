@@ -47,6 +47,72 @@ fn extract_language_tag(tags: Option<&serde_json::Value>) -> Option<String> {
     }
 }
 
+pub fn parse_time_spec(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') || trimmed.starts_with('+') {
+        return None;
+    }
+
+    let parts: Vec<&str> = trimmed.split(':').collect();
+    if parts.len() > 3 {
+        return None;
+    }
+
+    let parse_non_neg_decimal = |s: &str, allow_fraction: bool| -> Option<f64> {
+        let p = s.trim();
+        if p.is_empty() {
+            return None;
+        }
+        let mut dot_seen = false;
+        let mut digit_seen = false;
+        for ch in p.chars() {
+            if ch.is_ascii_digit() {
+                digit_seen = true;
+            } else if ch == '.' && allow_fraction && !dot_seen {
+                dot_seen = true;
+            } else {
+                return None;
+            }
+        }
+        if !digit_seen {
+            return None;
+        }
+        let v = p.parse::<f64>().ok()?;
+        (v.is_finite() && v >= 0.0).then_some(v)
+    };
+
+    let total = match parts.as_slice() {
+        [sec_str] => parse_non_neg_decimal(sec_str, true)?,
+        [min_str, sec_str] => {
+            let mm = parse_non_neg_decimal(min_str, false)?;
+            let ss = parse_non_neg_decimal(sec_str, true)?;
+            if ss >= 60.0 {
+                return None;
+            }
+            mm * 60.0 + ss
+        }
+        [hr_str, min_str, sec_str] => {
+            let hh = parse_non_neg_decimal(hr_str, false)?;
+            let mm = parse_non_neg_decimal(min_str, false)?;
+            let ss = parse_non_neg_decimal(sec_str, true)?;
+            if mm >= 60.0 || ss >= 60.0 {
+                return None;
+            }
+            hh * 3600.0 + mm * 60.0 + ss
+        }
+        _ => return None,
+    };
+
+    total.is_finite().then_some(total)
+}
+
+pub fn is_attached_pic_stream(disposition: Option<&serde_json::Value>) -> bool {
+    let Some(val) = disposition.and_then(|d| d.get("attached_pic")) else {
+        return false;
+    };
+    val.as_i64() == Some(1) || val.as_u64() == Some(1) || val.as_bool() == Some(true)
+}
+
 pub fn parse_duration_tag_str(raw: &str) -> Option<f64> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("n/a") {
@@ -452,6 +518,7 @@ struct FFprobeStreamSection {
     r_frame_rate: Option<String>,
     time_base: Option<String>,
     duration: Option<String>,
+    disposition: Option<serde_json::Value>,
     tags: Option<serde_json::Value>,
 }
 
@@ -631,6 +698,9 @@ pub fn probe_media_summary(video_path: &Path) -> Result<(MediaContainerValidatio
 
             match s.codec_type.as_deref() {
                 Some("video") if !has_video => {
+                    if is_attached_pic_stream(s.disposition.as_ref()) {
+                        continue;
+                    }
                     has_video = true;
                     video_codec = s.codec_name;
                     video_profile = s.profile;

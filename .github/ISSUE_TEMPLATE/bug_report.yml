@@ -1,0 +1,46 @@
+name: Bug Report
+description: Report a crash, export error, or timeline bug in SnipFlow
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: SnipFlow Version & OS
+      description: e.g. v0.8.0 on Windows 11 / macOS 15 / Ubuntu 24.04
+      placeholder: v0.8.0 / Windows 11
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: What happened & how to reproduce
+      description: Include the cut mode (Smart Cut / Lossless / Exact) and steps to trigger the issue.
+      placeholder: |
+        1. Open input.mp4
+        2. Run Strip Silence / Merge & Export (Smart Cut)
+        3. ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: media_info
+    attributes:
+      label: Media info (optional)
+      description: Paste output from `snipflow --info <file>` or the Media Info modal (`Ctrl+I`).
+    validations:
+      required: false
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Application logs (optional)
+      description: |
+        Paste relevant lines from Logs (`Ctrl+Shift+L`) or `snipflow.log`:
+        - Windows: `%LOCALAPPDATA%\SnipFlow\logs\snipflow.log`
+        - macOS: `~/Library/Logs/SnipFlow/snipflow.log`
+        - Linux: `~/.local/share/snipflow/logs/snipflow.log`
+      render: text
+    validations:
+      required: false
