@@ -3,6 +3,7 @@ import { X, Film, Volume2, Layers, CheckCircle2, Copy, Check } from "lucide-reac
 import { MediaInspection, AudioVolumeProfile } from "../types";
 import { useI18n } from "../i18n";
 import { copyTextToClipboard } from "../utils/clipboard";
+import { formatBitrate, formatFileSize } from "../utils/timeline";
 
 interface MediaInspectorModalProps {
   isOpen: boolean;
@@ -68,6 +69,9 @@ export const MediaInspectorModal: React.FC<MediaInspectorModalProps> = ({
   const keyframeCount = inspection.keyframes.length;
   const avgGopSec = keyframeCount > 1 ? (duration / keyframeCount).toFixed(2) : "--";
   const savedPercent = duration > 0 ? ((savedSec / duration) * 100).toFixed(1) : "0";
+  const fileSizeLabel = formatFileSize(validation?.file_size_bytes);
+  const bitrateLabel = formatBitrate(validation?.bit_rate);
+  const isAudioOnly = Boolean(validation && !validation.has_video && validation.has_audio);
 
   const handleCopyPath = async () => {
     if (!inspection.path) return;
@@ -137,6 +141,20 @@ export const MediaInspectorModal: React.FC<MediaInspectorModalProps> = ({
               >
                 {inspection.path}
               </div>
+              {(fileSizeLabel || bitrateLabel) && (
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-0.5 mt-1 text-[10px] text-[#8d94a5] font-mono tabular-nums">
+                  {fileSizeLabel && (
+                    <span>
+                      {t("inspector.fileSize")}: {fileSizeLabel}
+                    </span>
+                  )}
+                  {bitrateLabel && (
+                    <span>
+                      {t("inspector.bitrate")}: {bitrateLabel}
+                    </span>
+                  )}
+                </div>
+              )}
             </div>
             <button
               type="button"
@@ -154,61 +172,75 @@ export const MediaInspectorModal: React.FC<MediaInspectorModalProps> = ({
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
-            <div className="p-4 rounded-lg bg-[#16171b] border border-white/[0.06] space-y-2.5">
-              <div className="flex items-center gap-2 text-[#eceef2] font-medium pb-2 border-b border-white/[0.06]">
-                <Film className="w-3.5 h-3.5 text-[#a1a6b4]" />
-                <span>{t("inspector.videoStream")}</span>
-              </div>
-              <div className="space-y-2 text-[11px] tabular-nums">
-                <div className="flex justify-between">
-                  <span className="text-[#6e7485]">{t("inspector.codec")}</span>
-                  <span className="font-mono text-[#eceef2] font-medium">
-                    {validation?.video_codec?.toUpperCase() || "N/A"}
-                  </span>
+            {!isAudioOnly && (
+              <div className="p-4 rounded-lg bg-[#16171b] border border-white/[0.06] space-y-2.5">
+                <div className="flex items-center gap-2 text-[#eceef2] font-medium pb-2 border-b border-white/[0.06]">
+                  <Film className="w-3.5 h-3.5 text-[#a1a6b4]" />
+                  <span>{t("inspector.videoStream")}</span>
                 </div>
-                {validation?.video_profile && (
+                <div className="space-y-2 text-[11px] tabular-nums">
                   <div className="flex justify-between">
-                    <span className="text-[#6e7485]">{t("inspector.profile")}</span>
-                    <span className="font-mono text-[#d8dce6]">{validation.video_profile}</span>
+                    <span className="text-[#6e7485]">{t("inspector.codec")}</span>
+                    <span className="font-mono text-[#eceef2] font-medium">
+                      {validation?.video_codec?.toUpperCase() || "N/A"}
+                    </span>
                   </div>
-                )}
-                <div className="flex justify-between">
-                  <span className="text-[#6e7485]">{t("inspector.resolution")}</span>
-                  <span className="font-mono text-[#d8dce6]">
-                    {validation?.width && validation?.height
-                      ? `${validation.width} × ${validation.height}`
-                      : "N/A"}
-                  </span>
-                </div>
-                {typeof validation?.fps === "number" && Number.isFinite(validation.fps) && (
+                  {validation?.video_profile && (
+                    <div className="flex justify-between">
+                      <span className="text-[#6e7485]">{t("inspector.profile")}</span>
+                      <span className="font-mono text-[#d8dce6]">{validation.video_profile}</span>
+                    </div>
+                  )}
                   <div className="flex justify-between">
-                    <span className="text-[#6e7485]">{t("inspector.frameRate")}</span>
-                    <span className="font-mono text-[#d8dce6]">{validation.fps} fps</span>
+                    <span className="text-[#6e7485]">{t("inspector.resolution")}</span>
+                    <span className="font-mono text-[#d8dce6]">
+                      {validation?.width && validation?.height
+                        ? `${validation.width} × ${validation.height}`
+                        : "N/A"}
+                    </span>
                   </div>
-                )}
-                <div className="flex justify-between">
-                  <span className="text-[#6e7485]">{t("inspector.duration")}</span>
-                  <span className="font-mono text-[#d8dce6]">
-                    {duration.toFixed(2)}s ({formatTime(duration)})
-                  </span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-[#6e7485]">{t("inspector.keyframes")}</span>
-                  <span className="font-mono text-[#d8dce6]">{keyframeCount}</span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-[#6e7485]">{t("inspector.avgGop")}</span>
-                  <span className="font-mono text-[#d8dce6]">~{avgGopSec}s</span>
+                  {typeof validation?.fps === "number" && Number.isFinite(validation.fps) && (
+                    <div className="flex justify-between">
+                      <span className="text-[#6e7485]">{t("inspector.frameRate")}</span>
+                      <span className="font-mono text-[#d8dce6]">{validation.fps} fps</span>
+                    </div>
+                  )}
+                  <div className="flex justify-between">
+                    <span className="text-[#6e7485]">{t("inspector.duration")}</span>
+                    <span className="font-mono text-[#d8dce6]">
+                      {duration.toFixed(2)}s ({formatTime(duration)})
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-[#6e7485]">{t("inspector.keyframes")}</span>
+                    <span className="font-mono text-[#d8dce6]">{keyframeCount}</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-[#6e7485]">{t("inspector.avgGop")}</span>
+                    <span className="font-mono text-[#d8dce6]">~{avgGopSec}s</span>
+                  </div>
                 </div>
               </div>
-            </div>
+            )}
 
-            <div className="p-4 rounded-lg bg-[#16171b] border border-white/[0.06] space-y-2.5">
+            <div
+              className={`p-4 rounded-lg bg-[#16171b] border border-white/[0.06] space-y-2.5 ${
+                isAudioOnly ? "md:col-span-2" : ""
+              }`}
+            >
               <div className="flex items-center gap-2 text-[#eceef2] font-medium pb-2 border-b border-white/[0.06]">
                 <Volume2 className="w-3.5 h-3.5 text-[#a1a6b4]" />
                 <span>{t("inspector.audioStream")}</span>
               </div>
               <div className="space-y-2 text-[11px] tabular-nums">
+                {isAudioOnly && (
+                  <div className="flex justify-between">
+                    <span className="text-[#6e7485]">{t("inspector.duration")}</span>
+                    <span className="font-mono text-[#d8dce6]">
+                      {duration.toFixed(2)}s ({formatTime(duration)})
+                    </span>
+                  </div>
+                )}
                 <div className="flex justify-between">
                   <span className="text-[#6e7485]">{t("inspector.codec")}</span>
                   <span className="font-mono text-[#eceef2] font-medium">
@@ -280,7 +312,7 @@ export const MediaInspectorModal: React.FC<MediaInspectorModalProps> = ({
         <div className="px-5 py-3 border-t border-white/[0.07] bg-[#16171b] flex items-center justify-between">
           <div className="flex items-center gap-1.5 text-[#a1a6b4] text-[11px]">
             <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
-            <span>{t("inspector.readyHint")}</span>
+            <span>{isAudioOnly ? t("inspector.audioReadyHint") : t("inspector.readyHint")}</span>
           </div>
           <button
             type="button"

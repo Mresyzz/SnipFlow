@@ -24,6 +24,9 @@ pub enum SnipFlowError {
     #[error("Parse error: {0}")]
     ParseError(String),
 
+    #[error("Export cancelled")]
+    Cancelled,
+
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }

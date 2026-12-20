@@ -130,7 +130,7 @@ const ToastItem: React.FC<{
           </div>
 
           {toast.description && (
-            <p className="text-[11px] text-[#a1a6b4] mt-0.5 leading-relaxed break-words">
+            <p className="text-[11px] text-[#a1a6b4] mt-0.5 leading-relaxed break-words max-h-24 overflow-y-auto">
               {toast.description}
             </p>
           )}

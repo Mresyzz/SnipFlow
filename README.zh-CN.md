@@ -27,12 +27,13 @@
   - **智能剪辑（`smart_copy`）**：入点落在关键帧之间时，只重编码开头到下一个关键帧的半截 GOP，其余主体走流拷贝拼接。
   - **无损直切（`stream_copy`）**：直接 `-c copy` 截取封装，带关键帧对齐提示与磁吸吸附。
   - **逐帧精确（`exact_frame`）**：使用 `libx264`（`-crf 18`，WebM 下为 `libvpx-vp9`）快速重编码，适合必须卡死单帧或异常 VFR 视频。
-- **静音检测与剔除**：
-  - 检测阶段挂载 `85Hz–7800Hz` 语音频段滤波，降低低频底噪误判；导出成品不改原音轨。
-  - 语音两端默认保留 60ms 余量并过滤短于 0.2s 的杂音；支持一键测算阈值、跳过静音预览、选区循环预览与多音轨切换。
+- **静音检测与剪辑体验**：
+  - 检测阶段挂载 `85Hz–7800Hz` 语音频段滤波，降低低频底噪误判；导出成品不改原音轨。同时支持视频与常见纯音频格式（`mp3`、`wav`、`m4a`、`flac`、`ogg`、`aac`）。
+  - 支持多档语音前后留白（`±30ms`–`±200ms`）、一键测算阈值、成片效果预览（`S` 跳过静音与已删片段）、选区循环预览（`R`）、相邻片段合并（`G`）、时间轴空隙点击恢复、最近文件列表与剪辑草稿本地自动保存。
+  - 支持桌面端一次性拖入多个音视频开启批量队列处理，带逐文件实时状态及运行中随时秒级取消。
 - **高光标记与 NLE 工程**：
   - 结合频段响度峰值（`120Hz–6000Hz`）和关键帧画面突变（`-skip_frame nokey`）标记候选高光并生成集锦片段。
-  - 导出 **CMX 3600 `.edl`** 与 **FCPXML v1.9 `.fcpxml`**；支持多线程并发批切/合并、提取音频（`.m4a`/`.mp3`/`.wav`）及单帧截图（`.jpg`）。
+  - 导出 **CMX 3600 `.edl`** 与 **FCPXML v1.9 `.fcpxml`**；支持多线程并发批切/合并、保留片段无缝提取干净音轨（`.m4a`/`.mp3`/`.wav`）及单帧截图（`.jpg`）。
 
 ## 安装方式
 
@@ -62,8 +63,8 @@ cargo install snipflow
 
 ```bash
 snipflow                                                          # 启动桌面端
-snipflow --cli input.mp4 output.mp4                               # 单文件自动去静音
-snipflow --batch ./raw --out-dir ./out --db -32 --mode smart --nle
+snipflow --cli input.mp4 output.mp4 --padding 0.12 --mode smart
+snipflow --batch ./raw --out-dir ./out --db -32 --padding 0.06 --mode smart --nle
 snipflow --snapshot input.mp4 12.5 frame.jpg
 snipflow --audio input.mp4 audio.m4a
 ```
@@ -82,10 +83,11 @@ snipflow --audio input.mp4 audio.m4a
 | `M` | 静音 / 取消静音 |
 | `I` / `O` | 设入点 / 出点 |
 | `X` | 在指针处切分片段 |
+| `G` | 与下一片段合并 |
 | `Delete` / `Backspace` | 移除选中片段 |
 | `[` / `]` | 切换上一个 / 下一个有效片段 |
 | `H` | 跳到下一高光时刻 |
-| `+` / `-` | 缩放时间轴 |
+| `+` / `-` / `0` | 缩放时间轴 / 重置缩放 (`1x`) |
 | `Ctrl + Z` / `Ctrl + Y` | 撤销 / 重做片段编辑 |
 | `Ctrl + O` | 打开或切换视频 |
 | `Ctrl + I` | 开关媒体信息面板 |

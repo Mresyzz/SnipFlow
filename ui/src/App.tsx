@@ -8,19 +8,35 @@ import { ExportPopover } from "./components/ExportPopover";
 import { LanguagePopover } from "./components/LanguagePopover";
 import { ShortcutsModal } from "./components/ShortcutsModal";
 import { LogsModal } from "./components/LogsModal";
+import { BatchQueueModal } from "./components/BatchQueueModal";
 import { ToastContainer, ToastMessage, ToastVariant } from "./components/ToastContainer";
 import { useShortcuts } from "./hooks/useShortcuts";
 import { TranslationKey, useI18n } from "./i18n";
-import { convertTauriFileSrc, invokeTauri, isTauriRuntime } from "./utils/tauri";
+import { convertTauriFileSrc, invokeTauri, isTauriRuntime, listenTauriEvent } from "./utils/tauri";
 import { copyTextToClipboard } from "./utils/clipboard";
+import {
+  areSegmentListsEqual,
+  deleteClipDraft,
+  loadClipDraft,
+  loadRecentFiles,
+  RecentFileEntry,
+  recordRecentFile,
+  removeRecentFile,
+  saveClipDraft,
+} from "./utils/drafts";
 import {
   SavedPrefs,
   buildExportFilePath,
   buildHighlightSegmentsFromPeaks,
+  clampSegmentBounds,
   computeActiveSegmentsWithPadding,
   cutModeLabelKey,
   formatMediaBadge,
+  insertSegmentSorted,
+  isAudioOnlyFileName,
+  isSupportedVideoFileName,
   loadSavedPrefs,
+  mergeAdjacentSegments,
   savePrefs,
   utcNowString,
 } from "./utils/timeline";
@@ -28,6 +44,8 @@ import {
   MediaInspection,
   CutResult,
   BatchExportResult,
+  BatchQueueItemResult,
+  BatchQueueResult,
   SeamlessMergeResult,
   NleExportResult,
   SnapshotResult,
@@ -35,8 +53,10 @@ import {
   EnvironmentStatus,
   AudioStreamInfo,
   AudioVolumeProfile,
+  ClipDraft,
   ContainerFormat,
   CutMode,
+  ExportProgressPayload,
   LogEntry,
   LogsSnapshot,
 } from "./types";
@@ -53,6 +73,7 @@ import {
   Info,
   Languages,
   ScrollText,
+  X,
 } from "lucide-react";
 
 type StatusParamValue =
@@ -68,6 +89,7 @@ export const App: React.FC = () => {
   const { t, currentLocaleOption } = useI18n();
   const isTauri = isTauriRuntime();
   const browserFileInputRef = useRef<HTMLInputElement | null>(null);
+  const browserBatchInputRef = useRef<HTMLInputElement | null>(null);
   const exportMenuTriggerRef = useRef<HTMLButtonElement | null>(null);
   const languageMenuTriggerRef = useRef<HTMLButtonElement | null>(null);
   const initialPrefsRef = useRef<SavedPrefs | null>(null);
@@ -88,6 +110,7 @@ export const App: React.FC = () => {
   const [skipSilencePreview, setSkipSilencePreview] = useState<boolean>(false);
   const [loopSelection, setLoopSelection] = useState<boolean>(false);
   const [isMuted, setIsMuted] = useState<boolean>(false);
+  const [volume, setVolume] = useState<number>(initialPrefsRef.current.volume);
 
   const [keyframes, setKeyframes] = useState<number[]>([]);
   const [silenceIntervals, setSilenceIntervals] = useState<[number, number][]>([]);
@@ -111,6 +134,9 @@ export const App: React.FC = () => {
   const [minSilenceDuration, setMinSilenceDuration] = useState<number>(
     initialPrefsRef.current.minSilenceDuration
   );
+  const [silencePaddingSec, setSilencePaddingSec] = useState<number>(
+    initialPrefsRef.current.silencePaddingSec
+  );
   const [zoomLevel, setZoomLevel] = useState<number>(1);
   const [customOutputDir, setCustomOutputDir] = useState<string | null>(null);
 
@@ -125,6 +151,14 @@ export const App: React.FC = () => {
   const [isExportMenuOpen, setIsExportMenuOpen] = useState<boolean>(false);
   const [isLanguageMenuOpen, setIsLanguageMenuOpen] = useState<boolean>(false);
   const [isLogsOpen, setIsLogsOpen] = useState<boolean>(false);
+  const [isBatchQueueOpen, setIsBatchQueueOpen] = useState<boolean>(false);
+  const [batchQueueFiles, setBatchQueueFiles] = useState<string[]>([]);
+  const [isBatchQueueRunning, setIsBatchQueueRunning] = useState<boolean>(false);
+  const [batchLiveItems, setBatchLiveItems] = useState<Record<string, BatchQueueItemResult>>({});
+  const [batchQueueResult, setBatchQueueResult] = useState<BatchQueueResult | null>(null);
+  const [pendingDraft, setPendingDraft] = useState<ClipDraft | null>(null);
+  const [recentFiles, setRecentFiles] = useState<RecentFileEntry[]>(() => loadRecentFiles());
+  const [exportProgress, setExportProgress] = useState<ExportProgressPayload | null>(null);
   const [logEntries, setLogEntries] = useState<LogEntry[]>([]);
   const [logFilePath, setLogFilePath] = useState<string | null>(null);
   const [isLoadingLogs, setIsLoadingLogs] = useState<boolean>(false);
@@ -142,8 +176,11 @@ export const App: React.FC = () => {
   const selectedClipIndexRef = useRef<number | null>(selectedClipIndex);
   selectedClipIndexRef.current = selectedClipIndex;
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const draftSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const toastSeqRef = useRef<number>(0);
   const blobUrlRef = useRef<string | null>(null);
+  const isExportingRef = useRef<boolean>(false);
+  isExportingRef.current = isExporting || isBatchQueueRunning;
   const isLogsOpenRef = useRef<boolean>(isLogsOpen);
   isLogsOpenRef.current = isLogsOpen;
   const localLogSeqRef = useRef<number>(1);
@@ -169,15 +206,20 @@ export const App: React.FC = () => {
       cutMode,
       noiseDb,
       minSilenceDuration,
+      silencePaddingSec,
       isMagneticSnapEnabled,
       containerFormat,
+      volume,
     });
-  }, [cutMode, noiseDb, minSilenceDuration, isMagneticSnapEnabled, containerFormat]);
+  }, [cutMode, noiseDb, minSilenceDuration, silencePaddingSec, isMagneticSnapEnabled, containerFormat, volume]);
 
   useEffect(() => {
     return () => {
       if (debounceTimerRef.current) {
         clearTimeout(debounceTimerRef.current);
+      }
+      if (draftSaveTimerRef.current) {
+        clearTimeout(draftSaveTimerRef.current);
       }
       if (blobUrlRef.current) {
         URL.revokeObjectURL(blobUrlRef.current);
@@ -185,6 +227,110 @@ export const App: React.FC = () => {
       }
     };
   }, []);
+
+  useEffect(() => {
+    const fileLabel = filePath ? filePath.split(/[/\\]/).pop() : null;
+    if (!fileLabel) {
+      document.title = "SnipFlow";
+      return;
+    }
+    if (isExporting && exportProgress && exportProgress.total > 0) {
+      const pct = Math.min(100, Math.round((exportProgress.completed / exportProgress.total) * 100));
+      document.title = `[${pct}%] ${fileLabel} — SnipFlow`;
+      return;
+    }
+    document.title = `${fileLabel} — SnipFlow`;
+  }, [filePath, isExporting, exportProgress]);
+
+  useEffect(() => {
+    if (!isExporting && !isBatchQueueRunning) return;
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", handleBeforeUnload);
+    return () => window.removeEventListener("beforeunload", handleBeforeUnload);
+  }, [isExporting, isBatchQueueRunning]);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let active = true;
+    let unlistenProgress: (() => void) | null = null;
+    let unlistenBatchItem: (() => void) | null = null;
+    void listenTauriEvent<ExportProgressPayload>("snipflow://export-progress", (payload) => {
+      if (active) {
+        setExportProgress(payload);
+      }
+    })
+      .then((fn) => {
+        if (active) {
+          unlistenProgress = fn;
+        } else {
+          fn();
+        }
+      })
+      .catch(() => {});
+
+    void listenTauriEvent<BatchQueueItemResult>("snipflow://batch-item", (item) => {
+      if (active && item?.input_path) {
+        setBatchLiveItems((prev) => ({ ...prev, [item.input_path]: item }));
+      }
+    })
+      .then((fn) => {
+        if (active) {
+          unlistenBatchItem = fn;
+        } else {
+          fn();
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      active = false;
+      if (unlistenProgress) unlistenProgress();
+      if (unlistenBatchItem) unlistenBatchItem();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (
+      !filePath ||
+      duration <= 0 ||
+      isLoading ||
+      activeSegments.length === 0 ||
+      pendingDraft ||
+      (undoStack.length === 0 && redoStack.length === 0)
+    ) {
+      return;
+    }
+    if (draftSaveTimerRef.current) {
+      clearTimeout(draftSaveTimerRef.current);
+    }
+    draftSaveTimerRef.current = setTimeout(() => {
+      saveClipDraft({
+        path: filePath,
+        duration,
+        activeSegments,
+        selectedClipIndex,
+        noiseDb,
+        minSilenceDuration,
+        silencePaddingSec,
+        updatedAt: Date.now(),
+      });
+    }, 500);
+  }, [
+    filePath,
+    duration,
+    isLoading,
+    activeSegments,
+    selectedClipIndex,
+    noiseDb,
+    minSilenceDuration,
+    silencePaddingSec,
+    pendingDraft,
+    undoStack.length,
+    redoStack.length,
+  ]);
 
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
@@ -325,6 +471,7 @@ export const App: React.FC = () => {
   const pushUndoSnapshot = useCallback((snapshot: [number, number][]) => {
     setUndoStack((prev) => [...prev.slice(-29), snapshot]);
     setRedoStack([]);
+    setPendingDraft(null);
   }, []);
 
   const handleUndo = useCallback(() => {
@@ -373,38 +520,54 @@ export const App: React.FC = () => {
 
   const handleUpdateInPoint = useCallback(
     (newIn: number) => {
-      setInPoint(newIn);
-      if (selectedClipIndex !== null) {
+      if (selectedClipIndex !== null && selectedClipIndex >= 0 && selectedClipIndex < activeSegments.length) {
+        const currentOut = activeSegments[selectedClipIndex][1];
+        const [clampedIn] = clampSegmentBounds(
+          activeSegments,
+          selectedClipIndex,
+          newIn,
+          currentOut,
+          duration
+        );
+        setInPoint(clampedIn);
         setActiveSegments((prev) => {
           if (selectedClipIndex < 0 || selectedClipIndex >= prev.length) return prev;
           const next = [...prev];
-          const currentOut = next[selectedClipIndex][1];
-          if (newIn < currentOut - 0.05) {
-            next[selectedClipIndex] = [newIn, currentOut];
-          }
+          const [s, e] = clampSegmentBounds(prev, selectedClipIndex, newIn, prev[selectedClipIndex][1], duration);
+          next[selectedClipIndex] = [s, e];
           return next;
         });
+      } else {
+        setInPoint(newIn);
       }
     },
-    [selectedClipIndex]
+    [selectedClipIndex, activeSegments, duration]
   );
 
   const handleUpdateOutPoint = useCallback(
     (newOut: number) => {
-      setOutPoint(newOut);
-      if (selectedClipIndex !== null) {
+      if (selectedClipIndex !== null && selectedClipIndex >= 0 && selectedClipIndex < activeSegments.length) {
+        const currentIn = activeSegments[selectedClipIndex][0];
+        const [, clampedOut] = clampSegmentBounds(
+          activeSegments,
+          selectedClipIndex,
+          currentIn,
+          newOut,
+          duration
+        );
+        setOutPoint(clampedOut);
         setActiveSegments((prev) => {
           if (selectedClipIndex < 0 || selectedClipIndex >= prev.length) return prev;
           const next = [...prev];
-          const currentIn = next[selectedClipIndex][0];
-          if (newOut > currentIn + 0.05) {
-            next[selectedClipIndex] = [currentIn, newOut];
-          }
+          const [s, e] = clampSegmentBounds(prev, selectedClipIndex, prev[selectedClipIndex][0], newOut, duration);
+          next[selectedClipIndex] = [s, e];
           return next;
         });
+      } else {
+        setOutPoint(newOut);
       }
     },
-    [selectedClipIndex]
+    [selectedClipIndex, activeSegments, duration]
   );
 
   useEffect(() => {
@@ -431,6 +594,7 @@ export const App: React.FC = () => {
       }
       setSelectedTrackIndex(0);
       setZoomLevel(1);
+      setPendingDraft(null);
       setIsLoading(true);
       setIsPlaying(false);
       setStatusKey("status.analyzingMedia");
@@ -443,10 +607,12 @@ export const App: React.FC = () => {
             noiseDb,
             minSilenceDuration,
             trackIndex: 0,
+            paddingSec: silencePaddingSec,
           });
           if (reqId !== loadReqIdRef.current) return;
 
           setFilePath(selectedPath);
+          setRecentFiles(recordRecentFile(selectedPath));
           setUndoStack([]);
           setRedoStack([]);
           setVolumeProfile(null);
@@ -479,6 +645,13 @@ export const App: React.FC = () => {
             setSelectedClipIndex(null);
             setInPoint(0);
             setOutPoint(Math.min(res.duration, 10));
+          }
+
+          if (res.duration > 0) {
+            const saved = loadClipDraft(selectedPath, res.duration);
+            if (saved && !areSegmentListsEqual(saved.activeSegments, res.active_segments)) {
+              setPendingDraft(saved);
+            }
           }
 
           const tracksNoteParam: StatusParamValue =
@@ -548,10 +721,34 @@ export const App: React.FC = () => {
         }
       }
     },
-    [noiseDb, minSilenceDuration, pushToast, setStatusKey, replaceActiveBlobUrl, t]
+    [noiseDb, minSilenceDuration, silencePaddingSec, pushToast, setStatusKey, replaceActiveBlobUrl, t]
   );
 
+  const handleEnqueueBatchFiles = useCallback((paths: string[]) => {
+    const valid = paths.filter(isSupportedVideoFileName);
+    if (valid.length === 0) return;
+    setBatchQueueFiles((prev) => {
+      const seen = new Set(prev);
+      const next = [...prev];
+      for (const p of valid) {
+        if (!seen.has(p)) {
+          seen.add(p);
+          next.push(p);
+        }
+      }
+      return next;
+    });
+    setBatchQueueResult(null);
+    setIsBatchQueueOpen(true);
+  }, []);
+
   const handleOpenMediaDialog = useCallback(async () => {
+    if (isExportingRef.current) {
+      setStatusKey("status.exportBusySwitchBlocked");
+      setStatusTone("idle");
+      pushToast({ variant: "info", title: t("status.exportBusySwitchBlocked") });
+      return;
+    }
     if (isTauriRuntime()) {
       try {
         const selected = await invokeTauri<string | null>("select_video_file_cmd");
@@ -564,7 +761,7 @@ export const App: React.FC = () => {
     } else {
       browserFileInputRef.current?.click();
     }
-  }, [handleFileSelected, logUiEvent]);
+  }, [handleFileSelected, logUiEvent, pushToast, setStatusKey, t]);
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
@@ -574,12 +771,28 @@ export const App: React.FC = () => {
     import("@tauri-apps/api/event")
       .then(async ({ listen }) => {
         if (!active) return;
-        const uEnter = await listen("tauri://drag-enter", () => setIsWorkspaceDragOver(true));
+        const uEnter = await listen("tauri://drag-enter", () => {
+          if (!isExportingRef.current) setIsWorkspaceDragOver(true);
+        });
         const uLeave = await listen("tauri://drag-leave", () => setIsWorkspaceDragOver(false));
         const uDrop = await listen<{ paths: string[] }>("tauri://drag-drop", (event) => {
           setIsWorkspaceDragOver(false);
-          if (event.payload?.paths?.length > 0) {
-            handleFileSelected(event.payload.paths[0]);
+          const droppedPaths = event.payload?.paths ?? [];
+          if (droppedPaths.length > 0 && isExportingRef.current) {
+            setStatusKey("status.exportBusySwitchBlocked");
+            setStatusTone("idle");
+            pushToast({ variant: "info", title: t("status.exportBusySwitchBlocked") });
+            return;
+          }
+          if (droppedPaths.length > 1) {
+            const videoPaths = droppedPaths.filter(isSupportedVideoFileName);
+            if (videoPaths.length > 1) {
+              handleEnqueueBatchFiles(videoPaths);
+              return;
+            }
+          }
+          if (droppedPaths.length > 0) {
+            handleFileSelected(droppedPaths[0]);
           }
         });
         if (active) {
@@ -596,7 +809,7 @@ export const App: React.FC = () => {
       active = false;
       unlisteners.forEach((fn) => fn());
     };
-  }, [handleFileSelected]);
+  }, [handleFileSelected, handleEnqueueBatchFiles, pushToast, setStatusKey, t]);
 
   const handleRevealPath = useCallback(
     async (targetPath: string) => {
@@ -676,7 +889,11 @@ export const App: React.FC = () => {
             if (reqId !== rescanReqIdRef.current || activeLoadReqId !== loadReqIdRef.current) return;
             setSilenceIntervals(silences);
             setWaveformPeaks(waves);
-            const updatedActive = computeActiveSegmentsWithPadding(silences, duration, 0.06);
+            const updatedActive = computeActiveSegmentsWithPadding(
+              silences,
+              duration,
+              silencePaddingSec
+            );
             setActiveSegments(updatedActive);
             if (updatedActive.length > 0) {
               const idx = Math.min(selectedClipIndexRef.current ?? 0, updatedActive.length - 1);
@@ -703,7 +920,11 @@ export const App: React.FC = () => {
 
             if (reqId !== rescanReqIdRef.current || activeLoadReqId !== loadReqIdRef.current) return;
             setSilenceIntervals(silences);
-            const updatedActive = computeActiveSegmentsWithPadding(silences, duration, 0.06);
+            const updatedActive = computeActiveSegmentsWithPadding(
+              silences,
+              duration,
+              silencePaddingSec
+            );
             setActiveSegments(updatedActive);
             if (updatedActive.length > 0) {
               const idx = Math.min(selectedClipIndexRef.current ?? 0, updatedActive.length - 1);
@@ -728,7 +949,7 @@ export const App: React.FC = () => {
         setStatusKey("status.rescanFailed");
       }
     },
-    [filePath, duration, audioTracks.length, setStatusKey, logUiEvent]
+    [filePath, duration, audioTracks.length, silencePaddingSec, setStatusKey, logUiEvent]
   );
 
   const handleSelectTrack = async (trackIdx: number) => {
@@ -761,6 +982,28 @@ export const App: React.FC = () => {
       executeSilenceRescan(noiseDb, newMinDur, selectedTrackIndex, false);
     },
     [filePath, noiseDb, selectedTrackIndex, executeSilenceRescan]
+  );
+
+  const handleSilencePaddingChange = useCallback(
+    (newPad: number) => {
+      setSilencePaddingSec(newPad);
+      if (!filePath || duration <= 0 || silenceIntervals.length === 0) return;
+      const nextSegs = computeActiveSegmentsWithPadding(silenceIntervals, duration, newPad);
+      if (nextSegs.length > 0) {
+        pushUndoSnapshot(activeSegments);
+        setActiveSegments(nextSegs);
+        const idx = Math.min(selectedClipIndexRef.current ?? 0, nextSegs.length - 1);
+        setSelectedClipIndex(idx);
+        setInPoint(nextSegs[idx][0]);
+        setOutPoint(nextSegs[idx][1]);
+      }
+      setStatusKey("status.paddingUpdated", {
+        ms: Math.round(newPad * 1000),
+        count: nextSegs.length,
+      });
+      setStatusTone("idle");
+    },
+    [filePath, duration, silenceIntervals, activeSegments, pushUndoSnapshot, setStatusKey]
   );
 
   const handleNextHighlight = useCallback(() => {
@@ -930,7 +1173,11 @@ export const App: React.FC = () => {
 
         pushUndoSnapshot(activeSegments);
         setSilenceIntervals(silences);
-        const updatedActive = computeActiveSegmentsWithPadding(silences, duration, 0.06);
+        const updatedActive = computeActiveSegmentsWithPadding(
+          silences,
+          duration,
+          silencePaddingSec
+        );
         setActiveSegments(updatedActive);
         if (updatedActive.length > 0) {
           setSelectedClipIndex(0);
@@ -973,6 +1220,7 @@ export const App: React.FC = () => {
     filePath,
     selectedTrackIndex,
     minSilenceDuration,
+    silencePaddingSec,
     duration,
     audioTracks.length,
     activeSegments,
@@ -984,7 +1232,11 @@ export const App: React.FC = () => {
 
   const handleStripSilence = useCallback(() => {
     if (duration <= 0) return;
-    const restoredSegments = computeActiveSegmentsWithPadding(silenceIntervals, duration, 0.06);
+    const restoredSegments = computeActiveSegmentsWithPadding(
+      silenceIntervals,
+      duration,
+      silencePaddingSec
+    );
     if (restoredSegments.length > 0) {
       pushUndoSnapshot(activeSegments);
       setActiveSegments(restoredSegments);
@@ -998,7 +1250,50 @@ export const App: React.FC = () => {
       setStatusKey("status.noSilencesDetected");
       setStatusTone("idle");
     }
-  }, [silenceIntervals, duration, activeSegments, pushUndoSnapshot, setStatusKey]);
+  }, [silenceIntervals, duration, silencePaddingSec, activeSegments, pushUndoSnapshot, setStatusKey]);
+
+  const handleRestoreDraft = useCallback(() => {
+    if (!pendingDraft) return;
+    pushUndoSnapshot(activeSegments);
+    setActiveSegments(pendingDraft.activeSegments);
+    const idx = Math.min(
+      pendingDraft.selectedClipIndex ?? 0,
+      pendingDraft.activeSegments.length - 1
+    );
+    setSelectedClipIndex(idx);
+    setInPoint(pendingDraft.activeSegments[idx][0]);
+    setOutPoint(pendingDraft.activeSegments[idx][1]);
+    setCurrentTime(pendingDraft.activeSegments[idx][0]);
+    setSilencePaddingSec(pendingDraft.silencePaddingSec);
+    setPendingDraft(null);
+    setStatusKey("status.draftRestored", { count: pendingDraft.activeSegments.length });
+    setStatusTone("idle");
+  }, [pendingDraft, activeSegments, pushUndoSnapshot, setStatusKey]);
+
+  const handleMergeWithNext = useCallback(() => {
+    if (
+      selectedClipIndex === null ||
+      selectedClipIndex < 0 ||
+      selectedClipIndex >= activeSegments.length - 1
+    ) {
+      setStatusKey("status.cannotMergeNext");
+      setStatusTone("idle");
+      return;
+    }
+    const merged = mergeAdjacentSegments(activeSegments, selectedClipIndex);
+    if (!merged) return;
+
+    pushUndoSnapshot(activeSegments);
+    setActiveSegments(merged);
+    const [s, e] = merged[selectedClipIndex];
+    setInPoint(s);
+    setOutPoint(e);
+    setStatusKey("status.mergedNextClip", {
+      index: selectedClipIndex + 1,
+      count: merged.length,
+    });
+    setStatusTone("idle");
+  }, [activeSegments, selectedClipIndex, pushUndoSnapshot, setStatusKey]);
 
   const handleSelectSegment = useCallback(
     (idx: number, start: number, end: number) => {
@@ -1050,6 +1345,48 @@ export const App: React.FC = () => {
     [activeSegments, selectedClipIndex, pushUndoSnapshot, setStatusKey]
   );
 
+  const handleRestoreGap = useCallback(
+    (start: number, end: number) => {
+      if (end - start < 0.05) return;
+      pushUndoSnapshot(activeSegments);
+      const { segments: next, insertedIndex } = insertSegmentSorted(activeSegments, start, end);
+      setActiveSegments(next);
+      setSelectedClipIndex(insertedIndex);
+      setInPoint(start);
+      setOutPoint(end);
+      setCurrentTime(start);
+      setStatusKey("status.restoredGap", {
+        start: start.toFixed(2),
+        end: end.toFixed(2),
+        count: next.length,
+      });
+      setStatusTone("idle");
+    },
+    [activeSegments, pushUndoSnapshot, setStatusKey]
+  );
+
+  const canResetClips = duration > 0 && !areSegmentListsEqual(activeSegments, [[0, duration]]);
+
+  const handleResetToFullClip = useCallback(() => {
+    if (duration <= 0 || !canResetClips) return;
+    pushUndoSnapshot(activeSegments);
+    const full: [number, number][] = [[0, duration]];
+    setActiveSegments(full);
+    setSelectedClipIndex(0);
+    setInPoint(0);
+    setOutPoint(duration);
+    setCurrentTime(0);
+    setStatusKey("status.resetToFullClip");
+    setStatusTone("idle");
+  }, [duration, canResetClips, activeSegments, pushUndoSnapshot, setStatusKey]);
+
+  const isAudioOnly = inspectionData?.validation
+    ? !inspectionData.validation.has_video && inspectionData.validation.has_audio
+    : filePath
+    ? isAudioOnlyFileName(filePath)
+    : false;
+  const effectiveExportFormat: ContainerFormat = isAudioOnly ? "auto" : containerFormat;
+
   const handleExport = useCallback(async () => {
     if (!filePath) return;
     const start = inPoint ?? 0;
@@ -1075,7 +1412,7 @@ export const App: React.FC = () => {
       filePath,
       customOutputDir,
       "_cut",
-      containerFormat
+      effectiveExportFormat
     );
 
     try {
@@ -1101,13 +1438,19 @@ export const App: React.FC = () => {
         setStatusTone("idle");
       }
     } catch (err) {
-      setStatusKey("status.exportFailed");
-      setStatusTone("error");
-      pushToast({
-        variant: "error",
-        title: t("status.exportFailed"),
-        description: String(err),
-      });
+      if (String(err).includes("EXPORT_CANCELLED")) {
+        setStatusKey("status.exportCancelled");
+        setStatusTone("idle");
+        pushToast({ variant: "info", title: t("toast.exportCancelled") });
+      } else {
+        setStatusKey("status.exportFailed");
+        setStatusTone("error");
+        pushToast({
+          variant: "error",
+          title: t("status.exportFailed"),
+          description: String(err),
+        });
+      }
     } finally {
       setIsExporting(false);
     }
@@ -1118,17 +1461,119 @@ export const App: React.FC = () => {
     duration,
     customOutputDir,
     cutMode,
-    containerFormat,
+    effectiveExportFormat,
     pushToast,
     setStatusKey,
     t,
   ]);
+
+  const handleCancelExport = useCallback(async () => {
+    if (isTauriRuntime()) {
+      await invokeTauri("cancel_export_cmd").catch(() => {});
+    }
+  }, []);
+
+  const handleBatchQueueAddFiles = useCallback(async () => {
+    if (isTauriRuntime()) {
+      try {
+        const picked = await invokeTauri<string[]>("select_video_files_cmd");
+        if (picked && picked.length > 0) {
+          handleEnqueueBatchFiles(picked);
+        }
+      } catch (e) {
+        logUiEvent("ERROR", "ui", `Select files error: ${String(e)}`);
+      }
+    } else {
+      browserBatchInputRef.current?.click();
+    }
+  }, [handleEnqueueBatchFiles, logUiEvent]);
+
+  const handleStartBatchQueue = useCallback(
+    async ({ useAutoThreshold, exportNle }: { useAutoThreshold: boolean; exportNle: boolean }) => {
+      if (batchQueueFiles.length === 0) return;
+      if (!isTauriRuntime()) {
+        setStatusKey("status.tauriRequiredBatch");
+        setStatusTone("idle");
+        pushToast({
+          variant: "info",
+          title: t("status.tauriRequiredBatch"),
+        });
+        return;
+      }
+
+      setIsBatchQueueRunning(true);
+      setBatchLiveItems({});
+      setBatchQueueResult(null);
+      setExportProgress({ kind: "queue", completed: 0, total: batchQueueFiles.length });
+      setStatusKey("status.batchExporting", {
+        count: batchQueueFiles.length,
+        mode: { key: cutModeLabelKey(cutMode) },
+      });
+      setStatusTone("busy");
+
+      try {
+        const res = await invokeTauri<BatchQueueResult>("batch_queue_files_cmd", {
+          filePaths: batchQueueFiles,
+          outputDirOverride: customOutputDir,
+          noiseDb: useAutoThreshold ? null : noiseDb,
+          minSilenceDuration,
+          paddingSec: silencePaddingSec,
+          cutMode,
+          containerFormat: containerFormat === "auto" ? null : containerFormat,
+          exportNle,
+        });
+        setBatchQueueResult(res);
+        setStatusKey(res.cancelled ? "status.exportCancelled" : "status.batchExported", {
+          count: res.succeeded,
+          ms: res.total_elapsed_ms.toFixed(0),
+        });
+        setStatusTone("idle");
+        pushToast({
+          variant: res.cancelled ? "info" : "success",
+          title: res.cancelled
+            ? t("toast.exportCancelled")
+            : t("toast.exportedClipsCount", { count: res.succeeded }),
+          description: t("batch.summary", {
+            ok: res.succeeded,
+            skipped: res.skipped,
+            failed: res.failed,
+          }),
+          elapsedMs: res.total_elapsed_ms,
+          filePath: res.output_dir,
+        });
+      } catch (err) {
+        setStatusKey("status.batchExportFailed");
+        setStatusTone("error");
+        pushToast({
+          variant: "error",
+          title: t("status.batchExportFailed"),
+          description: String(err),
+        });
+      } finally {
+        setIsBatchQueueRunning(false);
+        setExportProgress(null);
+      }
+    },
+    [
+      batchQueueFiles,
+      customOutputDir,
+      noiseDb,
+      minSilenceDuration,
+      silencePaddingSec,
+      cutMode,
+      containerFormat,
+      pushToast,
+      setStatusKey,
+      t,
+    ]
+  );
 
   const handleBatchExport = useCallback(async () => {
     if (!filePath || activeSegments.length === 0) return;
 
     const modeKey = cutModeLabelKey(cutMode);
     setIsExporting(true);
+    setExportProgress({ kind: "batch", completed: 0, total: activeSegments.length });
     setStatusKey("status.batchExporting", {
       count: activeSegments.length,
       mode: { key: modeKey },
@@ -1142,9 +1587,11 @@ export const App: React.FC = () => {
           segments: activeSegments,
           outputDirOverride: customOutputDir,
           cutMode,
-          containerFormat: containerFormat === "auto" ? null : containerFormat,
+          containerFormat: effectiveExportFormat === "auto" ? null : effectiveExportFormat,
         });
 
+        deleteClipDraft(filePath);
+        setPendingDraft(null);
         setStatusKey("status.batchExported", {
           count: res.exported_count,
           ms: res.total_elapsed_ms.toFixed(0),
@@ -1161,22 +1608,29 @@ export const App: React.FC = () => {
         setStatusTone("idle");
       }
     } catch (err) {
-      setStatusKey("status.batchExportFailed");
-      setStatusTone("error");
-      pushToast({
-        variant: "error",
-        title: t("status.batchExportFailed"),
-        description: String(err),
-      });
+      if (String(err).includes("EXPORT_CANCELLED")) {
+        setStatusKey("status.exportCancelled");
+        setStatusTone("idle");
+        pushToast({ variant: "info", title: t("toast.exportCancelled") });
+      } else {
+        setStatusKey("status.batchExportFailed");
+        setStatusTone("error");
+        pushToast({
+          variant: "error",
+          title: t("status.batchExportFailed"),
+          description: String(err),
+        });
+      }
     } finally {
       setIsExporting(false);
+      setExportProgress(null);
     }
   }, [
     filePath,
     activeSegments,
     customOutputDir,
     cutMode,
-    containerFormat,
+    effectiveExportFormat,
     pushToast,
     setStatusKey,
     t,
@@ -1187,6 +1641,7 @@ export const App: React.FC = () => {
 
     const modeKey = cutModeLabelKey(cutMode);
     setIsExporting(true);
+    setExportProgress({ kind: "merge", completed: 0, total: activeSegments.length });
     setStatusKey("status.mergingClips", {
       count: activeSegments.length,
       mode: { key: modeKey },
@@ -1197,7 +1652,7 @@ export const App: React.FC = () => {
       filePath,
       customOutputDir,
       "_seamless_clean",
-      containerFormat
+      effectiveExportFormat
     );
 
     try {
@@ -1209,6 +1664,8 @@ export const App: React.FC = () => {
           cutMode,
         });
 
+        deleteClipDraft(filePath);
+        setPendingDraft(null);
         setStatusKey("status.mergedClipsIn", {
           count: res.merged_segments_count,
           ms: res.total_elapsed_ms.toFixed(0),
@@ -1228,22 +1685,29 @@ export const App: React.FC = () => {
         setStatusTone("idle");
       }
     } catch (err) {
-      setStatusKey("status.mergeExportFailed");
-      setStatusTone("error");
-      pushToast({
-        variant: "error",
-        title: t("status.mergeExportFailed"),
-        description: String(err),
-      });
+      if (String(err).includes("EXPORT_CANCELLED")) {
+        setStatusKey("status.exportCancelled");
+        setStatusTone("idle");
+        pushToast({ variant: "info", title: t("toast.exportCancelled") });
+      } else {
+        setStatusKey("status.mergeExportFailed");
+        setStatusTone("error");
+        pushToast({
+          variant: "error",
+          title: t("status.mergeExportFailed"),
+          description: String(err),
+        });
+      }
     } finally {
       setIsExporting(false);
+      setExportProgress(null);
     }
   }, [
     filePath,
     activeSegments,
     customOutputDir,
     cutMode,
-    containerFormat,
+    effectiveExportFormat,
     pushToast,
     setStatusKey,
     t,
@@ -1361,20 +1825,28 @@ export const App: React.FC = () => {
       setStatusKey("status.extractingAudio", { fmt: format });
       setStatusTone("busy");
 
+      const exportMergedActive = activeSegments.length > 1;
       const rangeSuffix =
         inPoint !== null && outPoint !== null
           ? `_${inPoint.toFixed(1)}s_${outPoint.toFixed(1)}s`
           : "";
       const outputPathOverride = customOutputDir
-        ? buildExportFilePath(filePath, customOutputDir, `${rangeSuffix}_audio`, "auto", format)
+        ? buildExportFilePath(
+            filePath,
+            customOutputDir,
+            exportMergedActive ? "_clean_audio" : `${rangeSuffix}_audio`,
+            "auto",
+            format
+          )
         : null;
 
       try {
         if (isTauriRuntime()) {
           const res = await invokeTauri<AudioExportResult>("export_audio_only_cmd", {
             sourcePath: filePath,
-            start: inPoint,
-            end: outPoint,
+            start: exportMergedActive ? null : inPoint,
+            end: exportMergedActive ? null : outPoint,
+            segments: exportMergedActive ? activeSegments : null,
             outputPathOverride,
             trackIndex: selectedTrackIndex,
             formatOverride: format,
@@ -1393,25 +1865,51 @@ export const App: React.FC = () => {
           setStatusTone("idle");
         }
       } catch (err) {
-        setStatusKey("status.audioFailed");
-        setStatusTone("error");
-        pushToast({
-          variant: "error",
-          title: t("status.audioFailed"),
-          description: String(err),
-        });
+        if (String(err).includes("EXPORT_CANCELLED")) {
+          setStatusKey("status.exportCancelled");
+          setStatusTone("idle");
+          pushToast({ variant: "info", title: t("toast.exportCancelled") });
+        } else {
+          setStatusKey("status.audioFailed");
+          setStatusTone("error");
+          pushToast({
+            variant: "error",
+            title: t("status.audioFailed"),
+            description: String(err),
+          });
+        }
       } finally {
         setIsExporting(false);
       }
     },
-    [filePath, inPoint, outPoint, selectedTrackIndex, customOutputDir, pushToast, setStatusKey, t]
+    [
+      filePath,
+      activeSegments,
+      inPoint,
+      outPoint,
+      selectedTrackIndex,
+      customOutputDir,
+      pushToast,
+      setStatusKey,
+      t,
+    ]
   );
 
   const handleMarkIn = useCallback(() => {
     if (duration <= 0) return;
-    const nextIn = Math.max(0, Math.min(currentTime, duration));
+    let nextIn = Math.max(0, Math.min(currentTime, duration));
     const curOut = outPoint ?? duration;
-    const nextOut = nextIn >= curOut - 0.05 ? Math.min(duration, nextIn + 5.0) : curOut;
+    let nextOut = nextIn >= curOut - 0.05 ? Math.min(duration, nextIn + 5.0) : curOut;
+
+    if (selectedClipIndex !== null && selectedClipIndex >= 0 && selectedClipIndex < activeSegments.length) {
+      [nextIn, nextOut] = clampSegmentBounds(
+        activeSegments,
+        selectedClipIndex,
+        nextIn,
+        nextOut,
+        duration
+      );
+    }
 
     pushUndoSnapshot(activeSegments);
     setInPoint(nextIn);
@@ -1429,9 +1927,19 @@ export const App: React.FC = () => {
 
   const handleMarkOut = useCallback(() => {
     if (duration <= 0) return;
-    const nextOut = Math.max(0, Math.min(currentTime, duration));
+    let nextOut = Math.max(0, Math.min(currentTime, duration));
     const curIn = inPoint ?? 0;
-    const nextIn = nextOut <= curIn + 0.05 ? Math.max(0, nextOut - 5.0) : curIn;
+    let nextIn = nextOut <= curIn + 0.05 ? Math.max(0, nextOut - 5.0) : curIn;
+
+    if (selectedClipIndex !== null && selectedClipIndex >= 0 && selectedClipIndex < activeSegments.length) {
+      [nextIn, nextOut] = clampSegmentBounds(
+        activeSegments,
+        selectedClipIndex,
+        nextIn,
+        nextOut,
+        duration
+      );
+    }
 
     pushUndoSnapshot(activeSegments);
     setInPoint(nextIn);
@@ -1490,7 +1998,8 @@ export const App: React.FC = () => {
       !isShortcutsOpen &&
       !isExportMenuOpen &&
       !isLanguageMenuOpen &&
-      !isLogsOpen,
+      !isLogsOpen &&
+      !isBatchQueueOpen,
     togglePlay: () => setIsPlaying((prev) => !prev),
     markIn: handleMarkIn,
     markOut: handleMarkOut,
@@ -1501,13 +2010,15 @@ export const App: React.FC = () => {
     seekPrevKeyframe: handleSeekPrevKeyframe,
     seekNextKeyframe: handleSeekNextKeyframe,
     sliceAtPlayhead: handleSliceAtPlayhead,
+    mergeWithNext: handleMergeWithNext,
     toggleSkipSilencePreview: handleToggleSkipSilencePreview,
     toggleLoopSelection: handleToggleLoopSelection,
     toggleMute: handleToggleMute,
     cyclePlaybackSpeed: handleCyclePlaybackRate,
     rewindShuttle: () => setCurrentTime((t) => Math.max(0, t - 2.0)),
-    zoomIn: () => setZoomLevel((z) => Math.min(16, z * 2)),
+    zoomIn: () => setZoomLevel((z) => Math.min(32, z * 2)),
     zoomOut: () => setZoomLevel((z) => Math.max(1, z / 2)),
+    resetZoom: () => setZoomLevel(1),
     undo: handleUndo,
     redo: handleRedo,
     openFile: handleOpenMediaDialog,
@@ -1541,6 +2052,22 @@ export const App: React.FC = () => {
   const selectionDurationSec =
     inPoint !== null && outPoint !== null ? Math.max(0, outPoint - inPoint) : null;
   const isMultiClip = activeSegments.length > 1;
+  const canMergeNext =
+    selectedClipIndex !== null &&
+    selectedClipIndex >= 0 &&
+    selectedClipIndex < activeSegments.length - 1;
+  const minTrimBound =
+    selectedClipIndex !== null && selectedClipIndex > 0
+      ? activeSegments[selectedClipIndex - 1]?.[1] ?? 0
+      : 0;
+  const maxTrimBound =
+    selectedClipIndex !== null && selectedClipIndex < activeSegments.length - 1
+      ? activeSegments[selectedClipIndex + 1]?.[0] ?? duration
+      : duration;
+  const activeTrackInfo = audioTracks[selectedTrackIndex] ?? audioTracks[0] ?? null;
+  const audioPlayerSummary = activeTrackInfo
+    ? `${activeTrackInfo.codec.toUpperCase()} · ${activeTrackInfo.channels}ch`
+    : inspectionData?.validation?.audio_codec?.toUpperCase();
   const hasCustomExportOptions = containerFormat !== "auto" || customOutputDir !== null;
   const statusMessage = (() => {
     if ("raw" in status) return status.raw;
@@ -1555,23 +2082,43 @@ export const App: React.FC = () => {
   return (
     <div className="flex flex-col h-screen w-screen bg-[#0f1012] text-[#eceef2] select-none overflow-hidden font-sans antialiased">
       {!isTauri && (
-        <input
-          id="app-video-input"
-          name="videoFile"
-          ref={browserFileInputRef}
-          type="file"
-          accept="video/mp4,video/x-matroska,video/quicktime,video/webm"
-          className="hidden"
-          onChange={(e) => {
-            if (e.target.files && e.target.files.length > 0) {
-              const file = e.target.files[0];
-              const blobUrl = URL.createObjectURL(file);
-              const path = (file as unknown as { path?: string }).path || file.name;
-              handleFileSelected(path, blobUrl);
-              e.target.value = "";
-            }
-          }}
-        />
+        <>
+          <input
+            id="app-video-input"
+            name="videoFile"
+            ref={browserFileInputRef}
+            type="file"
+            accept="video/mp4,video/x-matroska,video/quicktime,video/webm,audio/*,.mp3,.wav,.m4a,.flac,.ogg,.aac"
+            className="hidden"
+            onChange={(e) => {
+              if (e.target.files && e.target.files.length > 0) {
+                const file = e.target.files[0];
+                const blobUrl = URL.createObjectURL(file);
+                const path = (file as unknown as { path?: string }).path || file.name;
+                handleFileSelected(path, blobUrl);
+                e.target.value = "";
+              }
+            }}
+          />
+          <input
+            id="app-batch-input"
+            name="batchVideoFiles"
+            ref={browserBatchInputRef}
+            type="file"
+            multiple
+            accept="video/mp4,video/x-matroska,video/quicktime,video/webm,audio/*,.mp3,.wav,.m4a,.flac,.ogg,.aac"
+            className="hidden"
+            onChange={(e) => {
+              if (e.target.files && e.target.files.length > 0) {
+                const paths = Array.from(e.target.files).map(
+                  (f) => (f as unknown as { path?: string }).path || f.name
+                );
+                handleEnqueueBatchFiles(paths);
+                e.target.value = "";
+              }
+            }}
+          />
+        </>
       )}
 
       {envStatus && !envStatus.ffmpeg_available && (
@@ -1741,7 +2288,14 @@ export const App: React.FC = () => {
               {isExporting ? (
                 <>
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  <span>{t("app.exporting")}</span>
+                  <span>
+                    {exportProgress && exportProgress.total > 0
+                      ? `${t("app.exporting")} ${t("app.exportingProgress", {
+                          done: exportProgress.completed,
+                          total: exportProgress.total,
+                        })}`
+                      : t("app.exporting")}
+                  </span>
                 </>
               ) : isMultiClip ? (
                 <>
@@ -1758,6 +2312,18 @@ export const App: React.FC = () => {
                 </>
               )}
             </button>
+
+            {isExporting && isTauri && (
+              <button
+                type="button"
+                onClick={handleCancelExport}
+                title={t("app.cancelExportTitle")}
+                aria-label={t("app.cancelExportTitle")}
+                className="inline-flex items-center justify-center h-7 w-7 rounded-md bg-red-500/20 hover:bg-red-500/35 border border-red-500/40 text-red-200 active:scale-[0.96] transition-[transform,background-color] duration-150 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
 
             <button
               ref={exportMenuTriggerRef}
@@ -1801,6 +2367,7 @@ export const App: React.FC = () => {
               onBatchExport={handleBatchExport}
               onExportNleTimeline={handleExportNleTimeline}
               onExportAudioOnly={handleExportAudioOnly}
+              onOpenBatchQueue={() => setIsBatchQueueOpen(true)}
               onChangeContainerFormat={(fmt) => {
                 setContainerFormat(fmt);
                 setStatusKey("status.containerUpdated", {
@@ -1817,7 +2384,7 @@ export const App: React.FC = () => {
 
       <main
         onDragOver={(e) => {
-          if (!filePath || isTauri) return;
+          if (!filePath || isTauri || isExportingRef.current) return;
           e.preventDefault();
           if (!isWorkspaceDragOver) setIsWorkspaceDragOver(true);
         }}
@@ -1831,6 +2398,19 @@ export const App: React.FC = () => {
           e.preventDefault();
           setIsWorkspaceDragOver(false);
           if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+            if (isExportingRef.current) {
+              setStatusKey("status.exportBusySwitchBlocked");
+              setStatusTone("idle");
+              pushToast({ variant: "info", title: t("status.exportBusySwitchBlocked") });
+              return;
+            }
+            if (e.dataTransfer.files.length > 1) {
+              const paths = Array.from(e.dataTransfer.files).map(
+                (f) => (f as unknown as { path?: string }).path || f.name
+              );
+              handleEnqueueBatchFiles(paths);
+              return;
+            }
             const file = e.dataTransfer.files[0];
             const blobUrl = URL.createObjectURL(file);
             const path = (file as unknown as { path?: string }).path || file.name;
@@ -1839,6 +2419,32 @@ export const App: React.FC = () => {
         }}
         className="relative flex-1 flex flex-col overflow-hidden min-h-0"
       >
+        {filePath && pendingDraft && !isLoading && (
+          <div className="shrink-0 px-3.5 py-1.5 bg-amber-500/10 border-b border-amber-500/25 flex items-center justify-between gap-3 text-xs">
+            <span className="text-amber-200 truncate">
+              {t("app.draftFound", { count: pendingDraft.activeSegments.length })}
+            </span>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={handleRestoreDraft}
+                className="px-2 py-0.5 rounded bg-amber-500 hover:bg-amber-400 text-[#0f1012] font-semibold text-[11px] cursor-pointer"
+              >
+                {t("app.draftRestore")}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  if (filePath) deleteClipDraft(filePath);
+                  setPendingDraft(null);
+                }}
+                className="px-2 py-0.5 rounded bg-white/[0.08] hover:bg-white/[0.14] text-[#eceef2] text-[11px] cursor-pointer"
+              >
+                {t("app.draftDismiss")}
+              </button>
+            </div>
+          </div>
+        )}
         {filePath && isWorkspaceDragOver && (
           <div className="pointer-events-none absolute inset-3 z-40 rounded-xl border-2 border-dashed border-amber-400/75 bg-[#0f1012]/80 backdrop-blur-[2px] flex items-center justify-center">
             <div className="px-4 py-2.5 rounded-lg bg-[#1e2026] border border-amber-400/35 shadow-xl flex items-center gap-2.5 text-xs font-medium text-[#eceef2]">
@@ -1858,6 +2464,10 @@ export const App: React.FC = () => {
         {!filePath ? (
           <DropZone
             onFileSelected={handleFileSelected}
+            onMultiFilesDropped={handleEnqueueBatchFiles}
+            onOpenBatchQueue={() => setIsBatchQueueOpen(true)}
+            recentFiles={recentFiles}
+            onRemoveRecentFile={(path) => setRecentFiles(removeRecentFile(path))}
             isLoading={isLoading}
             onDialogError={(msg) => logUiEvent("ERROR", "ui", msg)}
           />
@@ -1867,6 +2477,9 @@ export const App: React.FC = () => {
               {videoUrl ? (
                 <VideoPlayer
                   src={videoUrl}
+                  isAudioOnly={isAudioOnly}
+                  fileName={fileNameOnly ?? undefined}
+                  audioSummary={audioPlayerSummary ?? undefined}
                   isPlaying={isPlaying}
                   currentTime={currentTime}
                   duration={duration}
@@ -1875,18 +2488,27 @@ export const App: React.FC = () => {
                   skipSilencePreview={skipSilencePreview}
                   loopSelection={loopSelection}
                   isMuted={isMuted}
+                  volume={volume}
                   inPoint={inPoint}
                   outPoint={outPoint}
                   silenceIntervals={silenceIntervals}
+                  activeSegments={activeSegments}
                   onTimeUpdate={setCurrentTime}
                   onDurationDetected={(detected) => {
                     if (duration <= 0 && detected > 0) {
                       setDuration(detected);
                       setInPoint(0);
                       setOutPoint(detected);
+                      const fallbackSegs: [number, number][] = [[0, detected]];
                       if (activeSegments.length === 0) {
-                        setActiveSegments([[0, detected]]);
+                        setActiveSegments(fallbackSegs);
                         setSelectedClipIndex(0);
+                      }
+                      if (filePath) {
+                        const saved = loadClipDraft(filePath, detected);
+                        if (saved && !areSegmentListsEqual(saved.activeSegments, fallbackSegs)) {
+                          setPendingDraft(saved);
+                        }
                       }
                     }
                   }}
@@ -1896,6 +2518,7 @@ export const App: React.FC = () => {
                   onToggleSkipSilencePreview={handleToggleSkipSilencePreview}
                   onToggleLoopSelection={handleToggleLoopSelection}
                   onToggleMute={handleToggleMute}
+                  onVolumeChange={setVolume}
                   onPlayFailed={() => setIsPlaying(false)}
                   onSnapshot={handleExportFrameSnapshot}
                 />
@@ -1918,8 +2541,10 @@ export const App: React.FC = () => {
                 isMagneticSnapEnabled={isMagneticSnapEnabled}
                 noiseDb={noiseDb}
                 minSilenceDuration={minSilenceDuration}
+                silencePaddingSec={silencePaddingSec}
                 zoomLevel={zoomLevel}
                 isCalibrating={isCalibrating}
+                canMergeNext={canMergeNext}
                 silenceCount={silenceIntervals.length}
                 audioTracks={audioTracks}
                 selectedTrackIndex={selectedTrackIndex}
@@ -1928,18 +2553,23 @@ export const App: React.FC = () => {
                 savedSec={savedSec}
                 undoCount={undoStack.length}
                 redoCount={redoStack.length}
+                canResetClips={canResetClips}
                 onUndo={handleUndo}
                 onRedo={handleRedo}
+                onResetToFullClip={handleResetToFullClip}
                 onAutoCalibrateNoiseFloor={handleAutoCalibrateNoiseFloor}
                 onSelectTrack={handleSelectTrack}
                 onToggleMagneticSnap={() => setIsMagneticSnapEnabled((prev) => !prev)}
                 onNoiseDbChange={handleNoiseDbChange}
                 onMinSilenceDurationChange={handleMinSilenceDurationChange}
-                onZoomIn={() => setZoomLevel((z) => Math.min(16, z * 2))}
+                onSilencePaddingChange={handleSilencePaddingChange}
+                onZoomIn={() => setZoomLevel((z) => Math.min(32, z * 2))}
                 onZoomOut={() => setZoomLevel((z) => Math.max(1, z / 2))}
+                onResetZoom={() => setZoomLevel(1)}
                 onMarkIn={handleMarkIn}
                 onMarkOut={handleMarkOut}
                 onSliceAtPlayhead={handleSliceAtPlayhead}
+                onMergeWithNext={handleMergeWithNext}
                 onSnapInToKeyframe={handleSnapInToKeyframe}
                 onStripSilence={handleStripSilence}
                 onNextHighlight={handleNextHighlight}
@@ -1951,6 +2581,8 @@ export const App: React.FC = () => {
                 currentTime={currentTime}
                 inPoint={inPoint}
                 outPoint={outPoint}
+                minTrimBound={minTrimBound}
+                maxTrimBound={maxTrimBound}
                 keyframes={keyframes}
                 silenceIntervals={silenceIntervals}
                 activeSegments={activeSegments}
@@ -1965,9 +2597,10 @@ export const App: React.FC = () => {
                 onChangeOutPoint={handleUpdateOutPoint}
                 onSelectSegment={handleSelectSegment}
                 onRemoveSegment={handleRemoveSegment}
+                onRestoreGap={handleRestoreGap}
                 onTrimDragStart={() => pushUndoSnapshot(activeSegments)}
                 onWheelZoom={(dir) =>
-                  setZoomLevel((z) => (dir === "in" ? Math.min(16, z * 2) : Math.max(1, z / 2)))
+                  setZoomLevel((z) => (dir === "in" ? Math.min(32, z * 2) : Math.max(1, z / 2)))
                 }
                 onDoubleClickTime={handleDoubleClickTimeline}
                 onDragStart={() => setIsPlaying(false)}
@@ -1977,7 +2610,19 @@ export const App: React.FC = () => {
         )}
       </main>
 
-      <footer className="h-[26px] px-3.5 bg-[#131418] border-t border-white/[0.07] flex items-center justify-between gap-3 text-[11px] text-[#6e7485] shrink-0">
+      <footer className="relative h-[26px] px-3.5 bg-[#131418] border-t border-white/[0.07] flex items-center justify-between gap-3 text-[11px] text-[#6e7485] shrink-0">
+        {isExporting && exportProgress && exportProgress.total > 0 && (
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute top-0 left-0 h-[2px] bg-amber-500 transition-[width] duration-200"
+            style={{
+              width: `${Math.min(
+                100,
+                Math.round((exportProgress.completed / exportProgress.total) * 100)
+              )}%`,
+            }}
+          />
+        )}
         <div className="flex items-center gap-2 min-w-0">
           <span
             aria-hidden="true"
@@ -2094,6 +2739,46 @@ export const App: React.FC = () => {
         onRefresh={loadLogs}
         onClear={handleClearLogs}
         onOpenLogFolder={isTauri ? handleRevealPath : undefined}
+      />
+
+      <BatchQueueModal
+        isOpen={isBatchQueueOpen}
+        onClose={() => setIsBatchQueueOpen(false)}
+        files={batchQueueFiles}
+        isRunning={isBatchQueueRunning}
+        progress={exportProgress}
+        liveItems={batchLiveItems}
+        result={batchQueueResult}
+        cutMode={cutMode}
+        containerFormat={containerFormat}
+        customOutputDir={customOutputDir}
+        noiseDb={noiseDb}
+        isTauri={isTauri}
+        onAddFiles={handleBatchQueueAddFiles}
+        onRemoveFile={(idx) =>
+          setBatchQueueFiles((prev) => prev.filter((_, i) => i !== idx))
+        }
+        onClearFiles={() => {
+          setBatchQueueFiles([]);
+          setBatchLiveItems({});
+          setBatchQueueResult(null);
+        }}
+        onSelectOutputDir={handleSelectOutputDir}
+        onClearOutputDir={handleClearOutputDir}
+        onStart={handleStartBatchQueue}
+        onRetryFailed={() => {
+          if (!batchQueueResult) return;
+          const failedPaths = batchQueueResult.items
+            .filter((item) => item.status === "failed")
+            .map((item) => item.input_path);
+          if (failedPaths.length > 0) {
+            setBatchQueueFiles(failedPaths);
+            setBatchLiveItems({});
+            setBatchQueueResult(null);
+          }
+        }}
+        onCancel={handleCancelExport}
+        onOpenPath={isTauri ? handleRevealPath : undefined}
       />
     </div>
   );

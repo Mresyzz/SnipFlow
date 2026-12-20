@@ -1,4 +1,4 @@
-import React, { useRef, useEffect, useState } from "react";
+import React, { useRef, useEffect, useState, useMemo } from "react";
 import {
   Play,
   Pause,
@@ -10,12 +10,17 @@ import {
   FastForward,
   Camera,
   Film,
+  Music,
   Repeat,
 } from "lucide-react";
+import { parseTimecodeInput } from "../utils/timeline";
 import { useI18n } from "../i18n";
 
 interface VideoPlayerProps {
   src: string;
+  isAudioOnly?: boolean;
+  fileName?: string;
+  audioSummary?: string;
   isPlaying: boolean;
   currentTime: number;
   duration: number;
@@ -24,9 +29,11 @@ interface VideoPlayerProps {
   skipSilencePreview: boolean;
   loopSelection: boolean;
   isMuted: boolean;
+  volume: number;
   inPoint: number | null;
   outPoint: number | null;
   silenceIntervals: [number, number][];
+  activeSegments: [number, number][];
   onTimeUpdate: (time: number) => void;
   onDurationDetected?: (duration: number) => void;
   onTogglePlay: () => void;
@@ -35,6 +42,7 @@ interface VideoPlayerProps {
   onToggleSkipSilencePreview: () => void;
   onToggleLoopSelection: () => void;
   onToggleMute: () => void;
+  onVolumeChange: (volume: number) => void;
   onPlayFailed?: () => void;
   onSnapshot?: () => void;
 }
@@ -53,6 +61,9 @@ function formatTimecode(seconds: number, showHours: boolean): string {
 
 export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   src,
+  isAudioOnly = false,
+  fileName,
+  audioSummary,
   isPlaying,
   currentTime,
   duration,
@@ -61,9 +72,11 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   skipSilencePreview,
   loopSelection,
   isMuted,
+  volume,
   inPoint,
   outPoint,
   silenceIntervals,
+  activeSegments,
   onTimeUpdate,
   onDurationDetected,
   onTogglePlay,
@@ -72,27 +85,46 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   onToggleSkipSilencePreview,
   onToggleLoopSelection,
   onToggleMute,
+  onVolumeChange,
   onPlayFailed,
   onSnapshot,
 }) => {
   const { t } = useI18n();
+  const sortedActive = useMemo(
+    () =>
+      [...activeSegments]
+        .filter(([s, e]) => e > s + 0.02)
+        .sort((a, b) => a[0] - b[0]),
+    [activeSegments]
+  );
+
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const lastReportedTimeRef = useRef<number>(currentTime);
   const playbackBoundsRef = useRef({
     loopSelection,
+    skipSilencePreview,
     inPoint,
     outPoint,
     duration,
+    sortedActive,
     onTimeUpdate,
+    onEnded,
   });
   playbackBoundsRef.current = {
     loopSelection,
+    skipSilencePreview,
     inPoint,
     outPoint,
     duration,
+    sortedActive,
     onTimeUpdate,
+    onEnded,
   };
   const [previewError, setPreviewError] = useState(false);
+  const [isVolumeOpen, setIsVolumeOpen] = useState(false);
+  const [isEditingTimecode, setIsEditingTimecode] = useState(false);
+  const [timecodeInput, setTimecodeInput] = useState("");
+  const timecodeInputRef = useRef<HTMLInputElement | null>(null);
   const [feedbackState, setFeedbackState] = useState<{ kind: "play" | "pause"; seq: number } | null>(null);
   const prevPlayingRef = useRef<boolean>(isPlaying);
   const srcReadyFeedbackRef = useRef<boolean>(false);
@@ -100,6 +132,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
   useEffect(() => {
     setPreviewError(false);
+    setIsEditingTimecode(false);
     lastReportedTimeRef.current = 0;
     prevPlayingRef.current = false;
     srcReadyFeedbackRef.current = false;
@@ -148,13 +181,21 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   useEffect(() => {
     const video = videoRef.current;
     if (!video) return;
+    video.volume = Math.max(0, Math.min(1, volume));
+  }, [volume, src]);
+
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
 
     if (isPlaying && video.paused) {
       const {
         loopSelection: loop,
+        skipSilencePreview: skipPreview,
         inPoint: inp,
         outPoint: outp,
         duration: dur,
+        sortedActive: activeList,
         onTimeUpdate: reportTime,
       } = playbackBoundsRef.current;
       const hasValidRange = inp !== null && outp !== null && outp > inp + 0.05;
@@ -166,9 +207,19 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           reportTime(inp);
         }
       } else if (dur > 0 && video.currentTime >= dur - 0.05) {
-        video.currentTime = 0;
-        lastReportedTimeRef.current = 0;
-        reportTime(0);
+        const restartPos = skipPreview && activeList.length > 0 ? activeList[0][0] : 0;
+        video.currentTime = restartPos;
+        lastReportedTimeRef.current = restartPos;
+        reportTime(restartPos);
+      } else if (skipPreview && activeList.length > 0) {
+        const now = video.currentTime;
+        const inSeg = activeList.some(([s, e]) => now >= s - 0.02 && now < e - 0.02);
+        if (!inSeg) {
+          const nextSeg = activeList.find(([s, e]) => e > now + 0.02 && s >= now - 0.02) ?? activeList[0];
+          video.currentTime = nextSeg[0];
+          lastReportedTimeRef.current = nextSeg[0];
+          reportTime(nextSeg[0]);
+        }
       }
 
       video.play().catch(() => {
@@ -211,17 +262,49 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         let now = video.currentTime;
         let jumped = false;
 
-        if (skipSilencePreview && silenceIntervals.length > 0) {
-          for (const [s, e] of silenceIntervals) {
-            const paddedStart = s + 0.05;
-            const paddedEnd = e - 0.05;
-            if (paddedEnd > paddedStart && now >= paddedStart && now < paddedEnd) {
-              video.currentTime = paddedEnd;
-              now = paddedEnd;
-              lastReportedTimeRef.current = paddedEnd;
-              onTimeUpdate(paddedEnd);
+        if (skipSilencePreview) {
+          if (sortedActive.length > 0) {
+            const nextSeg = sortedActive.find(([, e]) => e > now + 0.02);
+            if (!nextSeg) {
+              const lastEnd = sortedActive[sortedActive.length - 1][1];
+              if (
+                loopSelection &&
+                inPoint !== null &&
+                outPoint !== null &&
+                outPoint > inPoint + 0.05
+              ) {
+                video.currentTime = inPoint;
+                lastReportedTimeRef.current = inPoint;
+                onTimeUpdate(inPoint);
+              } else {
+                video.currentTime = lastEnd;
+                lastReportedTimeRef.current = lastEnd;
+                onTimeUpdate(lastEnd);
+                video.pause();
+                onEnded();
+              }
+              rafId = requestAnimationFrame(tick);
+              return;
+            }
+            if (now < nextSeg[0] - 0.02) {
+              video.currentTime = nextSeg[0];
+              now = nextSeg[0];
+              lastReportedTimeRef.current = nextSeg[0];
+              onTimeUpdate(nextSeg[0]);
               jumped = true;
-              break;
+            }
+          } else if (silenceIntervals.length > 0) {
+            for (const [s, e] of silenceIntervals) {
+              const paddedStart = s + 0.05;
+              const paddedEnd = e - 0.05;
+              if (paddedEnd > paddedStart && now >= paddedStart && now < paddedEnd) {
+                video.currentTime = paddedEnd;
+                now = paddedEnd;
+                lastReportedTimeRef.current = paddedEnd;
+                onTimeUpdate(paddedEnd);
+                jumped = true;
+                break;
+              }
             }
           }
         }
@@ -257,8 +340,13 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     inPoint,
     outPoint,
     silenceIntervals,
+    sortedActive,
     onTimeUpdate,
+    onEnded,
   ]);
+
+  const effectiveVolume = isMuted ? 0 : Math.max(0, Math.min(1, volume));
+  const volPct = Math.round(effectiveVolume * 100);
 
   return (
     <div className="relative w-full h-full bg-black overflow-hidden flex flex-col select-none">
@@ -266,9 +354,11 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         <video
           ref={videoRef}
           src={src}
-          className={`w-full h-full object-contain cursor-pointer ${
-            previewError ? "hidden" : ""
-          }`}
+          className={
+            isAudioOnly
+              ? "sr-only"
+              : `w-full h-full object-contain cursor-pointer ${previewError ? "hidden" : ""}`
+          }
           onClick={onTogglePlay}
           onLoadedMetadata={() => {
             const video = videoRef.current;
@@ -305,7 +395,36 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           muted={isMuted}
           playsInline
         />
-        {feedbackState && !previewError && (
+        {isAudioOnly && !previewError && (
+          <div
+            onClick={onTogglePlay}
+            className="w-full h-full bg-[#0f1012] flex flex-col items-center justify-center px-6 cursor-pointer"
+          >
+            <div className="flex flex-col items-center text-center max-w-md px-8 py-6 rounded-2xl bg-[#16171b] border border-white/[0.07] shadow-[0_14px_40px_rgba(0,0,0,0.45)]">
+              <div
+                className={`w-12 h-12 rounded-xl flex items-center justify-center mb-3.5 border transition-colors duration-150 ${
+                  isPlaying
+                    ? "bg-amber-500/15 border-amber-400/40 text-amber-300"
+                    : "bg-[#1e2026] border-white/[0.08] text-[#a1a6b4]"
+                }`}
+              >
+                <Music className="w-5 h-5" />
+              </div>
+              <span className="text-[10px] font-mono uppercase tracking-wider px-2 py-0.5 rounded bg-white/[0.05] text-[#8d94a5] border border-white/[0.06] mb-2">
+                {t("player.audioOnlyBadge")}
+              </span>
+              {fileName && (
+                <p className="text-[13px] font-medium text-[#eceef2] truncate max-w-[320px]">
+                  {fileName}
+                </p>
+              )}
+              {audioSummary && (
+                <p className="text-[11px] font-mono text-[#6e7485] mt-1">{audioSummary}</p>
+              )}
+            </div>
+          </div>
+        )}
+        {feedbackState && !previewError && !isAudioOnly && (
           <div
             key={feedbackState.seq}
             aria-hidden="true"
@@ -337,9 +456,53 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
       <div className="h-10 px-4 bg-[#16171b] border-t border-white/[0.07] flex items-center justify-between text-xs shrink-0 gap-3">
         <div className="flex items-center gap-1.5 font-mono tabular-nums text-[12px] min-w-[164px]">
-          <span className="text-[#eceef2] font-medium">
-            {formatTimecode(currentTime, duration >= 3600)}
-          </span>
+          {isEditingTimecode ? (
+            <input
+              id="player-timecode-input"
+              name="playerTimecode"
+              ref={timecodeInputRef}
+              type="text"
+              value={timecodeInput}
+              onChange={(e) => setTimecodeInput(e.target.value)}
+              onClick={(e) => e.stopPropagation()}
+              onKeyDown={(e) => {
+                e.stopPropagation();
+                if (e.key === "Enter") {
+                  const parsed = parseTimecodeInput(timecodeInput, duration);
+                  if (parsed !== null) {
+                    onTimeUpdate(parsed);
+                  }
+                  setIsEditingTimecode(false);
+                } else if (e.key === "Escape") {
+                  setIsEditingTimecode(false);
+                }
+              }}
+              onBlur={() => {
+                const parsed = parseTimecodeInput(timecodeInput, duration);
+                if (parsed !== null) {
+                  onTimeUpdate(parsed);
+                }
+                setIsEditingTimecode(false);
+              }}
+              aria-label={t("player.jumpTimecodeAria")}
+              className="w-[74px] px-1 py-0.5 rounded bg-[#0f1012] border border-amber-400/55 text-[#eceef2] text-[11px] font-mono tabular-nums focus:outline-none"
+            />
+          ) : (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setTimecodeInput(formatTimecode(currentTime, duration >= 3600));
+                setIsEditingTimecode(true);
+                requestAnimationFrame(() => timecodeInputRef.current?.select());
+              }}
+              aria-label={t("player.jumpTimecodeAria")}
+              title={t("player.jumpTimecodeTitle")}
+              className="text-[#eceef2] hover:text-amber-300 font-medium px-1 py-0.5 -mx-1 rounded hover:bg-white/[0.06] transition-colors duration-150 cursor-pointer"
+            >
+              {formatTimecode(currentTime, duration >= 3600)}
+            </button>
+          )}
           <span className="text-[#4b5060]">/</span>
           <span className="text-[#6e7485]">
             {formatTimecode(duration, duration >= 3600)}
@@ -451,26 +614,71 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             {playbackRate.toFixed(1)}x
           </button>
 
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              if (e.detail > 0) e.currentTarget.blur();
-              onToggleMute();
+          <div
+            className="relative flex items-center"
+            onMouseEnter={() => setIsVolumeOpen(true)}
+            onMouseLeave={() => setIsVolumeOpen(false)}
+            onFocus={() => setIsVolumeOpen(true)}
+            onBlur={(e) => {
+              if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                setIsVolumeOpen(false);
+              }
             }}
-            aria-label={isMuted ? t("player.unmute") : t("player.mute")}
-            aria-pressed={isMuted}
-            title={`${isMuted ? t("player.unmute") : t("player.mute")} (M)`}
-            className="p-1.5 rounded-md text-[#a1a6b4] hover:text-[#eceef2] hover:bg-[#262932] active:scale-[0.95] transition-[transform,color,background-color] duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-400/70 cursor-pointer"
           >
-            {isMuted ? (
-              <VolumeX className="w-3.5 h-3.5 text-[#6e7485]" />
-            ) : (
-              <Volume2 className="w-3.5 h-3.5" />
-            )}
-          </button>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                if (e.detail > 0) e.currentTarget.blur();
+                onToggleMute();
+              }}
+              aria-label={isMuted ? t("player.unmute") : t("player.mute")}
+              aria-pressed={isMuted}
+              title={`${isMuted ? t("player.unmute") : t("player.mute")} (M)`}
+              className="p-1.5 rounded-md text-[#a1a6b4] hover:text-[#eceef2] hover:bg-[#262932] active:scale-[0.95] transition-[transform,color,background-color] duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-400/70 cursor-pointer"
+            >
+              {isMuted || effectiveVolume === 0 ? (
+                <VolumeX className="w-3.5 h-3.5 text-[#6e7485]" />
+              ) : (
+                <Volume2 className="w-3.5 h-3.5" />
+              )}
+            </button>
 
-          {onSnapshot && (
+            {isVolumeOpen && (
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="absolute bottom-full left-1/2 -translate-x-1/2 pb-2 z-30"
+              >
+                <div className="px-2.5 py-2 rounded-lg bg-[#1e2026] border border-white/[0.11] shadow-[0_12px_32px_rgba(0,0,0,0.65)] flex items-center gap-2">
+                  <input
+                    id="player-volume-slider"
+                    name="playerVolume"
+                    type="range"
+                    min="0"
+                    max="1"
+                    step="0.05"
+                    value={effectiveVolume}
+                    onChange={(e) => {
+                      const next = Number(e.target.value);
+                      onVolumeChange(next);
+                      if (isMuted && next > 0) {
+                        onToggleMute();
+                      }
+                    }}
+                    onPointerUp={(e) => e.currentTarget.blur()}
+                    style={{ ["--slider-pct" as string]: `${volPct}%` }}
+                    aria-label={t("player.volumeAria")}
+                    className="nle-slider w-20"
+                  />
+                  <span className="font-mono text-[10px] text-[#c9cdd8] w-7 text-right tabular-nums">
+                    {volPct}%
+                  </span>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {!isAudioOnly && onSnapshot && (
             <button
               type="button"
               onClick={(e) => {
@@ -486,21 +694,23 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             </button>
           )}
 
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              if (e.detail > 0) e.currentTarget.blur();
-              if (videoRef.current?.requestFullscreen) {
-                videoRef.current.requestFullscreen();
-              }
-            }}
-            aria-label={t("player.fullscreen")}
-            title={t("player.fullscreen")}
-            className="p-1.5 rounded-md text-[#a1a6b4] hover:text-[#eceef2] hover:bg-[#262932] active:scale-[0.95] transition-[transform,color,background-color] duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-400/70 cursor-pointer"
-          >
-            <Maximize2 className="w-3.5 h-3.5" />
-          </button>
+          {!isAudioOnly && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                if (e.detail > 0) e.currentTarget.blur();
+                if (videoRef.current?.requestFullscreen) {
+                  videoRef.current.requestFullscreen();
+                }
+              }}
+              aria-label={t("player.fullscreen")}
+              title={t("player.fullscreen")}
+              className="p-1.5 rounded-md text-[#a1a6b4] hover:text-[#eceef2] hover:bg-[#262932] active:scale-[0.95] transition-[transform,color,background-color] duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-400/70 cursor-pointer"
+            >
+              <Maximize2 className="w-3.5 h-3.5" />
+            </button>
+          )}
         </div>
       </div>
     </div>

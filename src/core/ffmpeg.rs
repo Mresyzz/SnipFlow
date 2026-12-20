@@ -1,5 +1,7 @@
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use serde::{Deserialize, Serialize};
 use crate::error::{Result, SnipFlowError};
 
@@ -169,6 +171,65 @@ pub fn apply_platform_flags(command: &mut Command) {
     }
 }
 
+pub fn summarize_command_stderr(stderr: &str) -> String {
+    let filtered: Vec<&str> = stderr
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| {
+            let trimmed = line.trim_start();
+            !trimmed.is_empty()
+                && !trimmed.starts_with("ffmpeg version ")
+                && !trimmed.starts_with("ffprobe version ")
+                && !trimmed.starts_with("built with ")
+                && !trimmed.starts_with("configuration:")
+                && !trimmed.starts_with("Copyright (c)")
+                && !trimmed.starts_with("libav")
+                && !trimmed.starts_with("libsw")
+                && !trimmed.starts_with("libpostproc")
+        })
+        .collect();
+
+    let source = if filtered.is_empty() {
+        stderr.trim().to_string()
+    } else {
+        let skip = filtered.len().saturating_sub(6);
+        filtered[skip..].join("\n")
+    };
+
+    let char_count = source.chars().count();
+    if char_count > 500 {
+        source.chars().skip(char_count - 500).collect()
+    } else {
+        source
+    }
+}
+
+fn finish_command_output(desc: &str, elapsed_ms: f64, output: Output) -> Result<Output> {
+    if !output.status.success() {
+        let stderr_str = String::from_utf8_lossy(&output.stderr).to_string();
+        let summary = summarize_command_stderr(&stderr_str);
+        log::error!(
+            target: "ffmpeg",
+            "{desc} failed (exit={:?}, {:.1}ms): {}",
+            output.status.code(),
+            elapsed_ms,
+            if summary.is_empty() {
+                "<empty stderr>"
+            } else {
+                &summary
+            }
+        );
+        return Err(SnipFlowError::CommandExecutionFailed {
+            command: desc.to_string(),
+            exit_code: output.status.code(),
+            stderr: summary,
+        });
+    }
+
+    log::info!(target: "ffmpeg", "{desc} ok ({elapsed_ms:.1}ms)");
+    Ok(output)
+}
+
 pub fn run_command(command: &mut Command, desc: &str) -> Result<Output> {
     apply_platform_flags(command);
 
@@ -183,37 +244,87 @@ pub fn run_command(command: &mut Command, desc: &str) -> Result<Output> {
             return Err(err.into());
         }
     };
-    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    finish_command_output(desc, t0.elapsed().as_secs_f64() * 1000.0, output)
+}
 
-    if !output.status.success() {
-        let stderr_str = String::from_utf8_lossy(&output.stderr).to_string();
-        let trimmed = stderr_str.trim();
-        let char_count = trimmed.chars().count();
-        let snippet: String = if char_count > 800 {
-            trimmed.chars().skip(char_count - 800).collect()
-        } else {
-            trimmed.to_string()
-        };
-        log::error!(
-            target: "ffmpeg",
-            "{desc} failed (exit={:?}, {:.1}ms): {}",
-            output.status.code(),
-            elapsed_ms,
-            if snippet.is_empty() {
-                "<empty stderr>"
-            } else {
-                &snippet
-            }
-        );
-        return Err(SnipFlowError::CommandExecutionFailed {
-            command: desc.to_string(),
-            exit_code: output.status.code(),
-            stderr: stderr_str,
-        });
+pub fn run_command_cancellable(
+    command: &mut Command,
+    desc: &str,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<Output> {
+    let Some(flag) = cancel_flag else {
+        return run_command(command, desc);
+    };
+    if flag.load(Ordering::Relaxed) {
+        return Err(SnipFlowError::Cancelled);
     }
 
-    log::info!(target: "ffmpeg", "{desc} ok ({elapsed_ms:.1}ms)");
-    Ok(output)
+    apply_platform_flags(command);
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    let program = command.get_program().to_string_lossy().to_string();
+    log::debug!(target: "ffmpeg", "Running cancellable {desc} via {program}");
+
+    let t0 = std::time::Instant::now();
+    let mut child = match command.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            log::error!(target: "ffmpeg", "{desc} spawn failed: {err}");
+            return Err(err.into());
+        }
+    };
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_handle = std::thread::spawn(move || -> Vec<u8> {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stdout_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || -> Vec<u8> {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stderr_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let status = loop {
+        if flag.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = out_handle.join();
+            let _ = err_handle.join();
+            log::info!(target: "ffmpeg", "{desc} cancelled");
+            return Err(SnipFlowError::Cancelled);
+        }
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(40)),
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_handle.join();
+                let _ = err_handle.join();
+                log::error!(target: "ffmpeg", "{desc} wait failed: {err}");
+                return Err(err.into());
+            }
+        }
+    };
+
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
+    finish_command_output(
+        desc,
+        t0.elapsed().as_secs_f64() * 1000.0,
+        Output {
+            status,
+            stdout,
+            stderr,
+        },
+    )
 }
 
 pub fn get_duration(video_path: &Path) -> Result<f64> {
@@ -313,6 +424,10 @@ pub struct MediaContainerValidation {
     pub fps: Option<f64>,
     #[serde(default)]
     pub video_time_base: Option<u32>,
+    #[serde(default)]
+    pub file_size_bytes: Option<u64>,
+    #[serde(default)]
+    pub bit_rate: Option<u64>,
     pub error_message: Option<String>,
 }
 
@@ -320,6 +435,8 @@ pub struct MediaContainerValidation {
 struct FFprobeFormatSection {
     format_name: Option<String>,
     duration: Option<String>,
+    size: Option<String>,
+    bit_rate: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -394,6 +511,8 @@ fn invalid_validation(msg: impl Into<String>) -> MediaContainerValidation {
         height: None,
         fps: None,
         video_time_base: None,
+        file_size_bytes: None,
+        bit_rate: None,
         error_message: Some(msg.into()),
     }
 }
@@ -406,10 +525,9 @@ pub fn probe_media_summary(video_path: &Path) -> Result<(MediaContainerValidatio
         ));
     }
 
-    if let Ok(metadata) = std::fs::metadata(video_path) {
-        if metadata.len() == 0 {
-            return Ok((invalid_validation("File is empty (0 bytes)."), Vec::new()));
-        }
+    let disk_file_size = std::fs::metadata(video_path).ok().map(|m| m.len());
+    if disk_file_size == Some(0) {
+        return Ok((invalid_validation("File is empty (0 bytes)."), Vec::new()));
     }
 
     let ffprobe_path = match find_binary("ffprobe") {
@@ -457,6 +575,21 @@ pub fn probe_media_summary(video_path: &Path) -> Result<(MediaContainerValidatio
         .as_ref()
         .and_then(|f| f.format_name.clone())
         .unwrap_or_else(|| "unknown".to_string());
+
+    let file_size_bytes = parsed
+        .format
+        .as_ref()
+        .and_then(|f| f.size.as_deref())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&n| n > 0)
+        .or(disk_file_size);
+
+    let bit_rate = parsed
+        .format
+        .as_ref()
+        .and_then(|f| f.bit_rate.as_deref())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&n| n > 0);
 
     let mut duration = parsed
         .format
@@ -547,6 +680,8 @@ pub fn probe_media_summary(video_path: &Path) -> Result<(MediaContainerValidatio
         height,
         fps,
         video_time_base,
+        file_size_bytes,
+        bit_rate,
         error_message: if has_video || has_audio {
             None
         } else {

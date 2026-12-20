@@ -45,6 +45,8 @@ export interface MediaContainerValidation {
   height?: number;
   fps?: number | null;
   video_time_base?: number | null;
+  file_size_bytes?: number | null;
+  bit_rate?: number | null;
   error_message?: string;
 }
 
@@ -111,4 +113,41 @@ export interface LogEntry {
 export interface LogsSnapshot {
   log_file_path: string;
   entries: LogEntry[];
+}
+
+export interface ExportProgressPayload {
+  kind: string;
+  completed: number;
+  total: number;
+  label?: string | null;
+}
+
+export interface BatchQueueItemResult {
+  input_path: string;
+  output_path?: string | null;
+  status: string;
+  segments_count: number;
+  error?: string | null;
+}
+
+export interface BatchQueueResult {
+  total: number;
+  succeeded: number;
+  skipped: number;
+  failed: number;
+  cancelled: boolean;
+  total_elapsed_ms: number;
+  output_dir: string;
+  items: BatchQueueItemResult[];
+}
+
+export interface ClipDraft {
+  path: string;
+  duration: number;
+  activeSegments: [number, number][];
+  selectedClipIndex: number | null;
+  noiseDb: number;
+  minSilenceDuration: number;
+  silencePaddingSec: number;
+  updatedAt: number;
 }

@@ -10,7 +10,9 @@ import {
   Flame,
   Undo2,
   Redo2,
+  RotateCcw,
   SlidersHorizontal,
+  Link2,
 } from "lucide-react";
 import { AudioStreamInfo } from "../types";
 import { findNearestKeyframe } from "../hooks/useMagneticSnap";
@@ -24,8 +26,10 @@ interface ToolbarProps {
   isMagneticSnapEnabled: boolean;
   noiseDb: number;
   minSilenceDuration: number;
+  silencePaddingSec: number;
   zoomLevel: number;
   isCalibrating: boolean;
+  canMergeNext: boolean;
   silenceCount: number;
   audioTracks: AudioStreamInfo[];
   selectedTrackIndex: number;
@@ -34,18 +38,23 @@ interface ToolbarProps {
   savedSec: number;
   undoCount: number;
   redoCount: number;
+  canResetClips: boolean;
   onUndo: () => void;
   onRedo: () => void;
+  onResetToFullClip: () => void;
   onAutoCalibrateNoiseFloor: () => void;
   onSelectTrack: (trackIndex: number) => void;
   onToggleMagneticSnap: () => void;
   onNoiseDbChange: (db: number) => void;
   onMinSilenceDurationChange: (minDur: number) => void;
+  onSilencePaddingChange: (paddingSec: number) => void;
   onZoomIn: () => void;
   onZoomOut: () => void;
+  onResetZoom: () => void;
   onMarkIn: () => void;
   onMarkOut: () => void;
   onSliceAtPlayhead: () => void;
+  onMergeWithNext: () => void;
   onSnapInToKeyframe: () => void;
   onStripSilence: () => void;
   onNextHighlight: () => void;
@@ -59,8 +68,10 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   isMagneticSnapEnabled,
   noiseDb,
   minSilenceDuration,
+  silencePaddingSec,
   zoomLevel,
   isCalibrating,
+  canMergeNext,
   silenceCount,
   audioTracks,
   selectedTrackIndex,
@@ -69,18 +80,23 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   savedSec,
   undoCount,
   redoCount,
+  canResetClips,
   onUndo,
   onRedo,
+  onResetToFullClip,
   onAutoCalibrateNoiseFloor,
   onSelectTrack,
   onToggleMagneticSnap,
   onNoiseDbChange,
   onMinSilenceDurationChange,
+  onSilencePaddingChange,
   onZoomIn,
   onZoomOut,
+  onResetZoom,
   onMarkIn,
   onMarkOut,
   onSliceAtPlayhead,
+  onMergeWithNext,
   onSnapInToKeyframe,
   onStripSilence,
   onNextHighlight,
@@ -142,6 +158,20 @@ export const Toolbar: React.FC<ToolbarProps> = ({
           <Redo2 className="w-3.5 h-3.5" />
         </button>
 
+        <button
+          type="button"
+          onClick={(e) => {
+            if (e.detail > 0) e.currentTarget.blur();
+            onResetToFullClip();
+          }}
+          disabled={!canResetClips}
+          aria-label={t("toolbar.resetClipsAria")}
+          title={t("toolbar.resetClipsTitle")}
+          className="p-1 rounded-md text-[#a1a6b4] hover:text-[#eceef2] hover:bg-[#262932] disabled:opacity-30 active:scale-[0.95] transition-[transform,color,background-color] duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-400/70 cursor-pointer disabled:cursor-default"
+        >
+          <RotateCcw className="w-3.5 h-3.5" />
+        </button>
+
         <div className="h-3.5 w-px bg-white/[0.08]" />
 
         <button
@@ -155,6 +185,20 @@ export const Toolbar: React.FC<ToolbarProps> = ({
         >
           <Scissors className="w-3.5 h-3.5 text-[#a1a6b4]" />
           <span>{t("toolbar.split")}</span>
+        </button>
+
+        <button
+          type="button"
+          disabled={!canMergeNext}
+          onClick={(e) => {
+            if (e.detail > 0) e.currentTarget.blur();
+            onMergeWithNext();
+          }}
+          aria-label={t("toolbar.mergeNextAria")}
+          title={t("toolbar.mergeNextTitle")}
+          className="p-1 rounded-md text-[#a1a6b4] hover:text-[#eceef2] hover:bg-[#262932] disabled:opacity-30 active:scale-[0.95] transition-[transform,color,background-color] duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-400/70 cursor-pointer disabled:cursor-default"
+        >
+          <Link2 className="w-3.5 h-3.5" />
         </button>
 
         <button
@@ -305,6 +349,24 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             <option value={1.2} className="bg-[#1e2026]">1.2s</option>
           </select>
 
+          <select
+            id="silence-padding-select"
+            name="silencePadding"
+            aria-label={t("toolbar.paddingAria")}
+            value={silencePaddingSec}
+            onChange={(e) => {
+              onSilencePaddingChange(Number(e.target.value));
+              e.currentTarget.blur();
+            }}
+            className="bg-[#1e2026] hover:bg-[#262932] text-[#d8dce6] border border-white/[0.07] rounded-md px-1 py-1 text-[11px] font-mono focus:outline-none focus-visible:ring-1 focus-visible:ring-amber-400/70 transition-colors duration-150 cursor-pointer"
+            title={t("toolbar.paddingTitle")}
+          >
+            <option value={0.03} className="bg-[#1e2026]">±30ms</option>
+            <option value={0.06} className="bg-[#1e2026]">±60ms</option>
+            <option value={0.12} className="bg-[#1e2026]">±120ms</option>
+            <option value={0.2} className="bg-[#1e2026]">±200ms</option>
+          </select>
+
           <button
             type="button"
             onClick={(e) => {
@@ -401,16 +463,24 @@ export const Toolbar: React.FC<ToolbarProps> = ({
           >
             <ZoomOut className="w-3.5 h-3.5" />
           </button>
-          <span className="font-mono text-[11px] text-[#a1a6b4] w-7 text-center tabular-nums">
+          <button
+            type="button"
+            onClick={(e) => {
+              if (e.detail > 0) e.currentTarget.blur();
+              onResetZoom();
+            }}
+            title={t("toolbar.zoomResetTitle")}
+            className="font-mono text-[11px] text-[#a1a6b4] hover:text-[#eceef2] hover:bg-[#262932] rounded px-1 py-0.5 min-w-8 text-center tabular-nums transition-colors duration-150 cursor-pointer"
+          >
             {zoomLevel}x
-          </span>
+          </button>
           <button
             type="button"
             onClick={(e) => {
               if (e.detail > 0) e.currentTarget.blur();
               onZoomIn();
             }}
-            disabled={zoomLevel >= 16}
+            disabled={zoomLevel >= 32}
             aria-label={t("toolbar.zoomInAria")}
             className="p-1 rounded-md text-[#a1a6b4] hover:text-[#eceef2] hover:bg-[#262932] disabled:opacity-30 active:scale-[0.95] transition-[transform,color,background-color] duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-400/70 cursor-pointer disabled:cursor-default"
             title={t("toolbar.zoomInTitle")}

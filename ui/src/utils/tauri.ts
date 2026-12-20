@@ -25,3 +25,11 @@ export async function convertTauriFileSrc(filePath: string): Promise<string> {
   const { convertFileSrc } = await loadCore();
   return convertFileSrc(filePath);
 }
+
+export async function listenTauriEvent<T>(
+  event: string,
+  handler: (payload: T) => void
+): Promise<() => void> {
+  const { listen } = await import("@tauri-apps/api/event");
+  return listen<T>(event, (evt) => handler(evt.payload));
+}

@@ -1,7 +1,12 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
-use crate::core::ffmpeg::{find_binary, probe_media_summary, run_command, MediaContainerValidation};
+use crate::core::ffmpeg::{
+    find_binary, probe_media_summary, run_command, run_command_cancellable,
+    MediaContainerValidation,
+};
 use crate::core::keyframe::get_keyframes;
 use crate::error::{Result, SnipFlowError};
 
@@ -33,19 +38,36 @@ impl Drop for TempDirGuard {
     }
 }
 
-fn run_parallel_jobs<T, F>(jobs: &[T], worker_fn: F) -> Result<()>
+fn is_cancelled(cancel_flag: Option<&AtomicBool>) -> bool {
+    cancel_flag
+        .map(|f| f.load(Ordering::Relaxed))
+        .unwrap_or(false)
+}
+
+fn run_parallel_jobs_controlled<T, F, P>(
+    jobs: &[T],
+    cancel_flag: Option<&AtomicBool>,
+    worker_fn: F,
+    on_done: P,
+) -> Result<()>
 where
     T: Sync,
     F: Fn(&T) -> Result<()> + Sync,
+    P: Fn(usize, usize) + Sync,
 {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::Mutex;
-
     if jobs.is_empty() {
         return Ok(());
     }
+    if is_cancelled(cancel_flag) {
+        return Err(SnipFlowError::Cancelled);
+    }
     if jobs.len() == 1 {
-        return worker_fn(&jobs[0]);
+        worker_fn(&jobs[0])?;
+        if is_cancelled(cancel_flag) {
+            return Err(SnipFlowError::Cancelled);
+        }
+        on_done(1, 1);
+        return Ok(());
     }
 
     let max_workers = std::thread::available_parallelism()
@@ -54,24 +76,30 @@ where
         .min(jobs.len());
 
     let next_idx = AtomicUsize::new(0);
-    let cancelled = AtomicBool::new(false);
+    let completed_count = AtomicUsize::new(0);
+    let stopped = AtomicBool::new(false);
     let first_err: Mutex<Option<SnipFlowError>> = Mutex::new(None);
+    let total = jobs.len();
 
     std::thread::scope(|s| {
         for _ in 0..max_workers {
             s.spawn(|| {
-                while !cancelled.load(Ordering::Relaxed) {
+                while !stopped.load(Ordering::Relaxed) && !is_cancelled(cancel_flag) {
                     let idx = next_idx.fetch_add(1, Ordering::Relaxed);
                     if idx >= jobs.len() {
                         break;
                     }
                     if let Err(err) = worker_fn(&jobs[idx]) {
-                        cancelled.store(true, Ordering::Relaxed);
+                        stopped.store(true, Ordering::Relaxed);
                         let mut guard = first_err.lock().unwrap_or_else(|e| e.into_inner());
                         if guard.is_none() {
                             *guard = Some(err);
                         }
                         break;
+                    }
+                    let done = completed_count.fetch_add(1, Ordering::Relaxed) + 1;
+                    if !is_cancelled(cancel_flag) {
+                        on_done(done, total);
                     }
                 }
             });
@@ -80,6 +108,9 @@ where
 
     if let Some(err) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
         return Err(err);
+    }
+    if is_cancelled(cancel_flag) {
+        return Err(SnipFlowError::Cancelled);
     }
     Ok(())
 }
@@ -92,6 +123,7 @@ fn export_single_segment_with_mode(
     mode: CutMode,
     cached_keyframes: &[f64],
     meta: CutMediaMeta<'_>,
+    cancel_flag: Option<&AtomicBool>,
 ) -> Result<()> {
     match mode {
         CutMode::StreamCopy => execute_single_cut_with_meta(
@@ -101,6 +133,7 @@ fn export_single_segment_with_mode(
             output_path,
             false,
             CutMediaMeta::default(),
+            cancel_flag,
         ),
         CutMode::SmartCopy => execute_hybrid_smart_cut_with_meta(
             video_path,
@@ -109,10 +142,17 @@ fn export_single_segment_with_mode(
             output_path,
             cached_keyframes,
             meta,
+            cancel_flag,
         ),
-        CutMode::ExactFrame => {
-            execute_single_cut_with_meta(video_path, start, end, output_path, true, meta)
-        }
+        CutMode::ExactFrame => execute_single_cut_with_meta(
+            video_path,
+            start,
+            end,
+            output_path,
+            true,
+            meta,
+            cancel_flag,
+        ),
     }
 }
 
@@ -219,6 +259,45 @@ fn is_webm_container(path: &Path) -> bool {
     output_ext_lower(path) == "webm"
 }
 
+pub fn is_audio_only_ext(ext: &str) -> bool {
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "mp3" | "wav" | "m4a" | "flac" | "ogg" | "aac"
+    )
+}
+
+fn push_audio_encoder_args(
+    cmd: &mut Command,
+    ext: &str,
+    source_codec: Option<&str>,
+    allow_copy: bool,
+) {
+    match ext.to_ascii_lowercase().as_str() {
+        "mp3" => {
+            cmd.args(["-c:a", "libmp3lame", "-q:a", "2"]);
+        }
+        "wav" => {
+            cmd.args(["-c:a", "pcm_s16le"]);
+        }
+        "flac" => {
+            cmd.args(["-c:a", "flac"]);
+        }
+        "ogg" => {
+            cmd.args(["-c:a", "libvorbis", "-q:a", "4"]);
+        }
+        "m4a" | "aac" => {
+            if allow_copy && is_m4a_audio_copy_compatible(source_codec) {
+                cmd.args(["-c:a", "copy"]);
+            } else {
+                cmd.args(["-c:a", "aac", "-b:a", "192k"]);
+            }
+        }
+        _ => {
+            cmd.args(["-c:a", "copy"]);
+        }
+    }
+}
+
 fn supports_subtitle_copy(path: &Path) -> bool {
     matches!(output_ext_lower(path).as_str(), "mkv" | "mov")
 }
@@ -294,12 +373,16 @@ fn execute_single_cut_with_meta(
     output_path: &Path,
     exact_reencode: bool,
     meta: CutMediaMeta<'_>,
+    cancel_flag: Option<&AtomicBool>,
 ) -> Result<()> {
     let ffmpeg_path = find_binary("ffmpeg")?;
     let mut cmd = Command::new(ffmpeg_path);
+    cmd.args(["-hide_banner", "-loglevel", "error"]);
 
     let start_str = format!("{:.3}", start);
     let duration_str = format!("{:.3}", end - start);
+    let ext = output_ext_lower(output_path);
+    let is_audio_out = is_audio_only_ext(&ext);
     let is_mp4_family = is_mp4_family_container(output_path);
     let is_webm = is_webm_container(output_path);
     let copy_subs = supports_subtitle_copy(output_path);
@@ -314,9 +397,13 @@ fn execute_single_cut_with_meta(
             "-i",
         ]);
         cmd.arg(video_path);
-        cmd.args(["-map", "0:v:0?", "-map", "0:a?"]);
-        if copy_subs {
-            cmd.args(["-map", "0:s?"]);
+        if is_audio_out {
+            cmd.args(["-map", "0:a:0?", "-vn"]);
+        } else {
+            cmd.args(["-map", "0:v:0?", "-map", "0:a?"]);
+            if copy_subs {
+                cmd.args(["-map", "0:s?"]);
+            }
         }
         cmd.args([
             "-c", "copy",
@@ -326,6 +413,13 @@ fn execute_single_cut_with_meta(
         if is_mp4_family {
             cmd.args(["-movflags", "+faststart"]);
         }
+        cmd.arg(output_path);
+    } else if is_audio_out || meta.video_codec.is_none() {
+        cmd.args(["-y", "-ss", &start_str, "-i"]);
+        cmd.arg(video_path);
+        cmd.args(["-t", &duration_str, "-map", "0:a:0?", "-vn"]);
+        push_audio_encoder_args(&mut cmd, &ext, meta.audio_codec, false);
+        cmd.args(["-avoid_negative_ts", "make_zero"]);
         cmd.arg(output_path);
     } else {
         // Re-encode video and audio to guarantee sample-accurate boundaries without A/V drift
@@ -374,7 +468,11 @@ fn execute_single_cut_with_meta(
         cmd.arg(output_path);
     }
 
-    run_command(&mut cmd, "ffmpeg media cut")?;
+    let res = run_command_cancellable(&mut cmd, "ffmpeg media cut", cancel_flag);
+    if matches!(res, Err(SnipFlowError::Cancelled)) {
+        let _ = std::fs::remove_file(output_path);
+    }
+    res?;
     Ok(())
 }
 
@@ -386,13 +484,14 @@ fn execute_hybrid_smart_cut_with_meta(
     output_path: &Path,
     keyframes: &[f64],
     meta: CutMediaMeta<'_>,
+    cancel_flag: Option<&AtomicBool>,
 ) -> Result<()> {
     let is_h264 = meta
         .video_codec
         .map(|c| c.eq_ignore_ascii_case("h264"))
         .unwrap_or(false);
 
-    if !is_h264 || is_webm_container(output_path) {
+    if !is_h264 || is_webm_container(output_path) || is_audio_only_ext(&output_ext_lower(output_path)) {
         return execute_single_cut_with_meta(
             video_path,
             start,
@@ -400,6 +499,7 @@ fn execute_hybrid_smart_cut_with_meta(
             output_path,
             false,
             meta,
+            cancel_flag,
         );
     }
 
@@ -413,6 +513,7 @@ fn execute_hybrid_smart_cut_with_meta(
             output_path,
             false,
             meta,
+            cancel_flag,
         );
     }
 
@@ -425,6 +526,7 @@ fn execute_hybrid_smart_cut_with_meta(
             output_path,
             true,
             meta,
+            cancel_flag,
         );
     };
 
@@ -452,6 +554,7 @@ fn execute_hybrid_smart_cut_with_meta(
             &head_path,
             true,
             meta,
+            cancel_flag,
         )?;
 
         execute_single_cut_with_meta(
@@ -461,7 +564,12 @@ fn execute_hybrid_smart_cut_with_meta(
             &body_path,
             false,
             meta,
+            cancel_flag,
         )?;
+
+        if is_cancelled(cancel_flag) {
+            return Err(SnipFlowError::Cancelled);
+        }
 
         let concat_list = format!("file '{head_name}'\nfile '{body_name}'\n");
         std::fs::write(&concat_list_path, concat_list)?;
@@ -470,6 +578,7 @@ fn execute_hybrid_smart_cut_with_meta(
         let mut cmd = Command::new(ffmpeg_path);
         cmd.current_dir(&tmp_dir);
         cmd.args([
+            "-hide_banner", "-loglevel", "error",
             "-y",
             "-f", "concat",
             "-safe", "0",
@@ -486,11 +595,16 @@ fn execute_hybrid_smart_cut_with_meta(
         }
         cmd.arg(&abs_output_path);
 
-        run_command(&mut cmd, "ffmpeg smart-gop concat")?;
+        run_command_cancellable(&mut cmd, "ffmpeg smart-gop concat", cancel_flag)?;
         Ok(())
     })();
 
     drop(tmp_guard);
+
+    if matches!(step_result, Err(SnipFlowError::Cancelled)) || is_cancelled(cancel_flag) {
+        let _ = std::fs::remove_file(&abs_output_path);
+        return Err(SnipFlowError::Cancelled);
+    }
 
     let valid_output = step_result.is_ok()
         && abs_output_path.is_file()
@@ -507,18 +621,20 @@ fn execute_hybrid_smart_cut_with_meta(
             &abs_output_path,
             true,
             meta,
+            cancel_flag,
         );
     }
 
     Ok(())
 }
 
-pub fn lossless_cut_with_mode(
+pub fn lossless_cut_with_mode_cancellable(
     video_path: &Path,
     start: f64,
     end: f64,
     output_path: &Path,
     mode: CutMode,
+    cancel_flag: Option<&AtomicBool>,
 ) -> Result<()> {
     if !video_path.exists() {
         return Err(SnipFlowError::FileNotFound(video_path.to_path_buf()));
@@ -530,6 +646,10 @@ pub fn lossless_cut_with_mode(
 
     ensure_distinct_paths(video_path, output_path)?;
 
+    if is_cancelled(cancel_flag) {
+        return Err(SnipFlowError::Cancelled);
+    }
+
     if let Some(parent) = output_path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
@@ -537,9 +657,15 @@ pub fn lossless_cut_with_mode(
     }
 
     match mode {
-        CutMode::StreamCopy => {
-            execute_single_cut_with_meta(video_path, start, end, output_path, false, CutMediaMeta::default())
-        }
+        CutMode::StreamCopy => execute_single_cut_with_meta(
+            video_path,
+            start,
+            end,
+            output_path,
+            false,
+            CutMediaMeta::default(),
+            cancel_flag,
+        ),
         CutMode::SmartCopy => {
             let keyframes = get_keyframes(video_path).unwrap_or_default();
             let validation = probe_media_summary(video_path).ok().map(|(v, _)| v);
@@ -551,6 +677,7 @@ pub fn lossless_cut_with_mode(
                 output_path,
                 &keyframes,
                 meta,
+                cancel_flag,
             )
         }
         CutMode::ExactFrame => {
@@ -563,9 +690,20 @@ pub fn lossless_cut_with_mode(
                 output_path,
                 true,
                 meta,
+                cancel_flag,
             )
         }
     }
+}
+
+pub fn lossless_cut_with_mode(
+    video_path: &Path,
+    start: f64,
+    end: f64,
+    output_path: &Path,
+    mode: CutMode,
+) -> Result<()> {
+    lossless_cut_with_mode_cancellable(video_path, start, end, output_path, mode, None)
 }
 
 pub fn lossless_cut(
@@ -636,12 +774,17 @@ pub fn invert_silence_with_padding(
     invert_silence_with_padding_and_filter(silence_intervals, total_duration, padding_sec, 0.0)
 }
 
-pub fn seamless_merge_with_mode(
+pub fn seamless_merge_with_progress<F>(
     video_path: &Path,
     segments: &[(f64, f64)],
     output_path: &Path,
     mode: CutMode,
-) -> Result<()> {
+    cancel_flag: Option<&AtomicBool>,
+    on_progress: F,
+) -> Result<()>
+where
+    F: Fn(usize, usize) + Sync,
+{
     if !video_path.exists() {
         return Err(SnipFlowError::FileNotFound(video_path.to_path_buf()));
     }
@@ -652,26 +795,19 @@ pub fn seamless_merge_with_mode(
 
     ensure_distinct_paths(video_path, output_path)?;
 
-    if segments.len() == 1 {
-        let (s, e) = segments[0];
-        return lossless_cut_with_mode(video_path, s, e, output_path, mode);
+    if is_cancelled(cancel_flag) {
+        return Err(SnipFlowError::Cancelled);
     }
 
-    // Pre-extract keyframes and container metadata once to avoid per-segment ffprobe scans
-    let cached_keyframes = if mode == CutMode::SmartCopy {
-        get_keyframes(video_path).unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    let validation = if mode != CutMode::StreamCopy {
-        probe_media_summary(video_path).ok().map(|(v, _)| v)
-    } else {
-        None
-    };
-    let meta = CutMediaMeta::from_validation(validation.as_ref());
-
-    let tmp_guard = TempDirGuard::create("snipflow_concat")?;
-    let tmp_dir = tmp_guard.path();
+    if segments.len() == 1 {
+        let (s, e) = segments[0];
+        lossless_cut_with_mode_cancellable(video_path, s, e, output_path, mode, cancel_flag)?;
+        if is_cancelled(cancel_flag) {
+            return Err(SnipFlowError::Cancelled);
+        }
+        on_progress(1, 1);
+        return Ok(());
+    }
 
     let extension = output_path
         .extension()
@@ -679,6 +815,35 @@ pub fn seamless_merge_with_mode(
         .unwrap_or_default()
         .to_string_lossy();
     let ext_str = if extension.is_empty() { "mp4" } else { &extension };
+
+    let validation = if mode != CutMode::StreamCopy || is_audio_only_ext(ext_str) {
+        probe_media_summary(video_path).ok().map(|(v, _)| v)
+    } else {
+        None
+    };
+
+    if is_audio_only_ext(ext_str)
+        && (mode == CutMode::ExactFrame || validation.as_ref().is_some_and(|v| !v.has_video))
+    {
+        let valid_total = segments.iter().filter(|&&(s, e)| e > s).count().max(1);
+        extract_merged_audio_segments(video_path, segments, output_path, Some(0), cancel_flag)?;
+        on_progress(valid_total, valid_total);
+        return Ok(());
+    }
+
+    let cached_keyframes = if mode == CutMode::SmartCopy {
+        get_keyframes(video_path).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let meta = CutMediaMeta::from_validation(validation.as_ref());
+
+    if is_cancelled(cancel_flag) {
+        return Err(SnipFlowError::Cancelled);
+    }
+
+    let tmp_guard = TempDirGuard::create("snipflow_concat")?;
+    let tmp_dir = tmp_guard.path();
 
     let mut jobs: Vec<(f64, f64, PathBuf)> = Vec::new();
     let mut concat_entries: Vec<String> = Vec::new();
@@ -697,17 +862,28 @@ pub fn seamless_merge_with_mode(
         return Err(SnipFlowError::InvalidTimeRange { start: 0.0, end: 0.0 });
     }
 
-    run_parallel_jobs(&jobs, |&(s, e, ref clip_path)| {
-        export_single_segment_with_mode(
-            video_path,
-            s,
-            e,
-            clip_path,
-            mode,
-            &cached_keyframes,
-            meta,
-        )
-    })?;
+    run_parallel_jobs_controlled(
+        &jobs,
+        cancel_flag,
+        |&(s, e, ref clip_path)| {
+            export_single_segment_with_mode(
+                video_path,
+                s,
+                e,
+                clip_path,
+                mode,
+                &cached_keyframes,
+                meta,
+                cancel_flag,
+            )
+        },
+        &on_progress,
+    )?;
+
+    if is_cancelled(cancel_flag) {
+        drop(tmp_guard);
+        return Err(SnipFlowError::Cancelled);
+    }
 
     let concat_list_path = tmp_dir.join("concat_list.txt");
     std::fs::write(&concat_list_path, concat_entries.join("\n"))?;
@@ -726,6 +902,7 @@ pub fn seamless_merge_with_mode(
     cmd.current_dir(&tmp_dir);
 
     cmd.args([
+        "-hide_banner", "-loglevel", "error",
         "-y",
         "-f", "concat",
         "-safe", "0",
@@ -742,11 +919,23 @@ pub fn seamless_merge_with_mode(
     }
     cmd.arg(&abs_output_path);
 
-    let res = run_command(&mut cmd, "ffmpeg seamless concat");
+    let res = run_command_cancellable(&mut cmd, "ffmpeg seamless concat", cancel_flag);
     drop(tmp_guard);
+    if matches!(res, Err(SnipFlowError::Cancelled)) {
+        let _ = std::fs::remove_file(&abs_output_path);
+    }
 
     res?;
     Ok(())
+}
+
+pub fn seamless_merge_with_mode(
+    video_path: &Path,
+    segments: &[(f64, f64)],
+    output_path: &Path,
+    mode: CutMode,
+) -> Result<()> {
+    seamless_merge_with_progress(video_path, segments, output_path, mode, None, |_, _| {})
 }
 
 pub fn seamless_merge(
@@ -777,6 +966,9 @@ pub fn extract_frame_snapshot(
 
     let mut cmd = Command::new(ffmpeg);
     cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
         "-ss",
         &format!("{:.4}", timestamp_sec.max(0.0)),
         "-i",
@@ -800,16 +992,25 @@ pub fn extract_frame_snapshot(
     Ok(())
 }
 
-pub fn batch_export_segments_with_mode(
+pub fn batch_export_segments_with_progress<F>(
     video_path: &Path,
     segments: &[(f64, f64)],
     output_dir: &Path,
     prefix: &str,
     container_ext: &str,
     mode: CutMode,
-) -> Result<Vec<PathBuf>> {
+    cancel_flag: Option<&AtomicBool>,
+    on_progress: F,
+) -> Result<Vec<PathBuf>>
+where
+    F: Fn(usize, usize) + Sync,
+{
     if !video_path.exists() {
         return Err(SnipFlowError::FileNotFound(video_path.to_path_buf()));
+    }
+
+    if is_cancelled(cancel_flag) {
+        return Err(SnipFlowError::Cancelled);
     }
 
     if segments.is_empty() {
@@ -829,6 +1030,10 @@ pub fn batch_export_segments_with_mode(
         None
     };
     let meta = CutMediaMeta::from_validation(validation.as_ref());
+
+    if is_cancelled(cancel_flag) {
+        return Err(SnipFlowError::Cancelled);
+    }
 
     let mut reserved = std::collections::HashSet::with_capacity(segments.len());
     let mut jobs: Vec<(f64, f64, PathBuf)> = Vec::with_capacity(segments.len());
@@ -851,33 +1056,93 @@ pub fn batch_export_segments_with_mode(
         jobs.push((start, end, candidate));
     }
 
-    run_parallel_jobs(&jobs, |&(start, end, ref clip_path)| {
-        export_single_segment_with_mode(
-            video_path,
-            start,
-            end,
-            clip_path,
-            mode,
-            &cached_keyframes,
-            meta,
-        )
-    })?;
+    if jobs.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    run_parallel_jobs_controlled(
+        &jobs,
+        cancel_flag,
+        |&(start, end, ref clip_path)| {
+            export_single_segment_with_mode(
+                video_path,
+                start,
+                end,
+                clip_path,
+                mode,
+                &cached_keyframes,
+                meta,
+                cancel_flag,
+            )
+        },
+        &on_progress,
+    )?;
 
     Ok(jobs.into_iter().map(|(_, _, path)| path).collect())
 }
 
-pub fn extract_audio_stream(
+pub fn batch_export_segments_with_mode(
+    video_path: &Path,
+    segments: &[(f64, f64)],
+    output_dir: &Path,
+    prefix: &str,
+    container_ext: &str,
+    mode: CutMode,
+) -> Result<Vec<PathBuf>> {
+    batch_export_segments_with_progress(
+        video_path,
+        segments,
+        output_dir,
+        prefix,
+        container_ext,
+        mode,
+        None,
+        |_, _| {},
+    )
+}
+
+pub fn build_audio_concat_filter_script(
+    segments: &[(f64, f64)],
+    track_index: usize,
+) -> Option<String> {
+    let valid: Vec<(f64, f64)> = segments
+        .iter()
+        .copied()
+        .filter(|&(s, e)| s.is_finite() && e.is_finite() && s >= 0.0 && e > s)
+        .collect();
+    if valid.is_empty() {
+        return None;
+    }
+
+    let mut parts = Vec::with_capacity(valid.len() + 1);
+    let mut labels = String::new();
+    for (idx, (s, e)) in valid.iter().enumerate() {
+        parts.push(format!(
+            "[0:a:{track_index}]atrim=start={s:.3}:end={e:.3},asetpts=PTS-STARTPTS[a{idx}]"
+        ));
+        labels.push_str(&format!("[a{idx}]"));
+    }
+    parts.push(format!("{labels}concat=n={}:v=0:a=1[aout]", valid.len()));
+    Some(parts.join(";"))
+}
+
+pub fn extract_audio_stream_cancellable(
     video_path: &Path,
     start: Option<f64>,
     end: Option<f64>,
     output_path: &Path,
     track_index: Option<usize>,
+    cancel_flag: Option<&AtomicBool>,
 ) -> Result<()> {
     if !video_path.exists() {
         return Err(SnipFlowError::FileNotFound(video_path.to_path_buf()));
     }
 
     ensure_distinct_paths(video_path, output_path)?;
+
+    if is_cancelled(cancel_flag) {
+        return Err(SnipFlowError::Cancelled);
+    }
 
     if let Some(parent) = output_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -888,7 +1153,7 @@ pub fn extract_audio_stream(
     let ffmpeg_path = find_binary("ffmpeg")?;
     let mut cmd = Command::new(ffmpeg_path);
 
-    cmd.arg("-y");
+    cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
 
     if let Some(s) = start {
         cmd.args(["-ss", &format!("{:.3}", s.max(0.0))]);
@@ -904,54 +1169,171 @@ pub fn extract_audio_stream(
     }
 
     let map_arg = format!("0:a:{}", track_index.unwrap_or(0));
-    cmd.args([
-        "-map",
-        &map_arg,
-        "-vn",
-    ]);
+    cmd.args(["-map", &map_arg, "-vn"]);
 
-    let ext = output_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("m4a")
-        .to_ascii_lowercase();
-
-    match ext.as_str() {
-        "mp3" => {
-            cmd.args(["-c:a", "libmp3lame", "-q:a", "2"]);
-        }
-        "wav" => {
-            cmd.args(["-c:a", "pcm_s16le"]);
-        }
-        "m4a" => {
-            let source_codec = probe_media_summary(video_path)
-                .ok()
-                .and_then(|(_, tracks)| {
-                    let target_idx = track_index.unwrap_or(0);
-                    tracks
-                        .iter()
-                        .find(|t| t.track_index == target_idx)
-                        .or_else(|| tracks.first())
-                        .map(|t| t.codec.clone())
-                });
-            if is_m4a_audio_copy_compatible(source_codec.as_deref()) {
-                cmd.args(["-c:a", "copy"]);
-            } else {
-                cmd.args(["-c:a", "aac", "-b:a", "192k"]);
-            }
-        }
-        _ => {
-            cmd.args(["-c:a", "copy"]);
-        }
-    }
+    let ext = output_ext_lower(output_path);
+    let source_codec = if ext == "m4a" || ext == "aac" {
+        probe_media_summary(video_path).ok().and_then(|(_, tracks)| {
+            let target_idx = track_index.unwrap_or(0);
+            tracks
+                .iter()
+                .find(|t| t.track_index == target_idx)
+                .or_else(|| tracks.first())
+                .map(|t| t.codec.clone())
+        })
+    } else {
+        None
+    };
+    push_audio_encoder_args(&mut cmd, &ext, source_codec.as_deref(), true);
 
     cmd.arg(output_path);
 
-    run_command(&mut cmd, "ffmpeg extract audio")?;
+    let res = run_command_cancellable(&mut cmd, "ffmpeg extract audio", cancel_flag);
+    if matches!(res, Err(SnipFlowError::Cancelled)) {
+        let _ = std::fs::remove_file(output_path);
+    }
+    res?;
 
     if !output_path.is_file() {
         return Err(SnipFlowError::FileNotFound(output_path.to_path_buf()));
     }
 
     Ok(())
+}
+
+pub fn extract_merged_audio_segments(
+    video_path: &Path,
+    segments: &[(f64, f64)],
+    output_path: &Path,
+    track_index: Option<usize>,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<()> {
+    if !video_path.exists() {
+        return Err(SnipFlowError::FileNotFound(video_path.to_path_buf()));
+    }
+    ensure_distinct_paths(video_path, output_path)?;
+
+    if is_cancelled(cancel_flag) {
+        return Err(SnipFlowError::Cancelled);
+    }
+
+    let valid: Vec<(f64, f64)> = segments
+        .iter()
+        .copied()
+        .filter(|&(s, e)| s.is_finite() && e.is_finite() && s >= 0.0 && e > s)
+        .collect();
+    if valid.is_empty() {
+        return Err(SnipFlowError::InvalidTimeRange { start: 0.0, end: 0.0 });
+    }
+    if valid.len() == 1 {
+        let (s, e) = valid[0];
+        return extract_audio_stream_cancellable(
+            video_path,
+            Some(s),
+            Some(e),
+            output_path,
+            track_index,
+            cancel_flag,
+        );
+    }
+
+    let Some(script) = build_audio_concat_filter_script(&valid, track_index.unwrap_or(0)) else {
+        return Err(SnipFlowError::InvalidTimeRange { start: 0.0, end: 0.0 });
+    };
+
+    let abs_src = resolve_abs_path(video_path);
+    let abs_out = resolve_abs_path(output_path);
+    if let Some(parent) = abs_out.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+
+    let ext = output_ext_lower(&abs_out);
+    let ffmpeg_path = find_binary("ffmpeg")?;
+
+    if script.len() <= 12_000 {
+        let mut cmd = Command::new(&ffmpeg_path);
+        cmd.args(["-hide_banner", "-loglevel", "error", "-y"])
+            .arg("-i")
+            .arg(&abs_src);
+        cmd.args(["-filter_complex", &script, "-map", "[aout]", "-vn"]);
+        push_audio_encoder_args(&mut cmd, &ext, None, false);
+        cmd.arg(&abs_out);
+
+        let res = run_command_cancellable(&mut cmd, "ffmpeg merge audio segments", cancel_flag);
+        if matches!(res, Err(SnipFlowError::Cancelled)) {
+            let _ = std::fs::remove_file(&abs_out);
+        }
+        res?;
+    } else {
+        let tmp_guard = TempDirGuard::create("snipflow_audio_merge")?;
+        let tmp_dir = tmp_guard.path();
+
+        let mut jobs: Vec<(f64, f64, PathBuf)> = Vec::with_capacity(valid.len());
+        let mut concat_entries: Vec<String> = Vec::with_capacity(valid.len());
+        for (idx, &(s, e)) in valid.iter().enumerate() {
+            let chunk_name = format!("chunk_{idx:03}.wav");
+            let chunk_path = tmp_dir.join(&chunk_name);
+            jobs.push((s, e, chunk_path));
+            concat_entries.push(format!("file '{chunk_name}'"));
+        }
+
+        let job_res = run_parallel_jobs_controlled(
+            &jobs,
+            cancel_flag,
+            |&(s, e, ref chunk_path)| {
+                extract_audio_stream_cancellable(
+                    &abs_src,
+                    Some(s),
+                    Some(e),
+                    chunk_path,
+                    track_index,
+                    cancel_flag,
+                )
+            },
+            |_, _| {},
+        );
+        if let Err(err) = job_res {
+            drop(tmp_guard);
+            if matches!(err, SnipFlowError::Cancelled) {
+                let _ = std::fs::remove_file(&abs_out);
+            }
+            return Err(err);
+        }
+
+        let concat_list_path = tmp_dir.join("concat_list.txt");
+        std::fs::write(&concat_list_path, concat_entries.join("\n"))?;
+
+        let mut cmd = Command::new(&ffmpeg_path);
+        cmd.current_dir(tmp_dir);
+        cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0", "-i"]);
+        cmd.arg(&concat_list_path);
+        cmd.arg("-vn");
+        push_audio_encoder_args(&mut cmd, &ext, None, false);
+        cmd.arg(&abs_out);
+
+        let res = run_command_cancellable(&mut cmd, "ffmpeg merge audio concat", cancel_flag);
+        drop(tmp_guard);
+        if matches!(res, Err(SnipFlowError::Cancelled)) {
+            let _ = std::fs::remove_file(&abs_out);
+        }
+        res?;
+    }
+
+    if !abs_out.is_file() {
+        return Err(SnipFlowError::FileNotFound(abs_out));
+    }
+
+    Ok(())
+}
+
+pub fn extract_audio_stream(
+    video_path: &Path,
+    start: Option<f64>,
+    end: Option<f64>,
+    output_path: &Path,
+    track_index: Option<usize>,
+) -> Result<()> {
+    extract_audio_stream_cancellable(video_path, start, end, output_path, track_index, None)
 }

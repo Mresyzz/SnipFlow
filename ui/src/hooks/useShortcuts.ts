@@ -12,6 +12,7 @@ interface ShortcutActions {
   seekPrevKeyframe?: () => void;
   seekNextKeyframe?: () => void;
   sliceAtPlayhead?: () => void;
+  mergeWithNext?: () => void;
   toggleSkipSilencePreview?: () => void;
   toggleLoopSelection?: () => void;
   toggleMute?: () => void;
@@ -19,6 +20,7 @@ interface ShortcutActions {
   rewindShuttle?: () => void;
   zoomIn?: () => void;
   zoomOut?: () => void;
+  resetZoom?: () => void;
   undo?: () => void;
   redo?: () => void;
   openFile?: () => void;
@@ -42,6 +44,7 @@ export function useShortcuts({
   seekPrevKeyframe,
   seekNextKeyframe,
   sliceAtPlayhead,
+  mergeWithNext,
   toggleSkipSilencePreview,
   toggleLoopSelection,
   toggleMute,
@@ -49,6 +52,7 @@ export function useShortcuts({
   rewindShuttle,
   zoomIn,
   zoomOut,
+  resetZoom,
   undo,
   redo,
   openFile,
@@ -169,6 +173,12 @@ export function useShortcuts({
             sliceAtPlayhead();
           }
           break;
+        case "KeyG":
+          if (mergeWithNext) {
+            e.preventDefault();
+            mergeWithNext();
+          }
+          break;
         case "KeyS":
           if (toggleSkipSilencePreview) {
             e.preventDefault();
@@ -259,6 +269,13 @@ export function useShortcuts({
             zoomOut();
           }
           break;
+        case "Digit0":
+        case "Numpad0":
+          if (resetZoom) {
+            e.preventDefault();
+            resetZoom();
+          }
+          break;
       }
     };
 
@@ -276,6 +293,7 @@ export function useShortcuts({
     seekPrevKeyframe,
     seekNextKeyframe,
     sliceAtPlayhead,
+    mergeWithNext,
     toggleSkipSilencePreview,
     toggleLoopSelection,
     toggleMute,
@@ -283,6 +301,7 @@ export function useShortcuts({
     rewindShuttle,
     zoomIn,
     zoomOut,
+    resetZoom,
     undo,
     redo,
     openFile,

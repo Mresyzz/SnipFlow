@@ -1,5 +1,6 @@
-import React, { useRef, useEffect, useState, useCallback } from "react";
+import React, { useRef, useEffect, useState, useCallback, useMemo } from "react";
 import { snapToKeyframe } from "../hooks/useMagneticSnap";
+import { computeRemovedGaps } from "../utils/timeline";
 import { useI18n } from "../i18n";
 
 interface TimelineCanvasProps {
@@ -7,6 +8,8 @@ interface TimelineCanvasProps {
   currentTime: number;
   inPoint: number | null;
   outPoint: number | null;
+  minTrimBound?: number;
+  maxTrimBound?: number;
   keyframes: number[];
   silenceIntervals: [number, number][];
   activeSegments?: [number, number][];
@@ -21,6 +24,7 @@ interface TimelineCanvasProps {
   onChangeOutPoint?: (time: number) => void;
   onSelectSegment?: (index: number, start: number, end: number) => void;
   onRemoveSegment?: (index: number) => void;
+  onRestoreGap?: (start: number, end: number) => void;
   onTrimDragStart?: () => void;
   onWheelZoom?: (direction: "in" | "out") => void;
   onDoubleClickTime?: (time: number) => void;
@@ -114,6 +118,8 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
   currentTime,
   inPoint,
   outPoint,
+  minTrimBound,
+  maxTrimBound,
   keyframes,
   silenceIntervals,
   activeSegments = [],
@@ -128,6 +134,7 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
   onChangeOutPoint,
   onSelectSegment,
   onRemoveSegment,
+  onRestoreGap,
   onTrimDragStart,
   onWheelZoom,
   onDoubleClickTime,
@@ -147,6 +154,7 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
   const [hoverViewportX, setHoverViewportX] = useState<number | null>(null);
   const [hoverClipIndex, setHoverClipIndex] = useState<number | null>(null);
   const [hoverClipDeleteIndex, setHoverClipDeleteIndex] = useState<number | null>(null);
+  const [hoverGapIndex, setHoverGapIndex] = useState<number | null>(null);
   const [containerBaseWidth, setContainerBaseWidth] = useState<number>(1000);
   const [scrollLeft, setScrollLeft] = useState<number>(0);
 
@@ -182,6 +190,10 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
   const viewportWidth = Math.max(1, containerBaseWidth);
   const totalWidth = Math.max(viewportWidth, Math.round(viewportWidth * zoomLevel));
   const safeDuration = duration > 0 ? duration : 1;
+  const removedGaps = useMemo(
+    () => (duration > 0 ? computeRemovedGaps(activeSegments, duration, 0.15) : []),
+    [activeSegments, duration]
+  );
 
   const handleScroll = useCallback(() => {
     if (scrollRafRef.current !== null) return;
@@ -303,7 +315,7 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
   const hitTestClipTrack = useCallback(
     (contentX: number, offsetY: number) => {
       if (offsetY < CLIP_TOP || offsetY > CANVAS_HEIGHT) {
-        return { clipIndex: null as number | null, isDelete: false };
+        return { clipIndex: null as number | null, isDelete: false, gapIndex: null as number | null };
       }
 
       for (let idx = 0; idx < activeSegments.length; idx++) {
@@ -320,13 +332,25 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
             canShowDelete &&
             Math.abs(contentX - deleteCenterX) <= 8 &&
             Math.abs(offsetY - deleteCenterY) <= 8;
-          return { clipIndex: idx, isDelete };
+          return { clipIndex: idx, isDelete, gapIndex: null as number | null };
         }
       }
 
-      return { clipIndex: null as number | null, isDelete: false };
+      if (onRestoreGap) {
+        for (let idx = 0; idx < removedGaps.length; idx++) {
+          const [gs, ge] = removedGaps[idx];
+          const x0 = (gs / safeDuration) * totalWidth;
+          const x1 = (ge / safeDuration) * totalWidth;
+          const gapW = x1 - x0 - 2;
+          if (gapW >= 14 && contentX >= x0 + 1 && contentX <= x1 - 1) {
+            return { clipIndex: null as number | null, isDelete: false, gapIndex: idx };
+          }
+        }
+      }
+
+      return { clipIndex: null as number | null, isDelete: false, gapIndex: null as number | null };
     },
-    [activeSegments, safeDuration, totalWidth, hoverClipIndex, selectedClipIndex]
+    [activeSegments, removedGaps, safeDuration, totalWidth, hoverClipIndex, selectedClipIndex, onRestoreGap]
   );
 
   // Render visible viewport slice only so 16x zoom on HiDPI never hits Canvas pixel caps
@@ -691,6 +715,36 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
       }
     }
 
+    if (hoverGapIndex !== null && hoverGapIndex >= 0 && hoverGapIndex < removedGaps.length) {
+      const [gs, ge] = removedGaps[hoverGapIndex];
+      const gx0 = timeToX(gs) + 1;
+      const gx1 = timeToX(ge) - 1;
+      const gw = gx1 - gx0;
+      if (gw >= 14 && gx1 >= 0 && gx0 <= width) {
+        ctx.save();
+        drawRoundedRect(ctx, gx0 + 0.5, clipY + 0.5, Math.max(4, gw - 1), clipH - 1, 4);
+        ctx.fillStyle = "rgba(16, 185, 129, 0.14)";
+        ctx.fill();
+        ctx.setLineDash([3, 3]);
+        ctx.strokeStyle = "rgba(52, 211, 153, 0.72)";
+        ctx.lineWidth = 1;
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        const cx = gx0 + gw / 2;
+        const cy = clipY + clipH / 2;
+        ctx.strokeStyle = "#6ee7b7";
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(cx - 3.5, cy);
+        ctx.lineTo(cx + 3.5, cy);
+        ctx.moveTo(cx, cy - 3.5);
+        ctx.lineTo(cx, cy + 3.5);
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+
     if (hoverTime !== null) {
       const hx = Math.round(timeToX(hoverTime)) + 0.5;
       if (hx >= -2 && hx <= width + 2) {
@@ -740,6 +794,7 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
     keyframes,
     silenceIntervals,
     activeSegments,
+    removedGaps,
     selectedClipIndex,
     peakHighlights,
     waveformPeaks,
@@ -748,6 +803,7 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
     hoverTime,
     hoverClipIndex,
     hoverClipDeleteIndex,
+    hoverGapIndex,
     dragTarget,
     zoomLevel,
     viewportWidth,
@@ -768,14 +824,22 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
   };
 
   const applyDragAction = (mode: DragTarget, targetTime: number) => {
+    const lowBound = minTrimBound ?? 0;
+    const highBound = maxTrimBound ?? duration;
     if (mode === "in" && onChangeInPoint) {
-      const maxIn = outPoint !== null ? Math.max(0, outPoint - 0.1) : duration;
-      const clamped = Math.min(targetTime, maxIn);
+      const maxIn =
+        outPoint !== null
+          ? Math.max(lowBound, Math.min(highBound, outPoint - 0.1))
+          : highBound;
+      const clamped = Math.max(lowBound, Math.min(targetTime, maxIn));
       onChangeInPoint(clamped);
       onSeek(clamped);
     } else if (mode === "out" && onChangeOutPoint) {
-      const minOut = inPoint !== null ? Math.min(duration, inPoint + 0.1) : 0;
-      const clamped = Math.max(targetTime, minOut);
+      const minOut =
+        inPoint !== null
+          ? Math.min(highBound, Math.max(lowBound, inPoint + 0.1))
+          : lowBound;
+      const clamped = Math.min(highBound, Math.max(targetTime, minOut));
       onChangeOutPoint(clamped);
       onSeek(clamped);
     } else {
@@ -800,6 +864,11 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
           onSelectSegment(hitClip.clipIndex, s, end);
           return;
         }
+      }
+      if (hitClip.gapIndex !== null && onRestoreGap) {
+        const [gs, ge] = removedGaps[hitClip.gapIndex];
+        onRestoreGap(gs, ge);
+        return;
       }
     }
 
@@ -834,10 +903,12 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
       const hitClip = hitTestClipTrack(contentX, offsetY);
       setHoverClipIndex(hitClip.clipIndex);
       setHoverClipDeleteIndex(hitClip.isDelete ? hitClip.clipIndex : null);
+      setHoverGapIndex(hitClip.gapIndex);
       setHoverTarget(null);
     } else {
       setHoverClipIndex(null);
       setHoverClipDeleteIndex(null);
+      setHoverGapIndex(null);
       if (offsetY >= KF_TOP) {
         const hit = detectTrimTarget(contentX);
         setHoverTarget(hit === "in" || hit === "out" ? hit : null);
@@ -880,7 +951,7 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
   const cursorClass =
     hoverTarget !== null || dragTarget === "in" || dragTarget === "out"
       ? "cursor-ew-resize"
-      : hoverClipIndex !== null
+      : hoverClipIndex !== null || hoverGapIndex !== null
       ? "cursor-pointer"
       : "cursor-crosshair";
 
@@ -906,7 +977,11 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
           style={{ left: `${clampedTooltipX}px` }}
           className="pointer-events-none absolute top-[2px] z-20 -translate-x-1/2 px-1.5 py-0.5 rounded bg-[#1e2026]/95 border border-white/[0.14] shadow-md font-mono text-[10px] leading-tight text-[#eceef2] tabular-nums whitespace-nowrap"
         >
-          {hoverClipIndex !== null ? `#${hoverClipIndex + 1} · ` : ""}
+          {hoverClipIndex !== null
+            ? `#${hoverClipIndex + 1} · `
+            : hoverGapIndex !== null
+            ? `+ ${translate("timeline.restoreGap")} · `
+            : ""}
           {formatHoverTime(hoverTime)}
         </div>
       )}
@@ -932,6 +1007,7 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
               setHoverTarget(null);
               setHoverClipIndex(null);
               setHoverClipDeleteIndex(null);
+              setHoverGapIndex(null);
             }}
             style={{ position: "sticky", left: 0 }}
             className={`block ${cursorClass}`}

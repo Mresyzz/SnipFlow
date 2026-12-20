@@ -21,100 +21,253 @@ fn attach_parent_console() {
     }
 }
 
-fn is_supported_video_file(path: &Path) -> bool {
+fn is_supported_media_file(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .map(|ext| {
             matches!(
                 ext.to_ascii_lowercase().as_str(),
-                "mp4" | "mkv" | "mov" | "webm" | "avi" | "flv" | "ts" | "m4v"
+                "mp4"
+                    | "mkv"
+                    | "mov"
+                    | "webm"
+                    | "avi"
+                    | "flv"
+                    | "ts"
+                    | "m4v"
+                    | "mp3"
+                    | "wav"
+                    | "m4a"
+                    | "flac"
+                    | "ogg"
+                    | "aac"
             )
         })
         .unwrap_or(false)
 }
 
+fn parse_cut_mode_arg(raw: &str) -> CutMode {
+    match raw {
+        "copy" | "stream_copy" => CutMode::StreamCopy,
+        "exact" | "exact_frame" => CutMode::ExactFrame,
+        _ => CutMode::SmartCopy,
+    }
+}
+
+fn export_cli_nle(video_path: &Path, active: &[(f64, f64)], duration: f64, out_dir: &Path) {
+    let stem = video_path.file_stem().unwrap_or_default().to_string_lossy();
+    let edl_file = out_dir.join(format!("{stem}_timeline.edl"));
+    let xml_file = out_dir.join(format!("{stem}_timeline.fcpxml"));
+    let meta = probe_media_summary(video_path).ok().map(|(v, _)| v);
+    let target_fps = meta
+        .as_ref()
+        .and_then(|v| v.fps)
+        .filter(|f| f.is_finite() && *f > 0.0)
+        .unwrap_or(30.0);
+    let edl_fps = target_fps.round().clamp(1.0, 240.0) as u32;
+    let width = meta.as_ref().and_then(|v| v.width).unwrap_or(1920);
+    let height = meta.as_ref().and_then(|v| v.height).unwrap_or(1080);
+
+    let _ = export_cmx3600_edl(video_path, active, edl_fps, &edl_file);
+    let _ = export_fcpxml_with_meta(
+        video_path,
+        active,
+        duration,
+        width,
+        height,
+        target_fps,
+        &xml_file,
+    );
+}
+
 fn print_cli_help() {
-    println!("SnipFlow v{} - Video clipper and silence remover", env!("CARGO_PKG_VERSION"));
+    println!("SnipFlow v{} - Media clipper and silence remover", env!("CARGO_PKG_VERSION"));
     println!();
     println!("USAGE:");
-    println!("  snipflow                                      Launch desktop GUI");
-    println!("  snipflow --cli <input> [output]               Trim silences from a single file");
-    println!("  snipflow --batch <dir_or_files...> [options]  Batch trim silences");
-    println!("  snipflow --snapshot <input> <sec> [output]    Extract frame snapshot");
-    println!("  snipflow --audio <input> [output.m4a/mp3]     Extract audio stream");
+    println!("  snipflow                                         Launch desktop GUI");
+    println!("  snipflow --cli <input> [output] [options]        Trim silences from a single file");
+    println!("  snipflow --batch <dir_or_files...> [options]     Batch trim silences");
+    println!("  snipflow --snapshot <input> <sec> [output]       Extract frame snapshot");
+    println!("  snipflow --audio <input> [output.m4a/mp3]        Extract audio stream");
     println!();
-    println!("BATCH OPTIONS:");
-    println!("  --out-dir <dir>       Output directory for exported videos");
+    println!("OPTIONS (--cli / --batch):");
+    println!("  --out-dir <dir>       Output directory for --batch exports");
     println!("  --db <float>          Silence threshold in dB (default: auto via volumedetect)");
     println!("  --min-silence <sec>   Minimum silence duration in seconds (default: 0.5)");
+    println!("  --padding <sec>       Speech margin kept around cuts in seconds (default: 0.06)");
     println!("  --mode <mode>         Cut mode: copy | smart | exact (default: smart)");
     println!("  --nle                 Also export .edl and .fcpxml timelines");
 }
 
-fn run_cli_mode(video_path: PathBuf, output_path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
+fn run_cli_mode(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let mut positional: Vec<PathBuf> = Vec::new();
+    let mut custom_db: Option<f64> = None;
+    let mut min_silence: f64 = 0.5;
+    let mut padding_sec: f64 = 0.06;
+    let mut mode = CutMode::SmartCopy;
+    let mut export_nle = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--db" if i + 1 < args.len() => {
+                custom_db = args[i + 1].parse::<f64>().ok();
+                i += 2;
+            }
+            "--min-silence" if i + 1 < args.len() => {
+                if let Ok(v) = args[i + 1].parse::<f64>() {
+                    if v.is_finite() {
+                        min_silence = v.max(0.1);
+                    }
+                }
+                i += 2;
+            }
+            "--padding" if i + 1 < args.len() => {
+                if let Ok(v) = args[i + 1].parse::<f64>() {
+                    if v.is_finite() {
+                        padding_sec = v.clamp(0.0, 0.5);
+                    }
+                }
+                i += 2;
+            }
+            "--mode" if i + 1 < args.len() => {
+                mode = parse_cut_mode_arg(&args[i + 1]);
+                i += 2;
+            }
+            "--nle" => {
+                export_nle = true;
+                i += 1;
+            }
+            arg if !arg.starts_with("--") => {
+                positional.push(PathBuf::from(arg));
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+
+    let video_path = positional
+        .first()
+        .cloned()
+        .ok_or("Missing input file path for --cli")?;
+    let output_path = positional.get(1).cloned().unwrap_or_else(|| {
+        let ext = video_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("mp4");
+        if snipflow::is_audio_only_ext(ext) {
+            PathBuf::from(format!("output_cut.{ext}"))
+        } else {
+            PathBuf::from("output_cut.mp4")
+        }
+    });
+
     println!("Input: {}", video_path.display());
 
-    let duration = get_duration(&video_path)?;
+    let (validation, _) = probe_media_summary(&video_path)?;
+    if !validation.is_valid {
+        return Err(validation
+            .error_message
+            .unwrap_or_else(|| "Invalid media container".to_string())
+            .into());
+    }
+
+    let duration = if validation.duration > 0.0 {
+        validation.duration
+    } else {
+        get_duration(&video_path)?
+    };
     println!("Duration: {:.3}s ({:.2} min)", duration, duration / 60.0);
 
     let t0 = Instant::now();
-    let keyframes = get_keyframes(&video_path)?;
+    let keyframes = if validation.has_video {
+        get_keyframes(&video_path).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     println!(
         "Keyframes: {} ({:.2}ms)",
         keyframes.len(),
         t0.elapsed().as_secs_f64() * 1000.0
     );
 
-    let profile = probe_audio_volume(&video_path, None)?;
-    println!(
-        "Audio profile: mean {:.1}dB, max {:.1}dB -> threshold {:.1}dB",
-        profile.mean_volume_db, profile.max_volume_db, profile.recommended_silence_db
-    );
+    let threshold_db = match custom_db {
+        Some(db) => {
+            println!("Audio threshold (manual): {:.1}dB", db);
+            db
+        }
+        None => {
+            let profile = probe_audio_volume(&video_path, None)?;
+            println!(
+                "Audio profile: mean {:.1}dB, max {:.1}dB -> threshold {:.1}dB",
+                profile.mean_volume_db, profile.max_volume_db, profile.recommended_silence_db
+            );
+            profile.recommended_silence_db
+        }
+    };
 
     let t1 = Instant::now();
-    let silence_intervals = detect_silence(&video_path, profile.recommended_silence_db, 0.5)?;
+    let silence_intervals = detect_silence(&video_path, threshold_db, min_silence)?;
     println!(
         "Silences: {} ({:.2}ms)",
         silence_intervals.len(),
         t1.elapsed().as_secs_f64() * 1000.0
     );
 
-    let active_segments =
-        invert_silence_with_padding_and_filter(&silence_intervals, duration, 0.06, 0.2);
+    let active_segments = if silence_intervals.is_empty() {
+        vec![(0.0, duration)]
+    } else {
+        invert_silence_with_padding_and_filter(&silence_intervals, duration, padding_sec, 0.2)
+    };
     let t2 = Instant::now();
+
+    if export_nle && !active_segments.is_empty() {
+        let out_dir = output_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        export_cli_nle(&video_path, &active_segments, duration, out_dir);
+    }
 
     if active_segments.len() > 1 {
         println!(
-            "Merging {} segments -> {}",
+            "Merging {} segments ({:?}) -> {}",
             active_segments.len(),
+            mode,
             output_path.display()
         );
         log::info!(
             target: "cli",
-            "CLI merging {} segments -> {}",
+            "CLI merging {} segments ({:?}) -> {}",
             active_segments.len(),
+            mode,
             output_path.display()
         );
-        seamless_merge_with_mode(&video_path, &active_segments, &output_path, CutMode::SmartCopy)?;
+        seamless_merge_with_mode(&video_path, &active_segments, &output_path, mode)?;
     } else {
         let (cut_start, cut_end) = active_segments
             .first()
             .copied()
             .unwrap_or((0.0, duration));
         println!(
-            "Exporting [{:.3}s -> {:.3}s] -> {}",
+            "Exporting [{:.3}s -> {:.3}s] ({:?}) -> {}",
             cut_start,
             cut_end,
+            mode,
             output_path.display()
         );
         log::info!(
             target: "cli",
-            "CLI exporting [{:.3}s -> {:.3}s] -> {}",
+            "CLI exporting [{:.3}s -> {:.3}s] ({:?}) -> {}",
             cut_start,
             cut_end,
+            mode,
             output_path.display()
         );
-        lossless_cut_with_mode(&video_path, cut_start, cut_end, &output_path, CutMode::SmartCopy)?;
+        lossless_cut_with_mode(&video_path, cut_start, cut_end, &output_path, mode)?;
     }
 
     let total_ms = t2.elapsed().as_secs_f64() * 1000.0;
@@ -129,6 +282,7 @@ fn run_batch_mode(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut out_dir: Option<PathBuf> = None;
     let mut custom_db: Option<f64> = None;
     let mut min_silence: f64 = 0.5;
+    let mut padding_sec: f64 = 0.06;
     let mut mode = CutMode::SmartCopy;
     let mut export_nle = false;
 
@@ -145,16 +299,22 @@ fn run_batch_mode(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             }
             "--min-silence" if i + 1 < args.len() => {
                 if let Ok(v) = args[i + 1].parse::<f64>() {
-                    min_silence = v.max(0.1);
+                    if v.is_finite() {
+                        min_silence = v.max(0.1);
+                    }
+                }
+                i += 2;
+            }
+            "--padding" if i + 1 < args.len() => {
+                if let Ok(v) = args[i + 1].parse::<f64>() {
+                    if v.is_finite() {
+                        padding_sec = v.clamp(0.0, 0.5);
+                    }
                 }
                 i += 2;
             }
             "--mode" if i + 1 < args.len() => {
-                mode = match args[i + 1].as_str() {
-                    "copy" | "stream_copy" => CutMode::StreamCopy,
-                    "exact" | "exact_frame" => CutMode::ExactFrame,
-                    _ => CutMode::SmartCopy,
-                };
+                mode = parse_cut_mode_arg(&args[i + 1]);
                 i += 2;
             }
             "--nle" => {
@@ -167,7 +327,7 @@ fn run_batch_mode(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     if let Ok(entries) = std::fs::read_dir(&p) {
                         for entry in entries.flatten() {
                             let ep = entry.path();
-                            if ep.is_file() && is_supported_video_file(&ep) {
+                            if ep.is_file() && is_supported_media_file(&ep) {
                                 input_targets.push(ep);
                             }
                         }
@@ -219,7 +379,7 @@ fn run_batch_mode(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         let active = if silences.is_empty() {
             vec![(0.0, duration)]
         } else {
-            invert_silence_with_padding_and_filter(&silences, duration, 0.06, 0.2)
+            invert_silence_with_padding_and_filter(&silences, duration, padding_sec, 0.2)
         };
 
         let stem = video_path.file_stem().unwrap_or_default().to_string_lossy();
@@ -242,28 +402,7 @@ fn run_batch_mode(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         }
 
         if export_nle {
-            let edl_file = target_dir.join(format!("{stem}_timeline.edl"));
-            let xml_file = target_dir.join(format!("{stem}_timeline.fcpxml"));
-            let meta = probe_media_summary(video_path).ok().map(|(v, _)| v);
-            let target_fps = meta
-                .as_ref()
-                .and_then(|v| v.fps)
-                .filter(|f| f.is_finite() && *f > 0.0)
-                .unwrap_or(30.0);
-            let edl_fps = target_fps.round().clamp(1.0, 240.0) as u32;
-            let width = meta.as_ref().and_then(|v| v.width).unwrap_or(1920);
-            let height = meta.as_ref().and_then(|v| v.height).unwrap_or(1080);
-
-            let _ = export_cmx3600_edl(video_path, &active, edl_fps, &edl_file);
-            let _ = export_fcpxml_with_meta(
-                video_path,
-                &active,
-                duration,
-                width,
-                height,
-                target_fps,
-                &xml_file,
-            );
+            export_cli_nle(video_path, &active, duration, &target_dir);
         }
 
         let res = seamless_merge_with_mode(video_path, &active, &out_file, mode);
@@ -391,26 +530,15 @@ fn main() {
                     print_cli_help();
                     std::process::exit(1);
                 }
-                let input_arg = &args[2];
-                let output_arg = if args.len() > 3 {
-                    &args[3]
-                } else {
-                    "output_cut.mp4"
-                };
-                if let Err(e) = run_cli_mode(PathBuf::from(input_arg), PathBuf::from(output_arg)) {
+                if let Err(e) = run_cli_mode(&args[2..]) {
                     log::error!(target: "cli", "CLI execution failed: {e}");
                     eprintln!("[!] Execution failed: {e}");
                     std::process::exit(1);
                 }
                 return;
             }
-            first if is_supported_video_file(Path::new(first)) => {
-                let output_arg = if args.len() > 2 {
-                    &args[2]
-                } else {
-                    "output_cut.mp4"
-                };
-                if let Err(e) = run_cli_mode(PathBuf::from(first), PathBuf::from(output_arg)) {
+            first if is_supported_media_file(Path::new(first)) => {
+                if let Err(e) = run_cli_mode(&args[1..]) {
                     log::error!(target: "cli", "Direct file execution failed: {e}");
                     eprintln!("[!] Execution failed: {e}");
                     std::process::exit(1);
@@ -425,6 +553,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             commands::media::check_environment_cmd,
             commands::media::select_video_file_cmd,
+            commands::media::select_video_files_cmd,
             commands::media::select_output_directory_cmd,
             commands::media::reveal_in_folder_cmd,
             commands::media::inspect_media_cmd,
@@ -435,6 +564,8 @@ fn main() {
             commands::cut::lossless_cut_cmd,
             commands::cut::batch_export_segments_cmd,
             commands::cut::export_seamless_merge_cmd,
+            commands::cut::batch_queue_files_cmd,
+            commands::cut::cancel_export_cmd,
             commands::cut::export_nle_timeline_cmd,
             commands::cut::export_frame_snapshot_cmd,
             commands::cut::export_audio_only_cmd,

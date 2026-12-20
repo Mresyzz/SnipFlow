@@ -27,13 +27,13 @@
   - **Smart Cut (`smart_copy`)**: Re-encodes only the leading partial GOP up to the next keyframe, then stream-copies the rest.
   - **Lossless (`stream_copy`)**: Direct `-c copy` cut with keyframe snapping.
   - **Exact (`exact_frame`)**: Fast `libx264` (`-crf 18`) or `libvpx-vp9` (WebM) re-encode for frame-exact cuts or quirky VFR files.
-- **Silence Removal**:
-  - Runs `silencedetect` and `volumedetect` through an `85Hz–7800Hz` voice bandpass without touching the exported audio.
-  - Keeps 60ms breath padding around speech and filters out sub-0.2s noise spikes.
-  - Supports **Auto** threshold calibration, live **Skip Silence** preview, **Loop** selection preview, and audio track switching.
+- **Silence Removal & Editing**:
+  - Runs `silencedetect` and `volumedetect` through an `85Hz–7800Hz` voice bandpass without touching the exported audio. Supports both video files and standalone audio formats (`mp3`, `wav`, `m4a`, `flac`, `ogg`, `aac`).
+  - Configurable speech padding (`±30ms` to `±200ms`), auto threshold calibration, rough-cut preview (`S` skips both silent and deleted gaps), selection loop (`R`), adjacent clip merge (`G`), click-gap restore on the timeline, recent file list, and per-file draft auto-save.
+  - Supports multi-file batch silence removal directly from the desktop queue (drop multiple files at once) with real-time per-item status and immediate export cancellation.
 - **Highlight Detection & NLE Export**:
   - Combines EBU R128 loudness peaks (`120Hz–6000Hz`) and keyframe scene cuts (`-skip_frame nokey`) to jump or generate highlight clips.
-  - Exports **CMX 3600 `.edl`** and **FCPXML v1.9 `.fcpxml`** timelines, merges or batch-exports segments in parallel, extracts audio (`.m4a`/`.mp3`/`.wav`), and saves frame snapshots (`.jpg`).
+  - Exports **CMX 3600 `.edl`** and **FCPXML v1.9 `.fcpxml`** timelines, merges or batch-exports segments in parallel, exports gap-free clean audio (`.m4a`/`.mp3`/`.wav`) across kept clips, and saves frame snapshots (`.jpg`).
 
 ## Install
 
@@ -63,8 +63,8 @@ cargo install snipflow
 
 ```bash
 snipflow                                                          # Launch GUI
-snipflow --cli input.mp4 output.mp4                               # Strip silences with Smart Cut
-snipflow --batch ./raw --out-dir ./out --db -32 --mode smart --nle
+snipflow --cli input.mp4 output.mp4 --padding 0.12 --mode smart
+snipflow --batch ./raw --out-dir ./out --db -32 --padding 0.06 --mode smart --nle
 snipflow --snapshot input.mp4 12.5 frame.jpg
 snipflow --audio input.mp4 audio.m4a
 ```
@@ -83,10 +83,11 @@ snipflow --audio input.mp4 audio.m4a
 | `M` | Mute / Unmute |
 | `I` / `O` | Set In / Out point |
 | `X` | Split active clip at playhead |
+| `G` | Merge selected clip with next |
 | `Delete` / `Backspace` | Remove selected clip |
 | `[` / `]` | Select previous / next active clip |
 | `H` | Next highlight peak |
-| `+` / `-` | Zoom timeline |
+| `+` / `-` / `0` | Zoom timeline / reset zoom (`1x`) |
 | `Ctrl + Z` / `Ctrl + Y` | Undo / Redo clip edit |
 | `Ctrl + O` | Open video |
 | `Ctrl + I` | Toggle Media Info |

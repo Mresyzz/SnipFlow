@@ -70,11 +70,41 @@ pub struct MediaInspection {
 pub async fn select_video_file_cmd() -> Result<Option<String>, String> {
     tokio::task::spawn_blocking(|| {
         let file = rfd::FileDialog::new()
-            .add_filter("Video Files", &["mp4", "mkv", "mov", "webm", "avi", "flv", "ts", "m4v"])
-            .set_title("Select Video File")
+            .add_filter(
+                "Media Files",
+                &[
+                    "mp4", "mkv", "mov", "webm", "avi", "flv", "ts", "m4v", "mp3", "wav", "m4a",
+                    "flac", "ogg", "aac",
+                ],
+            )
+            .set_title("Select Media File")
             .pick_file();
 
         Ok(file.map(|p| p.to_string_lossy().to_string()))
+    })
+    .await
+    .map_err(|e| format!("Native dialog error: {e}"))?
+}
+
+#[command]
+pub async fn select_video_files_cmd() -> Result<Vec<String>, String> {
+    tokio::task::spawn_blocking(|| {
+        let files = rfd::FileDialog::new()
+            .add_filter(
+                "Media Files",
+                &[
+                    "mp4", "mkv", "mov", "webm", "avi", "flv", "ts", "m4v", "mp3", "wav", "m4a",
+                    "flac", "ogg", "aac",
+                ],
+            )
+            .set_title("Select Media Files")
+            .pick_files();
+
+        Ok(files
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| p.to_string_lossy().to_string())
+            .collect())
     })
     .await
     .map_err(|e| format!("Native dialog error: {e}"))?
@@ -207,6 +237,7 @@ pub async fn inspect_media_cmd(
     noise_db: Option<f64>,
     min_silence_duration: Option<f64>,
     track_index: Option<usize>,
+    padding_sec: Option<f64>,
 ) -> Result<MediaInspection, String> {
     tokio::task::spawn_blocking(move || {
         let t0 = std::time::Instant::now();
@@ -229,6 +260,7 @@ pub async fn inspect_media_cmd(
         }
 
         let probed_duration = validation.duration;
+        let has_video = validation.has_video;
         let has_audio = !audio_tracks.is_empty();
         let effective_track = if has_audio {
             Some(track_index.filter(|&i| i < audio_tracks.len()).unwrap_or(0))
@@ -242,7 +274,13 @@ pub async fn inspect_media_cmd(
 
         // Run fast read-only analysis passes concurrently; heavy highlight decoding runs asynchronously afterwards
         let (keyframes, silence_intervals, waveform_peaks) = std::thread::scope(|s| {
-            let kf_handle = s.spawn(|| get_keyframes(&path).unwrap_or_default());
+            let kf_handle = s.spawn(|| {
+                if has_video {
+                    get_keyframes(&path).unwrap_or_default()
+                } else {
+                    Vec::new()
+                }
+            });
             let sil_handle = s.spawn(|| {
                 if has_audio {
                     detect_silence_track_with_duration(
@@ -281,9 +319,13 @@ pub async fn inspect_media_cmd(
             keyframes.last().copied().unwrap_or(60.0) + 1.0
         };
 
-        // Invert silence intervals with 60ms breath padding and 0.2s minimum clip filter
+        let pad_sec = padding_sec
+            .filter(|p| p.is_finite())
+            .unwrap_or(0.06)
+            .clamp(0.0, 0.5);
+
         let active_segments = if !silence_intervals.is_empty() {
-            invert_silence_with_padding_and_filter(&silence_intervals, duration, 0.06, 0.2)
+            invert_silence_with_padding_and_filter(&silence_intervals, duration, pad_sec, 0.2)
         } else {
             vec![(0.0, duration)]
         };

@@ -1,16 +1,25 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Loader2, FolderOpen, Film } from "lucide-react";
+import { Loader2, FolderOpen, Film, Clock, X } from "lucide-react";
 import { useI18n } from "../i18n";
+import { RecentFileEntry, hasSavedDraft } from "../utils/drafts";
 import { invokeTauri, isTauriRuntime } from "../utils/tauri";
 
 interface DropZoneProps {
   onFileSelected: (filePath: string, fileBlobUrl?: string) => void;
+  onMultiFilesDropped?: (paths: string[]) => void;
+  onOpenBatchQueue?: () => void;
+  recentFiles?: RecentFileEntry[];
+  onRemoveRecentFile?: (path: string) => void;
   isLoading: boolean;
   onDialogError?: (message: string) => void;
 }
 
 export const DropZone: React.FC<DropZoneProps> = ({
   onFileSelected,
+  onMultiFilesDropped,
+  onOpenBatchQueue,
+  recentFiles = [],
+  onRemoveRecentFile,
   isLoading,
   onDialogError,
 }) => {
@@ -84,6 +93,13 @@ export const DropZone: React.FC<DropZoneProps> = ({
     }
 
     if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+      if (e.dataTransfer.files.length > 1 && onMultiFilesDropped) {
+        const paths = Array.from(e.dataTransfer.files).map(
+          (f) => (f as unknown as { path?: string }).path || f.name
+        );
+        onMultiFilesDropped(paths);
+        return;
+      }
       const file = e.dataTransfer.files[0];
       const blobUrl = URL.createObjectURL(file);
       const filePath = (file as unknown as { path?: string }).path || file.name;
@@ -123,7 +139,7 @@ export const DropZone: React.FC<DropZoneProps> = ({
           name="videoFile"
           ref={fileInputRef}
           type="file"
-          accept="video/mp4,video/x-matroska,video/quicktime,video/webm"
+          accept="video/mp4,video/x-matroska,video/quicktime,video/webm,audio/*,.mp3,.wav,.m4a,.flac,.ogg,.aac"
           className="hidden"
           onChange={handleFileInputChange}
           disabled={isLoading}
@@ -172,10 +188,67 @@ export const DropZone: React.FC<DropZoneProps> = ({
           </button>
 
           <div className="mt-6 flex items-center gap-2.5 text-[11px] font-mono text-[#6e7485]">
-            <span>MP4 · MOV · MKV · WebM</span>
+            <span>MP4 · MOV · MKV · WebM · MP3 · WAV</span>
             <span className="text-white/[0.12]">|</span>
             <span>Ctrl+O</span>
           </div>
+
+          {onOpenBatchQueue && (
+            <button
+              type="button"
+              onClick={onOpenBatchQueue}
+              className="mt-3 text-[11px] text-[#8d94a5] hover:text-[#eceef2] underline-offset-4 hover:underline transition-colors duration-150 cursor-pointer"
+            >
+              {t("app.batchQueueButton")}
+            </button>
+          )}
+
+          {recentFiles.length > 0 && (
+            <div className="mt-5 w-full pt-4 border-t border-white/[0.06] text-left">
+              <div className="flex items-center gap-1.5 text-[10px] font-medium text-[#6e7485] mb-1.5 px-1">
+                <Clock className="w-3 h-3" />
+                <span>{t("drop.recentHeading")}</span>
+              </div>
+              <div className="space-y-1">
+                {recentFiles.slice(0, 5).map((item) => {
+                  const hasDraft = hasSavedDraft(item.path);
+                  return (
+                    <div
+                      key={item.path}
+                      className="group flex items-center justify-between gap-2 px-2 py-1 rounded-md hover:bg-[#1e2026] transition-colors duration-150"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => onFileSelected(item.path)}
+                        title={item.path}
+                        className="flex items-center gap-2 min-w-0 flex-1 text-left text-[11px] text-[#c9cdd8] hover:text-[#eceef2] cursor-pointer"
+                      >
+                        <span className="truncate">{item.name}</span>
+                        {hasDraft && (
+                          <span
+                            title={t("drop.recentDraftBadge")}
+                            className="shrink-0 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 text-[9px] font-medium border border-amber-500/25 leading-none"
+                          >
+                            {t("drop.recentDraftBadge")}
+                          </span>
+                        )}
+                      </button>
+                      {onRemoveRecentFile && (
+                        <button
+                          type="button"
+                          onClick={() => onRemoveRecentFile(item.path)}
+                          aria-label={t("drop.removeRecentAria")}
+                          className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-0.5 rounded text-[#6e7485] hover:text-[#eceef2] hover:bg-white/[0.07] transition-opacity duration-150 cursor-pointer"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
         </div>
       )}
     </div>

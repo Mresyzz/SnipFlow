@@ -26,6 +26,7 @@ interface ExportPopoverProps {
   onBatchExport: () => void;
   onExportNleTimeline: () => void;
   onExportAudioOnly: (format?: string) => void;
+  onOpenBatchQueue: () => void;
   onChangeContainerFormat: (format: ContainerFormat) => void;
   onSelectOutputDir: () => void;
   onClearOutputDir: () => void;
@@ -46,6 +47,7 @@ export const ExportPopover: React.FC<ExportPopoverProps> = ({
   onBatchExport,
   onExportNleTimeline,
   onExportAudioOnly,
+  onOpenBatchQueue,
   onChangeContainerFormat,
   onSelectOutputDir,
   onClearOutputDir,
@@ -167,6 +169,20 @@ export const ExportPopover: React.FC<ExportPopoverProps> = ({
         <button
           type="button"
           role="menuitem"
+          disabled={isExporting}
+          onClick={() => runAndClose(onOpenBatchQueue)}
+          className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md text-left text-[#eceef2] hover:bg-[#262932] disabled:opacity-40 active:scale-[0.99] transition-[transform,background-color] duration-150 cursor-pointer disabled:cursor-not-allowed"
+        >
+          <span className="flex items-center gap-2 min-w-0">
+            <FolderOpen className="w-3.5 h-3.5 text-[#a1a6b4] shrink-0" />
+            <span className="truncate">{t("export.batchQueue")}</span>
+          </span>
+          <span className="text-[10px] text-[#6e7485] shrink-0">{t("export.queueSuffix")}</span>
+        </button>
+
+        <button
+          type="button"
+          role="menuitem"
           disabled={actionDisabled}
           onClick={() => runAndClose(onExportNleTimeline)}
           className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md text-left text-[#eceef2] hover:bg-[#262932] disabled:opacity-40 active:scale-[0.99] transition-[transform,background-color] duration-150 cursor-pointer disabled:cursor-not-allowed"
@@ -181,7 +197,11 @@ export const ExportPopover: React.FC<ExportPopoverProps> = ({
         <div className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md text-[#eceef2]">
           <span className="flex items-center gap-2 min-w-0">
             <Music className="w-3.5 h-3.5 text-[#a1a6b4] shrink-0" />
-            <span className="truncate">{t("export.extractAudio")}</span>
+            <span className="truncate">
+              {activeSegmentCount > 1
+                ? t("export.extractMergedAudio")
+                : t("export.extractAudio")}
+            </span>
           </span>
           <div className="inline-flex items-center gap-1 shrink-0">
             {(["m4a", "mp3", "wav"] as const).map((fmt) => (

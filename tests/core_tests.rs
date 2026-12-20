@@ -1,17 +1,22 @@
 use snipflow::{
+    batch_export_segments_with_progress, build_audio_concat_filter_script,
     build_highlight_segments, check_keyframe_alignment, clear_logs,
-    compute_waveform_peaks_from_pcm_s16le, find_nearest_keyframe,
+    compute_waveform_peaks_from_pcm_s16le, extract_merged_audio_segments, find_nearest_keyframe,
     find_next_gop_boundary, format_utc_timestamp, generate_cmx3600_edl_string,
     generate_fcpxml_string, generate_fcpxml_string_with_meta, get_logs_snapshot, init_logging,
     invert_silence, invert_silence_with_padding, invert_silence_with_padding_and_filter,
     lossless_cut_with_mode, merge_and_dedup_peaks, parse_duration_tag_str, parse_ebur128_peaks,
     parse_frame_rate, parse_keyframe_frames_compact, parse_keyframe_packets_compact,
     parse_showinfo_scene_peaks, parse_silencedetect_logs, parse_time_base_den,
-    parse_volumedetect_output, record_log, resolve_log_file_path, seconds_to_smpte,
-    unique_output_path, AudioStreamInfo, CutMode,
+    parse_volumedetect_output, record_log, resolve_log_file_path, run_command_cancellable,
+    seamless_merge_with_progress, seconds_to_smpte, summarize_command_stderr, unique_output_path,
+    AudioStreamInfo, CutMode, MediaContainerValidation, SnipFlowError,
 };
 use std::path::Path;
-use std::time::{Duration, UNIX_EPOCH};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 #[test]
 fn test_invert_silence_with_padding_and_filter() {
@@ -470,4 +475,176 @@ fn test_edl_skips_invalid_segments_without_numbering_gap() {
     assert!(edl.contains("001  AX"));
     assert!(edl.contains("002  AX"));
     assert!(!edl.contains("003  AX"));
+}
+
+#[test]
+fn test_batch_export_progress_and_cancel_flag() {
+    let existing = Path::new("Cargo.toml");
+    let cancel = AtomicBool::new(true);
+    let tmp_dir = std::env::temp_dir().join("snipflow_cancel_test_unused");
+
+    let batch_res = batch_export_segments_with_progress(
+        existing,
+        &[(0.0, 1.0), (2.0, 3.0)],
+        &tmp_dir,
+        "clip",
+        "mp4",
+        CutMode::StreamCopy,
+        Some(&cancel),
+        |_, _| {},
+    );
+    assert!(matches!(batch_res, Err(SnipFlowError::Cancelled)));
+    assert!(!tmp_dir.exists());
+
+    let merge_out = std::env::temp_dir().join("snipflow_cancel_merge_unused.mp4");
+    let merge_res = seamless_merge_with_progress(
+        existing,
+        &[(0.0, 1.0), (2.0, 3.0)],
+        &merge_out,
+        CutMode::StreamCopy,
+        Some(&cancel),
+        |_, _| {},
+    );
+    assert!(matches!(merge_res, Err(SnipFlowError::Cancelled)));
+    assert!(!merge_out.exists());
+}
+
+#[test]
+fn test_invert_silence_custom_padding_tiers() {
+    let silence = vec![(2.0, 5.0)];
+    let p30 = invert_silence_with_padding_and_filter(&silence, 10.0, 0.03, 0.2);
+    let p120 = invert_silence_with_padding_and_filter(&silence, 10.0, 0.12, 0.2);
+    let p200 = invert_silence_with_padding_and_filter(&silence, 10.0, 0.20, 0.2);
+
+    assert!((p30[0].1 - 2.03).abs() < 1e-6);
+    assert!((p30[1].0 - 4.97).abs() < 1e-6);
+    assert!((p120[0].1 - 2.12).abs() < 1e-6);
+    assert!((p120[1].0 - 4.88).abs() < 1e-6);
+    assert!((p200[0].1 - 2.20).abs() < 1e-6);
+    assert!((p200[1].0 - 4.80).abs() < 1e-6);
+}
+
+#[test]
+fn test_cancelled_error_display() {
+    assert_eq!(SnipFlowError::Cancelled.to_string(), "Export cancelled");
+}
+
+#[test]
+fn test_run_command_cancellable_kills_running_child() {
+    let pre_cancelled = AtomicBool::new(true);
+    let mut noop_cmd = if cfg!(target_os = "windows") {
+        let mut c = Command::new("cmd");
+        c.args(["/C", "echo", "hi"]);
+        c
+    } else {
+        let mut c = Command::new("echo");
+        c.arg("hi");
+        c
+    };
+    let pre_res = run_command_cancellable(&mut noop_cmd, "pre-cancel", Some(&pre_cancelled));
+    assert!(matches!(pre_res, Err(SnipFlowError::Cancelled)));
+
+    let flag = Arc::new(AtomicBool::new(false));
+    let flag_bg = Arc::clone(&flag);
+    let trigger = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(120));
+        flag_bg.store(true, Ordering::SeqCst);
+    });
+
+    let mut slow_cmd = if cfg!(target_os = "windows") {
+        let mut c = Command::new("ping");
+        c.args(["-n", "6", "127.0.0.1"]);
+        c
+    } else {
+        let mut c = Command::new("sleep");
+        c.arg("5");
+        c
+    };
+
+    let t0 = Instant::now();
+    let res = run_command_cancellable(&mut slow_cmd, "slow child", Some(&flag));
+    let _ = trigger.join();
+
+    assert!(matches!(res, Err(SnipFlowError::Cancelled)));
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "child cancellation took too long: {:?}",
+        t0.elapsed()
+    );
+}
+
+#[test]
+fn test_build_audio_concat_filter_script_and_validation() {
+    assert!(build_audio_concat_filter_script(&[], 0).is_none());
+    assert!(build_audio_concat_filter_script(&[(2.0, 2.0), (5.0, 3.0)], 0).is_none());
+
+    let script = build_audio_concat_filter_script(
+        &[(0.5, 1.5), (4.0, 4.0), (2.25, 3.75), (5.0, 6.5)],
+        1,
+    )
+    .expect("valid segments should build filter script");
+
+    assert!(script.contains("[0:a:1]atrim=start=0.500:end=1.500,asetpts=PTS-STARTPTS[a0]"));
+    assert!(script.contains("[0:a:1]atrim=start=2.250:end=3.750,asetpts=PTS-STARTPTS[a1]"));
+    assert!(script.contains("[0:a:1]atrim=start=5.000:end=6.500,asetpts=PTS-STARTPTS[a2]"));
+    assert!(script.ends_with("[a0][a1][a2]concat=n=3:v=0:a=1[aout]"));
+
+    let existing = Path::new("Cargo.toml");
+    let same_res = extract_merged_audio_segments(existing, &[(0.0, 1.0)], existing, None, None);
+    assert!(same_res.is_err());
+
+    let cancel = AtomicBool::new(true);
+    let cancel_out = std::env::temp_dir().join("snipflow_audio_cancel_unused.m4a");
+    let cancel_res = extract_merged_audio_segments(
+        existing,
+        &[(0.0, 1.0), (2.0, 3.0)],
+        &cancel_out,
+        Some(0),
+        Some(&cancel),
+    );
+    assert!(matches!(cancel_res, Err(SnipFlowError::Cancelled)));
+    assert!(!cancel_out.exists());
+}
+
+#[test]
+fn test_summarize_command_stderr_strips_ffmpeg_banner() {
+    let raw = "\
+ffmpeg version 9.1-full_build-www.gyan.dev Copyright (c) 2000-2026 the FFmpeg developers
+  built with gcc 16.2.0 (Rev6, Built by MSYS2 project)
+  configuration: --enable-gpl --enable-version3 --enable-libx264
+  libavutil      61. 19.100 / 61. 19.100
+  libavcodec     63. 24.100 / 63. 24.100
+
+[mp3 @ 000001] Header missing
+Unknown encoder 'libfoo'
+Error initializing output stream
+";
+    let summarized = summarize_command_stderr(raw);
+    assert!(!summarized.contains("configuration:"));
+    assert!(!summarized.contains("libavutil"));
+    assert!(summarized.contains("Header missing"));
+    assert!(summarized.contains("Unknown encoder 'libfoo'"));
+    assert!(summarized.contains("Error initializing output stream"));
+
+    assert_eq!(summarize_command_stderr(""), "");
+    assert_eq!(summarize_command_stderr("plain failure line\n"), "plain failure line");
+}
+
+#[test]
+fn test_validation_new_fields_serde_compat() {
+    let legacy_json = r#"{
+        "is_valid": true,
+        "format_name": "mov,mp4,m4a",
+        "duration": 12.5,
+        "has_video": true,
+        "has_audio": true,
+        "video_codec": "h264",
+        "audio_codec": "aac",
+        "width": 1920,
+        "height": 1080
+    }"#;
+    let v: MediaContainerValidation =
+        serde_json::from_str(legacy_json).expect("legacy validation json should parse");
+    assert_eq!(v.file_size_bytes, None);
+    assert_eq!(v.bit_rate, None);
 }
