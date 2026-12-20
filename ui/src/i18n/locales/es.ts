@@ -362,4 +362,11 @@ export const es: Record<TranslationKey, string> = {
   "status.chaptersCopied": "{count} marcas de capítulos copiadas al portapapeles",
   "status.csvExported": "Archivo CSV de segmentos guardado",
   "status.csvImported": "{count} segmentos importados desde CSV (Ctrl+Z)",
+  "toolbar.invertClipsAria": "Invertir clips activos y eliminados",
+  "toolbar.invertClipsTitle": "Invertir selección/cortes (Mayús+I · Ctrl+Z deshacer)",
+  "shortcuts.item.invertClips": "Invertir clips activos y eliminados",
+  "status.invertedClips": "Segmentos invertidos: {count} clips activos (Ctrl+Z)",
+  "export.normalizeAudio": "Normalizar audio (-16 LUFS)",
+  "export.normalizeHint": "Modo exacto / Audio",
+  "export.normalizeTitle": "Aplicar normalización EBU R128 (-16 LUFS) en modo exacto o audio",
 };

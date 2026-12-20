@@ -360,6 +360,13 @@ export const en = {
   "status.chaptersCopied": "Copied {count} chapter timestamps to clipboard",
   "status.csvExported": "Saved segment markers CSV",
   "status.csvImported": "Imported {count} segments from CSV (Ctrl+Z to undo)",
+  "toolbar.invertClipsAria": "Invert kept and deleted segments",
+  "toolbar.invertClipsTitle": "Invert kept vs deleted segments (Shift+I · Ctrl+Z to undo)",
+  "shortcuts.item.invertClips": "Invert kept and deleted segments",
+  "status.invertedClips": "Inverted segments: {count} active clips (Ctrl+Z to undo)",
+  "export.normalizeAudio": "Loudness Normalize (-16 LUFS)",
+  "export.normalizeHint": "Exact mode / Audio",
+  "export.normalizeTitle": "Apply EBU R128 loudness normalization (-16 LUFS) when exporting in Exact mode or Clean Audio",
 } as const;
 
 export type TranslationKey = keyof typeof en;

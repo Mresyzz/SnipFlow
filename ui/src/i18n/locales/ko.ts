@@ -360,4 +360,11 @@ export const ko: Record<TranslationKey, string> = {
   "status.chaptersCopied": "챕터 타임스탬프 {count}개를 클립보드에 복사했습니다",
   "status.csvExported": "구간 마커 CSV 저장 완료",
   "status.csvImported": "CSV에서 {count}개 구간을 불러왔습니다 (Ctrl+Z로 실행 취소)",
+  "toolbar.invertClipsAria": "유지 및 삭제 구간 반전",
+  "toolbar.invertClipsTitle": "유지/삭제 구간 반전 (Shift+I · Ctrl+Z로 실행 취소)",
+  "shortcuts.item.invertClips": "유지 및 삭제 구간 반전",
+  "status.invertedClips": "구간 반전됨: {count}개 유지 클립 (Ctrl+Z로 실행 취소)",
+  "export.normalizeAudio": "음량 정규화 (-16 LUFS)",
+  "export.normalizeHint": "정밀 모드 / 오디오",
+  "export.normalizeTitle": "프레임 정밀 모드 또는 오디오 내보내기 시 EBU R128 (-16 LUFS) 음량 정규화 적용",
 };

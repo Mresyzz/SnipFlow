@@ -2,19 +2,22 @@ pub mod core;
 pub mod error;
 
 pub use crate::core::cut::{
-    batch_export_segments_with_mode, batch_export_segments_with_progress,
-    build_audio_concat_filter_script, extract_audio_stream, extract_audio_stream_cancellable,
-    extract_frame_snapshot, extract_merged_audio_segments, find_next_gop_boundary,
-    invert_silence, invert_silence_with_padding, invert_silence_with_padding_and_filter,
-    is_audio_only_ext, lossless_cut, lossless_cut_with_mode, lossless_cut_with_mode_cancellable,
-    seamless_merge, seamless_merge_with_mode, seamless_merge_with_progress, unique_output_path,
-    CutMode,
+    batch_export_segments_with_mode, batch_export_segments_with_options,
+    batch_export_segments_with_progress, build_audio_concat_filter_script,
+    build_audio_concat_filter_script_with_options, extract_audio_stream,
+    extract_audio_stream_cancellable, extract_audio_stream_with_options, extract_frame_snapshot,
+    extract_merged_audio_segments, extract_merged_audio_segments_with_options,
+    find_next_gop_boundary, invert_silence, invert_silence_with_padding,
+    invert_silence_with_padding_and_filter, is_audio_only_ext, lossless_cut,
+    lossless_cut_with_mode, lossless_cut_with_mode_cancellable, lossless_cut_with_options,
+    seamless_merge, seamless_merge_with_mode, seamless_merge_with_options,
+    seamless_merge_with_progress, unique_output_path, CutMode,
 };
 pub use crate::core::ffmpeg::{
-    find_binary, get_audio_streams, get_duration, get_internal_bin_dir, is_attached_pic_stream,
-    parse_duration_tag_str, parse_frame_rate, parse_time_base_den, parse_time_spec,
-    probe_media_summary, run_command_cancellable, summarize_command_stderr, validate_media_file,
-    AudioStreamInfo, MediaContainerValidation,
+    extract_stream_rotation, find_binary, get_audio_streams, get_duration, get_internal_bin_dir,
+    is_attached_pic_stream, parse_duration_tag_str, parse_frame_rate, parse_time_base_den,
+    parse_time_spec, probe_media_summary, run_command_cancellable, summarize_command_stderr,
+    validate_media_file, AudioStreamInfo, MediaContainerValidation,
 };
 pub use crate::core::highlight::{
     build_highlight_segments, detect_peak_highlights, detect_visual_scene_highlights,

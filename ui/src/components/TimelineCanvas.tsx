@@ -46,24 +46,42 @@ const CLIP_TOP = WAVE_TOP + WAVE_HEIGHT;
 const CLIP_HEIGHT = 28;
 const CANVAS_HEIGHT = CLIP_TOP + CLIP_HEIGHT;
 
-const RULER_STEPS = [0.1, 0.25, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600];
+const RULER_STEPS = [0.1, 0.25, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600];
 const MONO_FONT = 'ui-monospace, "Cascadia Mono", Consolas, monospace';
 
-function formatHoverTime(seconds: number): string {
+function formatHoverTime(seconds: number, showHours: boolean = false): string {
   const safe = Math.max(0, seconds);
-  const mins = Math.floor(safe / 60);
+  const hours = Math.floor(safe / 3600);
+  const mins = Math.floor((safe % 3600) / 60);
   const secs = Math.floor(safe % 60);
   const cs = Math.floor((safe % 1) * 100);
+  if (showHours || hours > 0) {
+    return `${hours.toString().padStart(2, "0")}:${mins.toString().padStart(2, "0")}:${secs
+      .toString()
+      .padStart(2, "0")}.${cs.toString().padStart(2, "0")}`;
+  }
   return `${mins.toString().padStart(2, "0")}:${secs.toString().padStart(2, "0")}.${cs
     .toString()
     .padStart(2, "0")}`;
 }
 
-function formatRulerTick(seconds: number, subSecond: boolean): string {
-  const mins = Math.floor(seconds / 60);
-  const secs = Math.floor(seconds % 60);
+function formatRulerTick(seconds: number, subSecond: boolean, showHours: boolean = false): string {
+  const safe = Math.max(0, seconds);
+  const hours = Math.floor(safe / 3600);
+  const mins = Math.floor((safe % 3600) / 60);
+  const secs = Math.floor(safe % 60);
+  if (showHours || hours > 0) {
+    const base = `${hours.toString().padStart(2, "0")}:${mins
+      .toString()
+      .padStart(2, "0")}:${secs.toString().padStart(2, "0")}`;
+    if (subSecond) {
+      const tenths = Math.floor((safe % 1) * 10);
+      return `${base}.${tenths}`;
+    }
+    return base;
+  }
   if (subSecond) {
-    const tenths = Math.floor((seconds % 1) * 10);
+    const tenths = Math.floor((safe % 1) * 10);
     return `${mins.toString().padStart(2, "0")}:${secs.toString().padStart(2, "0")}.${tenths}`;
   }
   return `${mins.toString().padStart(2, "0")}:${secs.toString().padStart(2, "0")}`;
@@ -267,8 +285,12 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
     return () => container.removeEventListener("wheel", handleNativeWheel);
   }, [onWheelZoom, safeDuration, totalWidth]);
 
+  const prevCurrentTimeRef = useRef<number>(currentTime);
+
   useEffect(() => {
-    if (dragTarget !== null) return;
+    const timeChanged = Math.abs(currentTime - prevCurrentTimeRef.current) > 1e-4;
+    prevCurrentTimeRef.current = currentTime;
+    if (!timeChanged || dragTarget !== null) return;
     if (zoomLevel > 1 && scrollContainerRef.current && duration > 0) {
       const container = scrollContainerRef.current;
       const playheadX = (currentTime / duration) * totalWidth;
@@ -449,7 +471,7 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
       ctx.stroke();
 
       if (globalX < totalWidth - 28 && x + 4 < width - 20) {
-        ctx.fillText(formatRulerTick(t, useSubSecond), x + 4, 4);
+        ctx.fillText(formatRulerTick(t, useSubSecond, safeDuration >= 3600), x + 4, 4);
       }
     }
 
@@ -982,7 +1004,7 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
             : hoverGapIndex !== null
             ? `+ ${translate("timeline.restoreGap")} · `
             : ""}
-          {formatHoverTime(hoverTime)}
+          {formatHoverTime(hoverTime, duration >= 3600)}
         </div>
       )}
 

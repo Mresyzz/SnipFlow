@@ -360,4 +360,11 @@ export const zhTW: Record<TranslationKey, string> = {
   "status.chaptersCopied": "已複製 {count} 段章節時間戳到剪貼簿",
   "status.csvExported": "已儲存切點標記 CSV",
   "status.csvImported": "已從 CSV 匯入 {count} 個片段 (Ctrl+Z 可復原)",
+  "toolbar.invertClipsAria": "反選保留與刪除片段",
+  "toolbar.invertClipsTitle": "反選保留與刪除區間 (Shift+I · Ctrl+Z 可復原)",
+  "shortcuts.item.invertClips": "反選保留與刪除片段",
+  "status.invertedClips": "已反選分段：目前保留 {count} 個片段 (Ctrl+Z 可復原)",
+  "export.normalizeAudio": "響度標準化 (-16 LUFS)",
+  "export.normalizeHint": "精確模式 / 純音訊",
+  "export.normalizeTitle": "在逐幀精確模式或純音訊匯出時套用 EBU R128 (-16 LUFS) 響度標準化",
 };

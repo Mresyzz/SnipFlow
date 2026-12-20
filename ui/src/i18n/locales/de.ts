@@ -362,4 +362,11 @@ export const de: Record<TranslationKey, string> = {
   "status.chaptersCopied": "{count} Kapitelzeitstempel in die Zwischenablage kopiert",
   "status.csvExported": "Segment-CSV gespeichert",
   "status.csvImported": "{count} Segmente aus CSV importiert (Strg+Z möglich)",
+  "toolbar.invertClipsAria": "Behaltene und gelöschte Clips umkehren",
+  "toolbar.invertClipsTitle": "Auswahl/Pausen umkehren (Umschalt+I · Strg+Z rückgängig)",
+  "shortcuts.item.invertClips": "Behaltene und gelöschte Clips umkehren",
+  "status.invertedClips": "Segmente umgekehrt: {count} aktive Clips (Strg+Z möglich)",
+  "export.normalizeAudio": "Lautheit normalisieren (-16 LUFS)",
+  "export.normalizeHint": "Exakt-Modus / Audio",
+  "export.normalizeTitle": "EBU R128-Normalisierung (-16 LUFS) bei Exakt-Export oder Audio anwenden",
 };

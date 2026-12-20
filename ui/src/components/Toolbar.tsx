@@ -11,6 +11,7 @@ import {
   Undo2,
   Redo2,
   RotateCcw,
+  ArrowLeftRight,
   SlidersHorizontal,
   Link2,
 } from "lucide-react";
@@ -39,9 +40,11 @@ interface ToolbarProps {
   undoCount: number;
   redoCount: number;
   canResetClips: boolean;
+  canInvertClips: boolean;
   onUndo: () => void;
   onRedo: () => void;
   onResetToFullClip: () => void;
+  onInvertSegments: () => void;
   onAutoCalibrateNoiseFloor: () => void;
   onSelectTrack: (trackIndex: number) => void;
   onToggleMagneticSnap: () => void;
@@ -81,9 +84,11 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   undoCount,
   redoCount,
   canResetClips,
+  canInvertClips,
   onUndo,
   onRedo,
   onResetToFullClip,
+  onInvertSegments,
   onAutoCalibrateNoiseFloor,
   onSelectTrack,
   onToggleMagneticSnap,
@@ -170,6 +175,20 @@ export const Toolbar: React.FC<ToolbarProps> = ({
           className="p-1 rounded-md text-[#a1a6b4] hover:text-[#eceef2] hover:bg-[#262932] disabled:opacity-30 active:scale-[0.95] transition-[transform,color,background-color] duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-400/70 cursor-pointer disabled:cursor-default"
         >
           <RotateCcw className="w-3.5 h-3.5" />
+        </button>
+
+        <button
+          type="button"
+          onClick={(e) => {
+            if (e.detail > 0) e.currentTarget.blur();
+            onInvertSegments();
+          }}
+          disabled={!canInvertClips}
+          aria-label={t("toolbar.invertClipsAria")}
+          title={t("toolbar.invertClipsTitle")}
+          className="p-1 rounded-md text-[#a1a6b4] hover:text-[#eceef2] hover:bg-[#262932] disabled:opacity-30 active:scale-[0.95] transition-[transform,color,background-color] duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-400/70 cursor-pointer disabled:cursor-default"
+        >
+          <ArrowLeftRight className="w-3.5 h-3.5" />
         </button>
 
         <div className="h-3.5 w-px bg-white/[0.08]" />

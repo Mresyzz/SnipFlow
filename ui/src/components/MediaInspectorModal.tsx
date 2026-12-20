@@ -195,7 +195,9 @@ export const MediaInspectorModal: React.FC<MediaInspectorModalProps> = ({
                     <span className="text-[#6e7485]">{t("inspector.resolution")}</span>
                     <span className="font-mono text-[#d8dce6]">
                       {validation?.width && validation?.height
-                        ? `${validation.width} × ${validation.height}`
+                        ? `${validation.width} × ${validation.height}${
+                            validation.rotation ? ` (${validation.rotation}°)` : ""
+                          }`
                         : "N/A"}
                     </span>
                   </div>

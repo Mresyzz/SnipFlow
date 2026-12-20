@@ -12,6 +12,7 @@ export interface SavedPrefs {
   silencePaddingSec: number;
   isMagneticSnapEnabled: boolean;
   containerFormat: ContainerFormat;
+  normalizeAudio: boolean;
   volume: number;
 }
 
@@ -27,6 +28,7 @@ export function loadSavedPrefs(): SavedPrefs {
     silencePaddingSec: 0.06,
     isMagneticSnapEnabled: true,
     containerFormat: "auto",
+    normalizeAudio: false,
     volume: 1.0,
   };
   if (typeof window === "undefined") return defaults;
@@ -69,6 +71,10 @@ export function loadSavedPrefs(): SavedPrefs {
       typeof parsed.volume === "number" && Number.isFinite(parsed.volume)
         ? Math.max(0, Math.min(1, parsed.volume))
         : defaults.volume;
+    const normalizeAudio =
+      typeof parsed.normalizeAudio === "boolean"
+        ? parsed.normalizeAudio
+        : defaults.normalizeAudio;
     return {
       cutMode,
       noiseDb,
@@ -76,6 +82,7 @@ export function loadSavedPrefs(): SavedPrefs {
       silencePaddingSec,
       isMagneticSnapEnabled,
       containerFormat,
+      normalizeAudio,
       volume,
     };
   } catch {
@@ -270,6 +277,14 @@ export function computeRemovedGaps(
     gaps.push([cursor, duration]);
   }
   return gaps;
+}
+
+export function invertActiveSegments(
+  segments: [number, number][],
+  duration: number,
+  minDurationSec: number = 0.15
+): [number, number][] {
+  return computeRemovedGaps(segments, duration, minDurationSec);
 }
 
 export function insertSegmentSorted(

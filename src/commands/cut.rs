@@ -3,12 +3,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use serde::Serialize;
 use tauri::{command, AppHandle, Emitter};
 use snipflow::{
-    batch_export_segments_with_progress, detect_silence_track_with_duration,
+    batch_export_segments_with_options, detect_silence_track_with_duration,
     export_cmx3600_edl_with_mode, export_fcpxml_full, export_segments_csv,
-    extract_audio_stream_cancellable, extract_frame_snapshot, extract_merged_audio_segments,
-    invert_silence_with_padding_and_filter, is_audio_only_ext,
-    lossless_cut_with_mode_cancellable, probe_audio_volume, probe_media_summary,
-    seamless_merge_with_progress, unique_output_path, CutMode, SnipFlowError,
+    extract_audio_stream_with_options, extract_frame_snapshot,
+    extract_merged_audio_segments_with_options, invert_silence_with_padding_and_filter,
+    is_audio_only_ext, lossless_cut_with_options, probe_audio_volume, probe_media_summary,
+    seamless_merge_with_options, unique_output_path, CutMode, SnipFlowError,
 };
 
 static EXPORT_CANCEL: AtomicBool = AtomicBool::new(false);
@@ -137,6 +137,7 @@ pub async fn lossless_cut_cmd(
     end: f64,
     output_path: String,
     cut_mode: Option<CutMode>,
+    normalize_audio: Option<bool>,
 ) -> Result<CutResult, String> {
     EXPORT_CANCEL.store(false, Ordering::SeqCst);
 
@@ -149,14 +150,16 @@ pub async fn lossless_cut_cmd(
             unique_output_path(&raw_dst)
         };
         let mode = cut_mode.unwrap_or_default();
+        let norm_audio = normalize_audio.unwrap_or(false);
 
         let t0 = std::time::Instant::now();
-        if let Err(e) = lossless_cut_with_mode_cancellable(
+        if let Err(e) = lossless_cut_with_options(
             &src,
             start,
             end,
             &dst,
             mode,
+            norm_audio,
             Some(&EXPORT_CANCEL),
         ) {
             log::error!(target: "cut", "Cut failed ({mode:?}) for {source_path}: {e}");
@@ -190,6 +193,7 @@ pub async fn batch_export_segments_cmd(
     output_dir_override: Option<String>,
     cut_mode: Option<CutMode>,
     container_format: Option<String>,
+    normalize_audio: Option<bool>,
 ) -> Result<BatchExportResult, String> {
     EXPORT_CANCEL.store(false, Ordering::SeqCst);
 
@@ -200,6 +204,7 @@ pub async fn batch_export_segments_cmd(
         }
 
         let mode = cut_mode.unwrap_or_default();
+        let norm_audio = normalize_audio.unwrap_or(false);
         let out_dir = match output_dir_override {
             Some(d) => PathBuf::from(d),
             None => {
@@ -215,13 +220,14 @@ pub async fn batch_export_segments_cmd(
 
         let t0 = std::time::Instant::now();
         let app_clone = app.clone();
-        let clip_paths = batch_export_segments_with_progress(
+        let clip_paths = batch_export_segments_with_options(
             &src,
             &segments,
             &out_dir,
             "clip",
             &ext_str,
             mode,
+            norm_audio,
             Some(&EXPORT_CANCEL),
             move |done, total| emit_progress(&app_clone, "batch", done, total, None),
         )
@@ -268,6 +274,7 @@ pub async fn export_seamless_merge_cmd(
     segments: Vec<(f64, f64)>,
     output_path_override: Option<String>,
     cut_mode: Option<CutMode>,
+    normalize_audio: Option<bool>,
 ) -> Result<SeamlessMergeResult, String> {
     EXPORT_CANCEL.store(false, Ordering::SeqCst);
 
@@ -278,6 +285,7 @@ pub async fn export_seamless_merge_cmd(
         }
 
         let mode = cut_mode.unwrap_or_default();
+        let norm_audio = normalize_audio.unwrap_or(false);
         let raw_dst = match output_path_override {
             Some(p) => PathBuf::from(p),
             None => {
@@ -300,11 +308,12 @@ pub async fn export_seamless_merge_cmd(
 
         let t0 = std::time::Instant::now();
         let app_clone = app.clone();
-        if let Err(e) = seamless_merge_with_progress(
+        if let Err(e) = seamless_merge_with_options(
             &src,
             &segments,
             &dst,
             mode,
+            norm_audio,
             Some(&EXPORT_CANCEL),
             move |done, total| emit_progress(&app_clone, "merge", done, total, None),
         ) {
@@ -341,6 +350,7 @@ pub async fn batch_queue_files_cmd(
     cut_mode: Option<CutMode>,
     container_format: Option<String>,
     export_nle: bool,
+    normalize_audio: Option<bool>,
 ) -> Result<BatchQueueResult, String> {
     if file_paths.is_empty() {
         return Err("No files provided in batch queue".to_string());
@@ -350,6 +360,7 @@ pub async fn batch_queue_files_cmd(
     tokio::task::spawn_blocking(move || {
         let t0 = std::time::Instant::now();
         let mode = cut_mode.unwrap_or_default();
+        let norm_audio = normalize_audio.unwrap_or(false);
         let pad_sec = padding_sec
             .filter(|p| p.is_finite())
             .unwrap_or(0.06)
@@ -530,11 +541,12 @@ pub async fn batch_queue_files_cmd(
                 );
             }
 
-            match seamless_merge_with_progress(
+            match seamless_merge_with_options(
                 &src,
                 &active,
                 &dst,
                 mode,
+                norm_audio,
                 Some(&EXPORT_CANCEL),
                 |_, _| {},
             ) {
@@ -761,6 +773,7 @@ pub async fn export_audio_only_cmd(
     output_path_override: Option<String>,
     track_index: Option<usize>,
     format_override: Option<String>,
+    normalize_audio: Option<bool>,
 ) -> Result<AudioExportResult, String> {
     EXPORT_CANCEL.store(false, Ordering::SeqCst);
 
@@ -770,6 +783,7 @@ pub async fn export_audio_only_cmd(
             return Err(format!("Source media not found: {source_path}"));
         }
 
+        let norm_audio = normalize_audio.unwrap_or(false);
         let valid_segments: Vec<(f64, f64)> = segments
             .unwrap_or_default()
             .into_iter()
@@ -802,30 +816,33 @@ pub async fn export_audio_only_cmd(
 
         let t0 = std::time::Instant::now();
         let res = if valid_segments.len() > 1 {
-            extract_merged_audio_segments(
+            extract_merged_audio_segments_with_options(
                 &src,
                 &valid_segments,
                 &dst,
                 track_index,
+                norm_audio,
                 Some(&EXPORT_CANCEL),
             )
         } else if valid_segments.len() == 1 {
             let (s, e) = valid_segments[0];
-            extract_audio_stream_cancellable(
+            extract_audio_stream_with_options(
                 &src,
                 Some(s),
                 Some(e),
                 &dst,
                 track_index,
+                norm_audio,
                 Some(&EXPORT_CANCEL),
             )
         } else {
-            extract_audio_stream_cancellable(
+            extract_audio_stream_with_options(
                 &src,
                 start,
                 end,
                 &dst,
                 track_index,
+                norm_audio,
                 Some(&EXPORT_CANCEL),
             )
         };

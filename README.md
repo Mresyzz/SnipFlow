@@ -25,7 +25,7 @@
 
 | Mode | Speed | Accuracy | Re-encoding | Best For |
 | :--- | :--- | :--- | :--- | :--- |
-| **Smart Cut** (`smart_copy`) | Fast | Frame-accurate In/Out | Only partial leading GOP up to next I-frame | Default daily workflow |
+| **Smart Cut** (`smart_copy`) | Fast | Frame-accurate In/Out | Only partial leading GOP up to next I-frame (falls back to stream copy on rotated streams) | Default daily workflow |
 | **Lossless** (`stream_copy`) | Instant (`-c copy`) | Keyframe-snapped | None | Long recordings cut on I-frames |
 | **Exact** (`exact_frame`) | Moderate | Frame-accurate | Full re-encode (`libx264` CRF 18 / `libvpx-vp9`) | VFR sources or tight cuts |
 
@@ -38,7 +38,7 @@
 - **Highlights, Chapters & NLE Interchange**:
   - Combines EBU R128 loudness peaks (`120Hz–6000Hz`) and keyframe scene cuts (`-skip_frame nokey`) to jump or build highlight reels.
   - Exports frame-accurate **FCPXML v1.9** (23.976 / 29.97 / 59.94 / integer fps, plus `hasVideo="0"` for audio-only media) and **CMX 3600 `.edl`**.
-  - Copies formatted **YouTube chapters** to the clipboard, exports/imports LosslessCut-compatible **CSV cut segments**, merges clean audio with 10ms anti-click micro-fades, and saves frame snapshots (`.jpg`).
+  - Copies formatted **YouTube chapters** to the clipboard, exports/imports LosslessCut-compatible **CSV cut segments**, inverts active/deleted clips (`Shift + I`), optionally normalizes loudness (`-16 LUFS` in Exact/Audio export), and saves frame snapshots (`.jpg`).
 
 ## Install
 
@@ -72,9 +72,10 @@ snipflow video.mp4                                                # Open file in
 snipflow --info input.mp4 --json                                  # Inspect streams, codecs, and keyframes
 snipflow --cut input.mp4 00:12.5 01:05.0 out.mp4 --mode smart     # Trim range using seconds or HH:MM:SS
 snipflow --cli input.mp4 output.mp4 --padding 0.12 --mode smart   # Strip silences from one file
-snipflow --batch ./raw --out-dir ./out --db -32 --padding 0.06 --mode smart --nle
+snipflow --cli input.mp4 output.mp4 --segments cuts.csv --chapters --mode exact --normalize
+snipflow --batch ./raw --out-dir ./out --db -32 --padding 0.06 --mode smart --nle --chapters
 snipflow --snapshot input.mp4 00:12.5 frame.jpg
-snipflow --audio input.mp4 audio.m4a
+snipflow --audio input.mp4 audio.m4a --normalize
 snipflow --version
 ```
 
@@ -93,6 +94,7 @@ snipflow --version
 | `I` / `O` | Set In / Out point |
 | `X` | Split active clip at playhead |
 | `G` | Merge selected clip with next |
+| `Shift + I` | Invert kept and deleted segments |
 | `Delete` / `Backspace` | Remove selected clip |
 | `[` / `]` | Select previous / next active clip |
 | `H` | Next highlight peak |

@@ -360,4 +360,11 @@ export const ja: Record<TranslationKey, string> = {
   "status.chaptersCopied": "{count} 件のチャプター時刻をコピーしました",
   "status.csvExported": "区間 CSV を保存しました",
   "status.csvImported": "CSV から {count} 個の区間を読み込みました (Ctrl+Z で元に戻す)",
+  "toolbar.invertClipsAria": "保持区間と削除区間を反転",
+  "toolbar.invertClipsTitle": "保持・削除区間を反転 (Shift+I · Ctrl+Z で元に戻す)",
+  "shortcuts.item.invertClips": "保持・削除区間を反転",
+  "status.invertedClips": "区間を反転しました：保持 {count} 件 (Ctrl+Z で元に戻す)",
+  "export.normalizeAudio": "ラウドネス正規化 (-16 LUFS)",
+  "export.normalizeHint": "精密モード / 音声のみ",
+  "export.normalizeTitle": "フレーム精密モードおよび音声書き出し時に EBU R128 (-16 LUFS) 正規化を適用",
 };

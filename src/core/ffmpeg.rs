@@ -47,6 +47,56 @@ fn extract_language_tag(tags: Option<&serde_json::Value>) -> Option<String> {
     }
 }
 
+fn parse_rotation_value(val: &serde_json::Value) -> Option<i32> {
+    if let Some(n) = val.as_i64() {
+        return i32::try_from(n).ok();
+    }
+    if let Some(f) = val.as_f64() {
+        if f.is_finite() {
+            return Some(f.round() as i32);
+        }
+    }
+    if let Some(s) = val.as_str() {
+        if let Ok(f) = s.trim().parse::<f64>() {
+            if f.is_finite() {
+                return Some(f.round() as i32);
+            }
+        }
+    }
+    None
+}
+
+pub fn extract_stream_rotation(
+    side_data_list: Option<&[serde_json::Value]>,
+    tags: Option<&serde_json::Value>,
+) -> Option<i32> {
+    if let Some(items) = side_data_list {
+        for item in items {
+            if let Some(rot_val) = item.get("rotation") {
+                if let Some(deg) = parse_rotation_value(rot_val) {
+                    let norm = deg.rem_euclid(360);
+                    if norm != 0 {
+                        return Some(norm);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(raw_tag) = extract_stream_tag(tags, "rotate") {
+        if let Ok(f) = raw_tag.parse::<f64>() {
+            if f.is_finite() {
+                let norm = (f.round() as i32).rem_euclid(360);
+                if norm != 0 {
+                    return Some(norm);
+                }
+            }
+        }
+    }
+
+    None
+}
+
 pub fn parse_time_spec(raw: &str) -> Option<f64> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.starts_with('-') || trimmed.starts_with('+') {
@@ -298,6 +348,7 @@ fn finish_command_output(desc: &str, elapsed_ms: f64, output: Output) -> Result<
 
 pub fn run_command(command: &mut Command, desc: &str) -> Result<Output> {
     apply_platform_flags(command);
+    command.stdin(Stdio::null());
 
     let program = command.get_program().to_string_lossy().to_string();
     log::debug!(target: "ffmpeg", "Running {desc} via {program}");
@@ -326,7 +377,10 @@ pub fn run_command_cancellable(
     }
 
     apply_platform_flags(command);
-    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
 
     let program = command.get_program().to_string_lossy().to_string();
     log::debug!(target: "ffmpeg", "Running cancellable {desc} via {program}");
@@ -494,6 +548,8 @@ pub struct MediaContainerValidation {
     pub file_size_bytes: Option<u64>,
     #[serde(default)]
     pub bit_rate: Option<u64>,
+    #[serde(default)]
+    pub rotation: Option<i32>,
     pub error_message: Option<String>,
 }
 
@@ -520,6 +576,7 @@ struct FFprobeStreamSection {
     duration: Option<String>,
     disposition: Option<serde_json::Value>,
     tags: Option<serde_json::Value>,
+    side_data_list: Option<Vec<serde_json::Value>>,
 }
 
 #[derive(Deserialize)]
@@ -580,6 +637,7 @@ fn invalid_validation(msg: impl Into<String>) -> MediaContainerValidation {
         video_time_base: None,
         file_size_bytes: None,
         bit_rate: None,
+        rotation: None,
         error_message: Some(msg.into()),
     }
 }
@@ -674,6 +732,7 @@ pub fn probe_media_summary(video_path: &Path) -> Result<(MediaContainerValidatio
     let mut height = None;
     let mut fps = None;
     let mut video_time_base = None;
+    let mut rotation = None;
     let mut audio_tracks = Vec::new();
 
     if let Some(streams) = parsed.streams {
@@ -712,6 +771,7 @@ pub fn probe_media_summary(video_path: &Path) -> Result<(MediaContainerValidatio
                         .and_then(parse_frame_rate)
                         .or_else(|| s.r_frame_rate.as_deref().and_then(parse_frame_rate));
                     video_time_base = s.time_base.as_deref().and_then(parse_time_base_den);
+                    rotation = extract_stream_rotation(s.side_data_list.as_deref(), s.tags.as_ref());
                 }
                 Some("audio") => {
                     let codec = s.codec_name.clone().unwrap_or_else(|| "unknown".to_string());
@@ -752,6 +812,7 @@ pub fn probe_media_summary(video_path: &Path) -> Result<(MediaContainerValidatio
         video_time_base,
         file_size_bytes,
         bit_rate,
+        rotation,
         error_message: if has_video || has_audio {
             None
         } else {

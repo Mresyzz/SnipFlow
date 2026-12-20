@@ -47,6 +47,7 @@ export interface MediaContainerValidation {
   video_time_base?: number | null;
   file_size_bytes?: number | null;
   bit_rate?: number | null;
+  rotation?: number | null;
   error_message?: string;
 }
 

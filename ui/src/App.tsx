@@ -1,4 +1,4 @@
-import React, { useState, useCallback, useEffect, useRef } from "react";
+import React, { useState, useCallback, useEffect, useMemo, useRef } from "react";
 import { DropZone } from "./components/DropZone";
 import { VideoPlayer } from "./components/VideoPlayer";
 import { TimelineCanvas } from "./components/TimelineCanvas";
@@ -35,6 +35,7 @@ import {
   formatSegmentsCsv,
   formatYouTubeChapters,
   insertSegmentSorted,
+  invertActiveSegments,
   isAudioOnlyFileName,
   isSupportedVideoFileName,
   loadSavedPrefs,
@@ -149,6 +150,9 @@ export const App: React.FC = () => {
   const [containerFormat, setContainerFormat] = useState<ContainerFormat>(
     initialPrefsRef.current.containerFormat
   );
+  const [normalizeAudio, setNormalizeAudio] = useState<boolean>(
+    initialPrefsRef.current.normalizeAudio
+  );
   const [isCalibrating, setIsCalibrating] = useState<boolean>(false);
   const [inspectionData, setInspectionData] = useState<MediaInspection | null>(null);
   const [isInspectorOpen, setIsInspectorOpen] = useState<boolean>(false);
@@ -214,9 +218,19 @@ export const App: React.FC = () => {
       silencePaddingSec,
       isMagneticSnapEnabled,
       containerFormat,
+      normalizeAudio,
       volume,
     });
-  }, [cutMode, noiseDb, minSilenceDuration, silencePaddingSec, isMagneticSnapEnabled, containerFormat, volume]);
+  }, [
+    cutMode,
+    noiseDb,
+    minSilenceDuration,
+    silencePaddingSec,
+    isMagneticSnapEnabled,
+    containerFormat,
+    normalizeAudio,
+    volume,
+  ]);
 
   useEffect(() => {
     return () => {
@@ -1384,6 +1398,32 @@ export const App: React.FC = () => {
 
   const canResetClips = duration > 0 && !areSegmentListsEqual(activeSegments, [[0, duration]]);
 
+  const invertedPreviewSegments = useMemo(
+    () => (duration > 0 ? invertActiveSegments(activeSegments, duration, 0.15) : []),
+    [activeSegments, duration]
+  );
+  const canInvertClips =
+    duration > 0 && activeSegments.length > 0 && invertedPreviewSegments.length > 0;
+
+  const handleInvertSegments = useCallback(() => {
+    if (duration <= 0 || !canInvertClips) return;
+    pushUndoSnapshot(activeSegments);
+    setActiveSegments(invertedPreviewSegments);
+    setSelectedClipIndex(0);
+    setInPoint(invertedPreviewSegments[0][0]);
+    setOutPoint(invertedPreviewSegments[0][1]);
+    setCurrentTime(invertedPreviewSegments[0][0]);
+    setStatusKey("status.invertedClips", { count: invertedPreviewSegments.length });
+    setStatusTone("idle");
+  }, [
+    duration,
+    canInvertClips,
+    activeSegments,
+    invertedPreviewSegments,
+    pushUndoSnapshot,
+    setStatusKey,
+  ]);
+
   const handleResetToFullClip = useCallback(() => {
     if (duration <= 0 || !canResetClips) return;
     pushUndoSnapshot(activeSegments);
@@ -1440,6 +1480,7 @@ export const App: React.FC = () => {
           end,
           outputPath: defaultOutput,
           cutMode,
+          normalizeAudio,
         });
 
         setStatusKey("status.exportedCutIn", { ms: res.elapsed_ms.toFixed(0) });
@@ -1479,6 +1520,7 @@ export const App: React.FC = () => {
     customOutputDir,
     cutMode,
     effectiveExportFormat,
+    normalizeAudio,
     pushToast,
     setStatusKey,
     t,
@@ -1538,6 +1580,7 @@ export const App: React.FC = () => {
           cutMode,
           containerFormat: containerFormat === "auto" ? null : containerFormat,
           exportNle,
+          normalizeAudio,
         });
         setBatchQueueResult(res);
         setStatusKey(res.cancelled ? "status.exportCancelled" : "status.batchExported", {
@@ -1579,6 +1622,7 @@ export const App: React.FC = () => {
       silencePaddingSec,
       cutMode,
       containerFormat,
+      normalizeAudio,
       pushToast,
       setStatusKey,
       t,
@@ -1605,6 +1649,7 @@ export const App: React.FC = () => {
           outputDirOverride: customOutputDir,
           cutMode,
           containerFormat: effectiveExportFormat === "auto" ? null : effectiveExportFormat,
+          normalizeAudio,
         });
 
         deleteClipDraft(filePath);
@@ -1648,6 +1693,7 @@ export const App: React.FC = () => {
     customOutputDir,
     cutMode,
     effectiveExportFormat,
+    normalizeAudio,
     pushToast,
     setStatusKey,
     t,
@@ -1679,6 +1725,7 @@ export const App: React.FC = () => {
           segments: activeSegments,
           outputPathOverride,
           cutMode,
+          normalizeAudio,
         });
 
         deleteClipDraft(filePath);
@@ -1725,6 +1772,7 @@ export const App: React.FC = () => {
     customOutputDir,
     cutMode,
     effectiveExportFormat,
+    normalizeAudio,
     pushToast,
     setStatusKey,
     t,
@@ -1997,6 +2045,7 @@ export const App: React.FC = () => {
             outputPathOverride,
             trackIndex: selectedTrackIndex,
             formatOverride: format,
+            normalizeAudio,
           });
 
           setStatusKey("status.audioExtracted", { ms: res.elapsed_ms.toFixed(0) });
@@ -2036,6 +2085,7 @@ export const App: React.FC = () => {
       outPoint,
       selectedTrackIndex,
       customOutputDir,
+      normalizeAudio,
       pushToast,
       setStatusKey,
       t,
@@ -2187,6 +2237,7 @@ export const App: React.FC = () => {
     },
     selectPrevClip: () => handleSelectAdjacentSegment(-1),
     selectNextClip: () => handleSelectAdjacentSegment(1),
+    invertSegments: handleInvertSegments,
   });
 
   const fileNameOnly = filePath ? filePath.split(/[/\\]/).pop() : null;
@@ -2524,6 +2575,7 @@ export const App: React.FC = () => {
               activeSegmentCount={activeSegments.length}
               selectionDurationSec={selectionDurationSec}
               containerFormat={containerFormat}
+              normalizeAudio={normalizeAudio}
               customOutputDir={customOutputDir}
               onExportCut={handleExport}
               onSeamlessMerge={handleSeamlessMerge}
@@ -2541,6 +2593,7 @@ export const App: React.FC = () => {
                 });
                 setStatusTone("idle");
               }}
+              onToggleNormalizeAudio={() => setNormalizeAudio((prev) => !prev)}
               onSelectOutputDir={handleSelectOutputDir}
               onClearOutputDir={handleClearOutputDir}
             />
@@ -2720,9 +2773,11 @@ export const App: React.FC = () => {
                 undoCount={undoStack.length}
                 redoCount={redoStack.length}
                 canResetClips={canResetClips}
+                canInvertClips={canInvertClips}
                 onUndo={handleUndo}
                 onRedo={handleRedo}
                 onResetToFullClip={handleResetToFullClip}
+                onInvertSegments={handleInvertSegments}
                 onAutoCalibrateNoiseFloor={handleAutoCalibrateNoiseFloor}
                 onSelectTrack={handleSelectTrack}
                 onToggleMagneticSnap={() => setIsMagneticSnapEnabled((prev) => !prev)}

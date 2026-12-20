@@ -1,10 +1,10 @@
 use snipflow::{
     batch_export_segments_with_progress, build_audio_concat_filter_script,
-    build_highlight_segments, check_keyframe_alignment, clear_logs,
-    compute_waveform_peaks_from_pcm_s16le, export_cmx3600_edl_with_mode,
-    export_fcpxml_full, export_segments_csv, extract_merged_audio_segments,
-    find_nearest_keyframe, find_next_gop_boundary, format_utc_timestamp,
-    generate_cmx3600_edl_string, generate_cmx3600_edl_string_with_mode, generate_fcpxml_string,
+    build_audio_concat_filter_script_with_options, build_highlight_segments,
+    check_keyframe_alignment, clear_logs, compute_waveform_peaks_from_pcm_s16le,
+    export_cmx3600_edl_with_mode, export_fcpxml_full, export_segments_csv,
+    extract_merged_audio_segments, extract_stream_rotation, find_nearest_keyframe,
+    find_next_gop_boundary, format_utc_timestamp, generate_cmx3600_edl_string, generate_cmx3600_edl_string_with_mode, generate_fcpxml_string,
     generate_fcpxml_string_full, generate_fcpxml_string_with_meta, generate_segments_csv_string,
     generate_youtube_chapters_string, get_logs_snapshot, init_logging, invert_silence,
     invert_silence_with_padding, invert_silence_with_padding_and_filter, is_attached_pic_stream,
@@ -763,4 +763,67 @@ fn test_youtube_chapters_and_segments_csv_roundtrip() {
     let disk_parsed = parse_segments_csv_str(&std::fs::read_to_string(&csv_path).unwrap(), 0.0);
     assert_eq!(disk_parsed, short_segs);
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_extract_stream_rotation_side_data_and_tags() {
+    let side_neg90 = vec![serde_json::json!({
+        "side_data_type": "Display Matrix",
+        "rotation": -90
+    })];
+    assert_eq!(extract_stream_rotation(Some(&side_neg90), None), Some(270));
+
+    let side_pos90_float = vec![serde_json::json!({
+        "side_data_type": "Display Matrix",
+        "rotation": 90.0
+    })];
+    assert_eq!(
+        extract_stream_rotation(Some(&side_pos90_float), None),
+        Some(90)
+    );
+
+    let side_str_180 = vec![serde_json::json!({ "rotation": "-180" })];
+    assert_eq!(extract_stream_rotation(Some(&side_str_180), None), Some(180));
+
+    let side_zero = vec![serde_json::json!({ "rotation": 360 })];
+    assert_eq!(extract_stream_rotation(Some(&side_zero), None), None);
+
+    let tag_rotate = serde_json::json!({ "rotate": "90" });
+    assert_eq!(extract_stream_rotation(None, Some(&tag_rotate)), Some(90));
+
+    let tag_zero = serde_json::json!({ "ROTATE": "0" });
+    assert_eq!(extract_stream_rotation(None, Some(&tag_zero)), None);
+    assert_eq!(extract_stream_rotation(None, None), None);
+}
+
+#[test]
+fn test_audio_concat_filter_script_normalize_option() {
+    let segs = vec![(0.5, 2.0), (4.0, 6.5)];
+    let plain = build_audio_concat_filter_script_with_options(&segs, 0, false).unwrap();
+    assert!(!plain.contains("loudnorm"));
+    assert!(plain.ends_with("concat=n=2:v=0:a=1[aout]"));
+
+    let norm = build_audio_concat_filter_script_with_options(&segs, 0, true).unwrap();
+    assert!(norm.contains("afade=t=in:st=0:d=0.010"));
+    assert!(norm.ends_with("concat=n=2:v=0:a=1,loudnorm=I=-16:TP=-1.5:LRA=11[aout]"));
+}
+
+#[test]
+fn test_media_container_validation_rotation_serde_compat() {
+    let legacy_json = r#"{
+        "is_valid": true,
+        "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+        "duration": 12.5,
+        "has_video": true,
+        "has_audio": true,
+        "video_codec": "h264",
+        "audio_codec": "aac",
+        "width": 1920,
+        "height": 1080,
+        "error_message": null
+    }"#;
+    let parsed: MediaContainerValidation =
+        serde_json::from_str(legacy_json).expect("legacy MediaContainerValidation JSON must parse");
+    assert_eq!(parsed.rotation, None);
+    assert_eq!(parsed.width, Some(1920));
 }

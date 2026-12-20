@@ -461,6 +461,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               id="player-timecode-input"
               name="playerTimecode"
               ref={timecodeInputRef}
+              autoFocus
               type="text"
               value={timecodeInput}
               onChange={(e) => setTimecodeInput(e.target.value)}
@@ -494,7 +495,10 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                 e.stopPropagation();
                 setTimecodeInput(formatTimecode(currentTime, duration >= 3600));
                 setIsEditingTimecode(true);
-                requestAnimationFrame(() => timecodeInputRef.current?.select());
+                requestAnimationFrame(() => {
+                  timecodeInputRef.current?.focus();
+                  timecodeInputRef.current?.select();
+                });
               }}
               aria-label={t("player.jumpTimecodeAria")}
               title={t("player.jumpTimecodeTitle")}

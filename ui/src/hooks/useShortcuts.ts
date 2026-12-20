@@ -30,6 +30,7 @@ interface ShortcutActions {
   deleteCurrentClip?: () => void;
   selectPrevClip?: () => void;
   selectNextClip?: () => void;
+  invertSegments?: () => void;
 }
 
 export function useShortcuts({
@@ -62,6 +63,7 @@ export function useShortcuts({
   deleteCurrentClip,
   selectPrevClip,
   selectNextClip,
+  invertSegments,
 }: ShortcutActions) {
   useEffect(() => {
     if (!enabled) return;
@@ -161,7 +163,11 @@ export function useShortcuts({
           break;
         case "KeyI":
           e.preventDefault();
-          markIn();
+          if (e.shiftKey && invertSegments) {
+            invertSegments();
+          } else {
+            markIn();
+          }
           break;
         case "KeyO":
           e.preventDefault();
@@ -311,5 +317,6 @@ export function useShortcuts({
     deleteCurrentClip,
     selectPrevClip,
     selectNextClip,
+    invertSegments,
   ]);
 }

@@ -115,6 +115,8 @@ where
     Ok(())
 }
 
+const LOUDNORM_FILTER: &str = "loudnorm=I=-16:TP=-1.5:LRA=11";
+
 fn export_single_segment_with_mode(
     video_path: &Path,
     start: f64,
@@ -293,7 +295,11 @@ fn push_audio_encoder_args(
             }
         }
         _ => {
-            cmd.args(["-c:a", "copy"]);
+            if allow_copy {
+                cmd.args(["-c:a", "copy"]);
+            } else {
+                cmd.args(["-c:a", "aac", "-b:a", "128k"]);
+            }
         }
     }
 }
@@ -308,6 +314,8 @@ struct CutMediaMeta<'a> {
     video_profile: Option<&'a str>,
     audio_codec: Option<&'a str>,
     video_time_base: Option<u32>,
+    rotation: Option<i32>,
+    normalize_audio: bool,
 }
 
 impl<'a> CutMediaMeta<'a> {
@@ -318,9 +326,16 @@ impl<'a> CutMediaMeta<'a> {
                 video_profile: v.video_profile.as_deref(),
                 audio_codec: v.audio_codec.as_deref(),
                 video_time_base: v.video_time_base,
+                rotation: v.rotation,
+                normalize_audio: false,
             },
             None => Self::default(),
         }
+    }
+
+    fn with_normalize(mut self, normalize_audio: bool) -> Self {
+        self.normalize_audio = normalize_audio;
+        self
     }
 }
 
@@ -418,6 +433,9 @@ fn execute_single_cut_with_meta(
         cmd.args(["-y", "-ss", &start_str, "-i"]);
         cmd.arg(video_path);
         cmd.args(["-t", &duration_str, "-map", "0:a:0?", "-vn"]);
+        if meta.normalize_audio {
+            cmd.args(["-af", LOUDNORM_FILTER]);
+        }
         push_audio_encoder_args(&mut cmd, &ext, meta.audio_codec, false);
         cmd.args(["-avoid_negative_ts", "make_zero"]);
         cmd.arg(output_path);
@@ -439,6 +457,11 @@ fn execute_single_cut_with_meta(
                 "-deadline", "realtime",
                 "-cpu-used", "4",
                 "-pix_fmt", "yuv420p",
+            ]);
+            if meta.normalize_audio && meta.audio_codec.is_some() {
+                cmd.args(["-af", LOUDNORM_FILTER]);
+            }
+            cmd.args([
                 "-c:a", "libopus",
                 "-avoid_negative_ts", "make_zero",
             ]);
@@ -458,6 +481,9 @@ fn execute_single_cut_with_meta(
                 }
             }
             if meta.audio_codec.is_some() {
+                if meta.normalize_audio {
+                    cmd.args(["-af", LOUDNORM_FILTER]);
+                }
                 cmd.args(["-c:a", "aac", "-b:a", "128k"]);
             }
             cmd.args(["-avoid_negative_ts", "make_zero"]);
@@ -476,7 +502,7 @@ fn execute_single_cut_with_meta(
     Ok(())
 }
 
-// Smart-GOP head re-encode is H.264-only (outside WebM); fall back to stream copy otherwise.
+// Smart-GOP head re-encode is H.264-only (outside WebM) and skips rotated streams to prevent concat mismatch.
 fn execute_hybrid_smart_cut_with_meta(
     video_path: &Path,
     start: f64,
@@ -491,7 +517,11 @@ fn execute_hybrid_smart_cut_with_meta(
         .map(|c| c.eq_ignore_ascii_case("h264"))
         .unwrap_or(false);
 
-    if !is_h264 || is_webm_container(output_path) || is_audio_only_ext(&output_ext_lower(output_path)) {
+    if !is_h264
+        || meta.rotation.is_some()
+        || is_webm_container(output_path)
+        || is_audio_only_ext(&output_ext_lower(output_path))
+    {
         return execute_single_cut_with_meta(
             video_path,
             start,
@@ -502,6 +532,9 @@ fn execute_hybrid_smart_cut_with_meta(
             cancel_flag,
         );
     }
+
+    // Never apply half-clip loudness normalization on partial-head Smart-GOP cuts
+    let meta = meta.with_normalize(false);
 
     // Check if `start` is already aligned to a keyframe within 18ms
     let is_start_aligned = keyframes.iter().any(|&kf| (kf - start).abs() < 0.018);
@@ -628,12 +661,13 @@ fn execute_hybrid_smart_cut_with_meta(
     Ok(())
 }
 
-pub fn lossless_cut_with_mode_cancellable(
+pub fn lossless_cut_with_options(
     video_path: &Path,
     start: f64,
     end: f64,
     output_path: &Path,
     mode: CutMode,
+    normalize_audio: bool,
     cancel_flag: Option<&AtomicBool>,
 ) -> Result<()> {
     if !video_path.exists() {
@@ -654,6 +688,20 @@ pub fn lossless_cut_with_mode_cancellable(
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
         }
+    }
+
+    if is_audio_only_ext(&output_ext_lower(output_path)) && normalize_audio {
+        let validation = probe_media_summary(video_path).ok().map(|(v, _)| v);
+        let meta = CutMediaMeta::from_validation(validation.as_ref()).with_normalize(true);
+        return execute_single_cut_with_meta(
+            video_path,
+            start,
+            end,
+            output_path,
+            true,
+            meta,
+            cancel_flag,
+        );
     }
 
     match mode {
@@ -682,7 +730,7 @@ pub fn lossless_cut_with_mode_cancellable(
         }
         CutMode::ExactFrame => {
             let validation = probe_media_summary(video_path).ok().map(|(v, _)| v);
-            let meta = CutMediaMeta::from_validation(validation.as_ref());
+            let meta = CutMediaMeta::from_validation(validation.as_ref()).with_normalize(normalize_audio);
             execute_single_cut_with_meta(
                 video_path,
                 start,
@@ -694,6 +742,17 @@ pub fn lossless_cut_with_mode_cancellable(
             )
         }
     }
+}
+
+pub fn lossless_cut_with_mode_cancellable(
+    video_path: &Path,
+    start: f64,
+    end: f64,
+    output_path: &Path,
+    mode: CutMode,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<()> {
+    lossless_cut_with_options(video_path, start, end, output_path, mode, false, cancel_flag)
 }
 
 pub fn lossless_cut_with_mode(
@@ -774,11 +833,12 @@ pub fn invert_silence_with_padding(
     invert_silence_with_padding_and_filter(silence_intervals, total_duration, padding_sec, 0.0)
 }
 
-pub fn seamless_merge_with_progress<F>(
+pub fn seamless_merge_with_options<F>(
     video_path: &Path,
     segments: &[(f64, f64)],
     output_path: &Path,
     mode: CutMode,
+    normalize_audio: bool,
     cancel_flag: Option<&AtomicBool>,
     on_progress: F,
 ) -> Result<()>
@@ -801,7 +861,15 @@ where
 
     if segments.len() == 1 {
         let (s, e) = segments[0];
-        lossless_cut_with_mode_cancellable(video_path, s, e, output_path, mode, cancel_flag)?;
+        lossless_cut_with_options(
+            video_path,
+            s,
+            e,
+            output_path,
+            mode,
+            normalize_audio,
+            cancel_flag,
+        )?;
         if is_cancelled(cancel_flag) {
             return Err(SnipFlowError::Cancelled);
         }
@@ -823,10 +891,19 @@ where
     };
 
     if is_audio_only_ext(ext_str)
-        && (mode == CutMode::ExactFrame || validation.as_ref().is_some_and(|v| !v.has_video))
+        && (normalize_audio
+            || mode == CutMode::ExactFrame
+            || validation.as_ref().is_some_and(|v| !v.has_video))
     {
         let valid_total = segments.iter().filter(|&&(s, e)| e > s).count().max(1);
-        extract_merged_audio_segments(video_path, segments, output_path, Some(0), cancel_flag)?;
+        extract_merged_audio_segments_with_options(
+            video_path,
+            segments,
+            output_path,
+            Some(0),
+            normalize_audio,
+            cancel_flag,
+        )?;
         on_progress(valid_total, valid_total);
         return Ok(());
     }
@@ -836,7 +913,7 @@ where
     } else {
         Vec::new()
     };
-    let meta = CutMediaMeta::from_validation(validation.as_ref());
+    let meta = CutMediaMeta::from_validation(validation.as_ref()).with_normalize(normalize_audio);
 
     if is_cancelled(cancel_flag) {
         return Err(SnipFlowError::Cancelled);
@@ -929,6 +1006,28 @@ where
     Ok(())
 }
 
+pub fn seamless_merge_with_progress<F>(
+    video_path: &Path,
+    segments: &[(f64, f64)],
+    output_path: &Path,
+    mode: CutMode,
+    cancel_flag: Option<&AtomicBool>,
+    on_progress: F,
+) -> Result<()>
+where
+    F: Fn(usize, usize) + Sync,
+{
+    seamless_merge_with_options(
+        video_path,
+        segments,
+        output_path,
+        mode,
+        false,
+        cancel_flag,
+        on_progress,
+    )
+}
+
 pub fn seamless_merge_with_mode(
     video_path: &Path,
     segments: &[(f64, f64)],
@@ -992,13 +1091,14 @@ pub fn extract_frame_snapshot(
     Ok(())
 }
 
-pub fn batch_export_segments_with_progress<F>(
+pub fn batch_export_segments_with_options<F>(
     video_path: &Path,
     segments: &[(f64, f64)],
     output_dir: &Path,
     prefix: &str,
     container_ext: &str,
     mode: CutMode,
+    normalize_audio: bool,
     cancel_flag: Option<&AtomicBool>,
     on_progress: F,
 ) -> Result<Vec<PathBuf>>
@@ -1019,17 +1119,23 @@ where
 
     std::fs::create_dir_all(output_dir)?;
 
-    let cached_keyframes = if mode == CutMode::SmartCopy {
+    let effective_mode = if is_audio_only_ext(container_ext) && normalize_audio {
+        CutMode::ExactFrame
+    } else {
+        mode
+    };
+
+    let cached_keyframes = if effective_mode == CutMode::SmartCopy {
         get_keyframes(video_path).unwrap_or_default()
     } else {
         Vec::new()
     };
-    let validation = if mode != CutMode::StreamCopy {
+    let validation = if effective_mode != CutMode::StreamCopy {
         probe_media_summary(video_path).ok().map(|(v, _)| v)
     } else {
         None
     };
-    let meta = CutMediaMeta::from_validation(validation.as_ref());
+    let meta = CutMediaMeta::from_validation(validation.as_ref()).with_normalize(normalize_audio);
 
     if is_cancelled(cancel_flag) {
         return Err(SnipFlowError::Cancelled);
@@ -1069,7 +1175,7 @@ where
                 start,
                 end,
                 clip_path,
-                mode,
+                effective_mode,
                 &cached_keyframes,
                 meta,
                 cancel_flag,
@@ -1079,6 +1185,32 @@ where
     )?;
 
     Ok(jobs.into_iter().map(|(_, _, path)| path).collect())
+}
+
+pub fn batch_export_segments_with_progress<F>(
+    video_path: &Path,
+    segments: &[(f64, f64)],
+    output_dir: &Path,
+    prefix: &str,
+    container_ext: &str,
+    mode: CutMode,
+    cancel_flag: Option<&AtomicBool>,
+    on_progress: F,
+) -> Result<Vec<PathBuf>>
+where
+    F: Fn(usize, usize) + Sync,
+{
+    batch_export_segments_with_options(
+        video_path,
+        segments,
+        output_dir,
+        prefix,
+        container_ext,
+        mode,
+        false,
+        cancel_flag,
+        on_progress,
+    )
 }
 
 pub fn batch_export_segments_with_mode(
@@ -1101,9 +1233,10 @@ pub fn batch_export_segments_with_mode(
     )
 }
 
-pub fn build_audio_concat_filter_script(
+pub fn build_audio_concat_filter_script_with_options(
     segments: &[(f64, f64)],
     track_index: usize,
+    normalize_audio: bool,
 ) -> Option<String> {
     let valid: Vec<(f64, f64)> = segments
         .iter()
@@ -1130,16 +1263,31 @@ pub fn build_audio_concat_filter_script(
         }
         labels.push_str(&format!("[a{idx}]"));
     }
-    parts.push(format!("{labels}concat=n={}:v=0:a=1[aout]", valid.len()));
+    if normalize_audio {
+        parts.push(format!(
+            "{labels}concat=n={}:v=0:a=1,{LOUDNORM_FILTER}[aout]",
+            valid.len()
+        ));
+    } else {
+        parts.push(format!("{labels}concat=n={}:v=0:a=1[aout]", valid.len()));
+    }
     Some(parts.join(";"))
 }
 
-pub fn extract_audio_stream_cancellable(
+pub fn build_audio_concat_filter_script(
+    segments: &[(f64, f64)],
+    track_index: usize,
+) -> Option<String> {
+    build_audio_concat_filter_script_with_options(segments, track_index, false)
+}
+
+pub fn extract_audio_stream_with_options(
     video_path: &Path,
     start: Option<f64>,
     end: Option<f64>,
     output_path: &Path,
     track_index: Option<usize>,
+    normalize_audio: bool,
     cancel_flag: Option<&AtomicBool>,
 ) -> Result<()> {
     if !video_path.exists() {
@@ -1180,7 +1328,10 @@ pub fn extract_audio_stream_cancellable(
     cmd.args(["-map", &map_arg, "-vn"]);
 
     let ext = output_ext_lower(output_path);
-    let source_codec = if ext == "m4a" || ext == "aac" {
+    if normalize_audio {
+        cmd.args(["-af", LOUDNORM_FILTER]);
+    }
+    let source_codec = if !normalize_audio && (ext == "m4a" || ext == "aac") {
         probe_media_summary(video_path).ok().and_then(|(_, tracks)| {
             let target_idx = track_index.unwrap_or(0);
             tracks
@@ -1192,7 +1343,7 @@ pub fn extract_audio_stream_cancellable(
     } else {
         None
     };
-    push_audio_encoder_args(&mut cmd, &ext, source_codec.as_deref(), true);
+    push_audio_encoder_args(&mut cmd, &ext, source_codec.as_deref(), !normalize_audio);
 
     cmd.arg(output_path);
 
@@ -1209,11 +1360,31 @@ pub fn extract_audio_stream_cancellable(
     Ok(())
 }
 
-pub fn extract_merged_audio_segments(
+pub fn extract_audio_stream_cancellable(
+    video_path: &Path,
+    start: Option<f64>,
+    end: Option<f64>,
+    output_path: &Path,
+    track_index: Option<usize>,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<()> {
+    extract_audio_stream_with_options(
+        video_path,
+        start,
+        end,
+        output_path,
+        track_index,
+        false,
+        cancel_flag,
+    )
+}
+
+pub fn extract_merged_audio_segments_with_options(
     video_path: &Path,
     segments: &[(f64, f64)],
     output_path: &Path,
     track_index: Option<usize>,
+    normalize_audio: bool,
     cancel_flag: Option<&AtomicBool>,
 ) -> Result<()> {
     if !video_path.exists() {
@@ -1235,17 +1406,20 @@ pub fn extract_merged_audio_segments(
     }
     if valid.len() == 1 {
         let (s, e) = valid[0];
-        return extract_audio_stream_cancellable(
+        return extract_audio_stream_with_options(
             video_path,
             Some(s),
             Some(e),
             output_path,
             track_index,
+            normalize_audio,
             cancel_flag,
         );
     }
 
-    let Some(script) = build_audio_concat_filter_script(&valid, track_index.unwrap_or(0)) else {
+    let Some(script) =
+        build_audio_concat_filter_script_with_options(&valid, track_index.unwrap_or(0), normalize_audio)
+    else {
         return Err(SnipFlowError::InvalidTimeRange { start: 0.0, end: 0.0 });
     };
 
@@ -1318,6 +1492,9 @@ pub fn extract_merged_audio_segments(
         cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0", "-i"]);
         cmd.arg(&concat_list_path);
         cmd.arg("-vn");
+        if normalize_audio {
+            cmd.args(["-af", LOUDNORM_FILTER]);
+        }
         push_audio_encoder_args(&mut cmd, &ext, None, false);
         cmd.arg(&abs_out);
 
@@ -1334,6 +1511,23 @@ pub fn extract_merged_audio_segments(
     }
 
     Ok(())
+}
+
+pub fn extract_merged_audio_segments(
+    video_path: &Path,
+    segments: &[(f64, f64)],
+    output_path: &Path,
+    track_index: Option<usize>,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<()> {
+    extract_merged_audio_segments_with_options(
+        video_path,
+        segments,
+        output_path,
+        track_index,
+        false,
+        cancel_flag,
+    )
 }
 
 pub fn extract_audio_stream(

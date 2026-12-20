@@ -25,7 +25,7 @@
 
 | 模式 | 速度 | 精度 | 重编码范围 | 适用场景 |
 | :--- | :--- | :--- | :--- | :--- |
-| **智能剪辑** (`smart_copy`) | 快 | 入出点精确到帧 | 仅重编码开头到下一 I-frame 的半截 GOP | 日常剪辑默认推荐 |
+| **智能剪辑** (`smart_copy`) | 快 | 入出点精确到帧 | 仅重编码开头到下一 I-frame 的半截 GOP（旋转画面自动退回无损直切防错位） | 日常剪辑默认推荐 |
 | **无损直切** (`stream_copy`) | 秒级 (`-c copy`) | 对齐关键帧 | 不重编码 | 录播按关键帧快速裁切 |
 | **逐帧精确** (`exact_frame`) | 适中 | 逐帧精确 | 全程重编码 (`libx264` CRF 18 / `libvpx-vp9`) | VFR 异常源或卡死单帧 |
 
@@ -38,7 +38,7 @@
 - **高光、章节与专业工程互通**：
   - 结合频段响度峰值（`120Hz–6000Hz`）和关键帧画面突变（`-skip_frame nokey`）标记候选高光并生成集锦片段。
   - 导出按真实帧率量化对齐的 **FCPXML v1.9**（23.976 / 29.97 / 59.94 及整数帧率，纯音频自动标记 `hasVideo="0"`）与 **CMX 3600 `.edl`**。
-  - 支持一键复制 **YouTube/B站 章节时间戳**、导出/导入兼容 LosslessCut 的 **CSV 切点标记**（支持 `Ctrl+Z` 撤销）；合并干净音轨自动应用 10ms 微淡入淡出消除切点爆音，支持单帧截图（`.jpg`）。
+  - 支持一键复制 **YouTube/B站 章节时间戳**、导出/导入兼容 LosslessCut 的 **CSV 切点标记**（支持 `Ctrl+Z` 撤销）、一键反选保留/删掉片段（`Shift + I`），支持在精确模式/纯音频导出时启用 `-16 LUFS` 响度均衡与 10ms 消爆音微淡入淡出，并支持单帧截图（`.jpg`）。
 
 ## 安装方式
 
@@ -72,9 +72,10 @@ snipflow video.mp4                                                # 直接在桌
 snipflow --info input.mp4 --json                                  # 检查编码流、时长与关键帧信息
 snipflow --cut input.mp4 00:12.5 01:05.0 out.mp4 --mode smart     # 按秒数或 HH:MM:SS 裁剪指定区间
 snipflow --cli input.mp4 output.mp4 --padding 0.12 --mode smart   # 单文件命令行自动去静音
-snipflow --batch ./raw --out-dir ./out --db -32 --padding 0.06 --mode smart --nle
+snipflow --cli input.mp4 output.mp4 --segments cuts.csv --chapters --mode exact --normalize
+snipflow --batch ./raw --out-dir ./out --db -32 --padding 0.06 --mode smart --nle --chapters
 snipflow --snapshot input.mp4 00:12.5 frame.jpg
-snipflow --audio input.mp4 audio.m4a
+snipflow --audio input.mp4 audio.m4a --normalize
 snipflow --version
 ```
 
@@ -93,6 +94,7 @@ snipflow --version
 | `I` / `O` | 设入点 / 出点 |
 | `X` | 在指针处切分片段 |
 | `G` | 与下一片段合并 |
+| `Shift + I` | 反选保留与删除片段 |
 | `Delete` / `Backspace` | 移除选中片段 |
 | `[` / `]` | 切换上一个 / 下一个有效片段 |
 | `H` | 跳到下一高光时刻 |

@@ -38,6 +38,7 @@ const SHORTCUT_GROUPS: ShortcutGroup[] = [
       { keys: ["O"], labelKey: "shortcuts.item.markOut" },
       { keys: ["X"], labelKey: "shortcuts.item.split" },
       { keys: ["G"], labelKey: "shortcuts.item.mergeNext" },
+      { keys: ["Shift", "I"], labelKey: "shortcuts.item.invertClips" },
       { keys: ["Del", "⌫"], labelKey: "shortcuts.item.removeClip" },
       { keys: ["[", "]"], labelKey: "shortcuts.item.jumpClip" },
       { keys: ["H"], labelKey: "shortcuts.item.nextHighlight" },

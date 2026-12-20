@@ -7,10 +7,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Instant;
 use snipflow::{
-    detect_silence, export_cmx3600_edl_with_mode, export_fcpxml_full, get_duration,
-    get_keyframes, invert_silence_with_padding_and_filter, lossless_cut_with_mode,
-    parse_time_spec, probe_audio_volume, probe_media_summary, seamless_merge_with_mode,
-    unique_output_path, CutMode,
+    detect_silence, export_cmx3600_edl_with_mode, export_fcpxml_full,
+    extract_audio_stream_with_options, generate_youtube_chapters_string, get_duration,
+    get_keyframes, invert_silence_with_padding_and_filter, lossless_cut_with_options,
+    parse_segments_csv_str, parse_time_spec, probe_audio_volume, probe_media_summary,
+    seamless_merge_with_options, unique_output_path, CutMode,
 };
 
 #[cfg(target_os = "windows")]
@@ -84,6 +85,20 @@ fn export_cli_nle(video_path: &Path, active: &[(f64, f64)], duration: f64, out_d
     );
 }
 
+fn export_cli_chapters(video_path: &Path, active: &[(f64, f64)], out_dir: &Path) {
+    let chapters = generate_youtube_chapters_string(active);
+    if chapters.is_empty() {
+        return;
+    }
+    let stem = video_path.file_stem().unwrap_or_default().to_string_lossy();
+    let chapters_file = out_dir.join(format!("{stem}_chapters.txt"));
+    if let Err(e) = std::fs::write(&chapters_file, format!("{chapters}\n")) {
+        eprintln!("[!] Failed to write chapters file {}: {e}", chapters_file.display());
+    } else {
+        println!("Saved chapters -> {}", chapters_file.display());
+    }
+}
+
 fn print_cli_help() {
     println!("SnipFlow v{} - Media clipper and silence remover", env!("CARGO_PKG_VERSION"));
     println!();
@@ -92,19 +107,22 @@ fn print_cli_help() {
     println!("  snipflow --open <file>                           Launch desktop GUI with file loaded");
     println!("  snipflow --info <input> [--json]                 Inspect streams, codecs, and keyframes");
     println!("  snipflow --cut <input> <start> <end> [output]    Trim a specific time range (sec or HH:MM:SS)");
-    println!("  snipflow --cli <input> [output] [options]        Trim silences from a single file");
+    println!("  snipflow --cli <input> [output] [options]        Trim silences or CSV segments from a file");
     println!("  snipflow --batch <dir_or_files...> [options]     Batch trim silences");
     println!("  snipflow --snapshot <input> <time> [output]      Extract frame snapshot (sec or HH:MM:SS)");
-    println!("  snipflow --audio <input> [output.m4a/mp3]        Extract audio stream");
+    println!("  snipflow --audio <input> [output] [--normalize]  Extract audio stream");
     println!("  snipflow --version | -V                          Print version");
     println!();
     println!("OPTIONS (--cli / --batch / --cut):");
     println!("  --out-dir <dir>       Output directory for --batch exports");
+    println!("  --segments <csv>      Import cut intervals from CSV (skips silence detection in --cli)");
     println!("  --db <float>          Silence threshold in dB (default: auto via volumedetect)");
     println!("  --min-silence <sec>   Minimum silence duration in seconds (default: 0.5)");
     println!("  --padding <sec>       Speech margin kept around cuts in seconds (default: 0.06)");
     println!("  --mode <mode>         Cut mode: copy | smart | exact (default: smart)");
+    println!("  --normalize           Normalize audio to -16 LUFS (Exact mode / Audio export)");
     println!("  --nle                 Also export .edl and .fcpxml timelines");
+    println!("  --chapters            Also export _chapters.txt for YouTube chapters");
 }
 
 fn run_info_mode(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
@@ -155,11 +173,16 @@ fn run_info_mode(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             validation.format_name,
             validation.duration,
             if validation.has_video {
+                let rot_note = validation
+                    .rotation
+                    .map(|deg| format!(" (rot {deg}°)"))
+                    .unwrap_or_default();
                 format!(
-                    "{} {}x{} @ {:.3}fps",
+                    "{} {}x{}{} @ {:.3}fps",
                     validation.video_codec.as_deref().unwrap_or("unknown"),
                     validation.width.unwrap_or(0),
                     validation.height.unwrap_or(0),
+                    rot_note,
                     validation.fps.unwrap_or(0.0)
                 )
             } else {
@@ -183,6 +206,7 @@ fn run_info_mode(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 fn run_cut_mode(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut positional: Vec<String> = Vec::new();
     let mut mode = CutMode::SmartCopy;
+    let mut normalize = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -190,6 +214,10 @@ fn run_cut_mode(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "--mode" if i + 1 < args.len() => {
                 mode = parse_cut_mode_arg(&args[i + 1]);
                 i += 2;
+            }
+            "--normalize" => {
+                normalize = true;
+                i += 1;
             }
             arg if arg.starts_with('-') => {
                 return Err(format!("Unknown option for --cut: {arg}").into());
@@ -202,7 +230,7 @@ fn run_cut_mode(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if positional.len() < 3 {
-        return Err("Usage: snipflow --cut <input> <start> <end> [output] [--mode copy|smart|exact]".into());
+        return Err("Usage: snipflow --cut <input> <start> <end> [output] [--mode copy|smart|exact] [--normalize]".into());
     }
 
     let input_path = PathBuf::from(&positional[0]);
@@ -228,7 +256,7 @@ fn run_cut_mode(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let t0 = Instant::now();
-    lossless_cut_with_mode(&input_path, start, end, &raw_output, mode)?;
+    lossless_cut_with_options(&input_path, start, end, &raw_output, mode, normalize, None)?;
     println!(
         "Exported [{:.3}s -> {:.3}s] ({:?}) -> {} in {:.2}ms",
         start,
@@ -240,6 +268,36 @@ fn run_cut_mode(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn run_audio_mode(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let mut positional: Vec<PathBuf> = Vec::new();
+    let mut normalize = false;
+
+    for arg in args {
+        match arg.as_str() {
+            "--normalize" => normalize = true,
+            flag if flag.starts_with('-') => {
+                return Err(format!("Unknown option for --audio: {flag}").into());
+            }
+            path_arg => positional.push(PathBuf::from(path_arg)),
+        }
+    }
+
+    let input_path = positional
+        .first()
+        .cloned()
+        .ok_or("Missing arguments for --audio: snipflow --audio <input> [output.m4a/mp3] [--normalize]")?;
+    let output_path = positional.get(1).cloned().unwrap_or_else(|| {
+        let parent = input_path.parent().unwrap_or_else(|| Path::new("."));
+        let stem = input_path.file_stem().and_then(|s| s.to_str()).unwrap_or("audio");
+        parent.join(format!("{stem}_extracted_audio.m4a"))
+    });
+
+    extract_audio_stream_with_options(&input_path, None, None, &output_path, None, normalize, None)?;
+    log::info!(target: "cli", "Saved audio -> {}", output_path.display());
+    println!("Saved audio -> {}", output_path.display());
+    Ok(())
+}
+
 fn run_cli_mode(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut positional: Vec<PathBuf> = Vec::new();
     let mut custom_db: Option<f64> = None;
@@ -247,6 +305,9 @@ fn run_cli_mode(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut padding_sec: f64 = 0.06;
     let mut mode = CutMode::SmartCopy;
     let mut export_nle = false;
+    let mut export_chapters = false;
+    let mut normalize = false;
+    let mut segments_csv_path: Option<PathBuf> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -275,8 +336,23 @@ fn run_cli_mode(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 mode = parse_cut_mode_arg(&args[i + 1]);
                 i += 2;
             }
+            "--segments" => {
+                if i + 1 >= args.len() {
+                    return Err("Missing CSV file path for --segments".into());
+                }
+                segments_csv_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
             "--nle" => {
                 export_nle = true;
+                i += 1;
+            }
+            "--chapters" => {
+                export_chapters = true;
+                i += 1;
+            }
+            "--normalize" => {
+                normalize = true;
                 i += 1;
             }
             arg if !arg.starts_with('-') => {
@@ -335,42 +411,68 @@ fn run_cli_mode(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         t0.elapsed().as_secs_f64() * 1000.0
     );
 
-    let threshold_db = match custom_db {
-        Some(db) => {
-            println!("Audio threshold (manual): {:.1}dB", db);
-            db
+    let active_segments = if let Some(csv_path) = segments_csv_path {
+        let raw_csv = std::fs::read_to_string(&csv_path).map_err(|e| {
+            format!("Failed to read segments CSV '{}': {e}", csv_path.display())
+        })?;
+        let parsed = parse_segments_csv_str(&raw_csv, duration);
+        if parsed.is_empty() {
+            return Err(format!(
+                "No valid segment ranges parsed from CSV '{}'",
+                csv_path.display()
+            )
+            .into());
         }
-        None => {
-            let profile = probe_audio_volume(&video_path, None)?;
-            println!(
-                "Audio profile: mean {:.1}dB, max {:.1}dB -> threshold {:.1}dB",
-                profile.mean_volume_db, profile.max_volume_db, profile.recommended_silence_db
-            );
-            profile.recommended_silence_db
-        }
-    };
-
-    let t1 = Instant::now();
-    let silence_intervals = detect_silence(&video_path, threshold_db, min_silence)?;
-    println!(
-        "Silences: {} ({:.2}ms)",
-        silence_intervals.len(),
-        t1.elapsed().as_secs_f64() * 1000.0
-    );
-
-    let active_segments = if silence_intervals.is_empty() {
-        vec![(0.0, duration)]
+        println!(
+            "Loaded {} segments from CSV ({})",
+            parsed.len(),
+            csv_path.display()
+        );
+        parsed
     } else {
-        invert_silence_with_padding_and_filter(&silence_intervals, duration, padding_sec, 0.2)
+        let threshold_db = match custom_db {
+            Some(db) => {
+                println!("Audio threshold (manual): {:.1}dB", db);
+                db
+            }
+            None => {
+                let profile = probe_audio_volume(&video_path, None)?;
+                println!(
+                    "Audio profile: mean {:.1}dB, max {:.1}dB -> threshold {:.1}dB",
+                    profile.mean_volume_db, profile.max_volume_db, profile.recommended_silence_db
+                );
+                profile.recommended_silence_db
+            }
+        };
+
+        let t1 = Instant::now();
+        let silence_intervals = detect_silence(&video_path, threshold_db, min_silence)?;
+        println!(
+            "Silences: {} ({:.2}ms)",
+            silence_intervals.len(),
+            t1.elapsed().as_secs_f64() * 1000.0
+        );
+
+        if silence_intervals.is_empty() {
+            vec![(0.0, duration)]
+        } else {
+            invert_silence_with_padding_and_filter(&silence_intervals, duration, padding_sec, 0.2)
+        }
     };
     let t2 = Instant::now();
 
+    let out_dir = output_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if (export_nle || export_chapters) && !active_segments.is_empty() {
+        std::fs::create_dir_all(out_dir)?;
+    }
     if export_nle && !active_segments.is_empty() {
-        let out_dir = output_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
         export_cli_nle(&video_path, &active_segments, duration, out_dir);
+    }
+    if export_chapters && !active_segments.is_empty() {
+        export_cli_chapters(&video_path, &active_segments, out_dir);
     }
 
     if active_segments.len() > 1 {
@@ -387,7 +489,15 @@ fn run_cli_mode(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             mode,
             output_path.display()
         );
-        seamless_merge_with_mode(&video_path, &active_segments, &output_path, mode)?;
+        seamless_merge_with_options(
+            &video_path,
+            &active_segments,
+            &output_path,
+            mode,
+            normalize,
+            None,
+            |_, _| {},
+        )?;
     } else {
         let (cut_start, cut_end) = active_segments
             .first()
@@ -408,7 +518,15 @@ fn run_cli_mode(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             mode,
             output_path.display()
         );
-        lossless_cut_with_mode(&video_path, cut_start, cut_end, &output_path, mode)?;
+        lossless_cut_with_options(
+            &video_path,
+            cut_start,
+            cut_end,
+            &output_path,
+            mode,
+            normalize,
+            None,
+        )?;
     }
 
     let total_ms = t2.elapsed().as_secs_f64() * 1000.0;
@@ -426,6 +544,8 @@ fn run_batch_mode(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut padding_sec: f64 = 0.06;
     let mut mode = CutMode::SmartCopy;
     let mut export_nle = false;
+    let mut export_chapters = false;
+    let mut normalize = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -460,6 +580,14 @@ fn run_batch_mode(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             }
             "--nle" => {
                 export_nle = true;
+                i += 1;
+            }
+            "--chapters" => {
+                export_chapters = true;
+                i += 1;
+            }
+            "--normalize" => {
+                normalize = true;
                 i += 1;
             }
             arg if !arg.starts_with('-') => {
@@ -547,8 +675,19 @@ fn run_batch_mode(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         if export_nle {
             export_cli_nle(video_path, &active, duration, &target_dir);
         }
+        if export_chapters {
+            export_cli_chapters(video_path, &active, &target_dir);
+        }
 
-        let res = seamless_merge_with_mode(video_path, &active, &out_file, mode);
+        let res = seamless_merge_with_options(
+            video_path,
+            &active,
+            &out_file,
+            mode,
+            normalize,
+            None,
+            |_, _| {},
+        );
         match res {
             Ok(()) => {
                 processed_count += 1;
@@ -667,25 +806,11 @@ fn main() {
                 return;
             }
             "--audio" => {
-                if args.len() < 3 {
-                    eprintln!("[!] Missing arguments for --audio: snipflow --audio <input> [output.m4a/mp3]");
-                    std::process::exit(1);
-                }
-                let input_path = PathBuf::from(&args[2]);
-                let output_path = if args.len() > 3 {
-                    PathBuf::from(&args[3])
-                } else {
-                    let parent = input_path.parent().unwrap_or_else(|| Path::new("."));
-                    let stem = input_path.file_stem().and_then(|s| s.to_str()).unwrap_or("audio");
-                    parent.join(format!("{}_extracted_audio.m4a", stem))
-                };
-                if let Err(e) = snipflow::extract_audio_stream(&input_path, None, None, &output_path, None) {
+                if let Err(e) = run_audio_mode(&args[2..]) {
                     log::error!(target: "cli", "Audio extraction failed: {e}");
                     eprintln!("[!] Audio extraction failed: {e}");
                     std::process::exit(1);
                 }
-                log::info!(target: "cli", "Saved audio -> {}", output_path.display());
-                println!("Saved audio -> {}", output_path.display());
                 return;
             }
             "--batch" => {

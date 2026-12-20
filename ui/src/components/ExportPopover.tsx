@@ -21,6 +21,7 @@ interface ExportPopoverProps {
   activeSegmentCount: number;
   selectionDurationSec: number | null;
   containerFormat: ContainerFormat;
+  normalizeAudio: boolean;
   customOutputDir: string | null;
   onExportCut: () => void;
   onSeamlessMerge: () => void;
@@ -32,6 +33,7 @@ interface ExportPopoverProps {
   onExportAudioOnly: (format?: string) => void;
   onOpenBatchQueue: () => void;
   onChangeContainerFormat: (format: ContainerFormat) => void;
+  onToggleNormalizeAudio: () => void;
   onSelectOutputDir: () => void;
   onClearOutputDir: () => void;
 }
@@ -45,6 +47,7 @@ export const ExportPopover: React.FC<ExportPopoverProps> = ({
   activeSegmentCount,
   selectionDurationSec,
   containerFormat,
+  normalizeAudio,
   customOutputDir,
   onExportCut,
   onSeamlessMerge,
@@ -56,6 +59,7 @@ export const ExportPopover: React.FC<ExportPopoverProps> = ({
   onExportAudioOnly,
   onOpenBatchQueue,
   onChangeContainerFormat,
+  onToggleNormalizeAudio,
   onSelectOutputDir,
   onClearOutputDir,
 }) => {
@@ -292,6 +296,36 @@ export const ExportPopover: React.FC<ExportPopoverProps> = ({
               );
             })}
           </div>
+        </div>
+
+        <div className="flex items-center justify-between gap-2">
+          <div className="min-w-0">
+            <div className="text-[11px] font-medium text-[#a1a6b4] truncate">
+              {t("export.normalizeAudio")}
+            </div>
+            <div className="text-[10px] text-[#6e7485] truncate">
+              {t("export.normalizeHint")}
+            </div>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={normalizeAudio}
+            aria-label={t("export.normalizeAudio")}
+            title={t("export.normalizeTitle")}
+            onClick={onToggleNormalizeAudio}
+            className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-400/70 cursor-pointer ${
+              normalizeAudio
+                ? "bg-amber-500 border-amber-400/60"
+                : "bg-[#0f1012] border-white/[0.12]"
+            }`}
+          >
+            <span
+              className={`inline-block h-3.5 w-3.5 transform rounded-full transition-transform duration-150 ${
+                normalizeAudio ? "translate-x-4 bg-[#0f1012]" : "translate-x-0.5 bg-[#8d94a5]"
+              }`}
+            />
+          </button>
         </div>
 
         <div className="space-y-1.5">
