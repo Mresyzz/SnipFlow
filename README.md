@@ -56,6 +56,8 @@ Download from [Releases](https://github.com/Mresyzz/SnipFlow/releases):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Mresyzz/SnipFlow/main/install.sh | bash
+# Headless CLI only (static musl build on Linux x86_64, no GTK/WebKit needed):
+curl -fsSL https://raw.githubusercontent.com/Mresyzz/SnipFlow/main/install.sh | SNIPFLOW_VARIANT=cli bash
 ```
 
 ### Cargo

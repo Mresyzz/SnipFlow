@@ -1,17 +1,20 @@
 name: Installer Smoke Test (OpsScript Gate)
 
 on:
-  push:
-    branches:
-      - main
-    paths:
-      - 'install.sh'
-      - '.github/workflows/installer-smoke.yml'
-  pull_request:
-    paths:
-      - 'install.sh'
-      - '.github/workflows/installer-smoke.yml'
+  workflow_call:
+    inputs:
+      version:
+        description: 'Exact release tag to verify (e.g. v0.9.0)'
+        required: false
+        type: string
+        default: ''
   workflow_dispatch:
+    inputs:
+      version:
+        description: 'Exact release tag to verify (e.g. v0.9.0; defaults to latest release)'
+        required: false
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -27,29 +30,57 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Resolve target release version
+        id: target
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ -n "$INPUT_VERSION" ]; then
+            TARGET_VERSION="$INPUT_VERSION"
+          else
+            LATEST_JSON="$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" -H "User-Agent: SnipFlow-CI/1.0" "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/latest")"
+            TARGET_VERSION="$(printf '%s\n' "$LATEST_JSON" | grep '"tag_name":' | head -n 1 | sed -E 's/.*"tag_name":[[:space:]]*"([^"]+)".*/\1/')"
+          fi
+          if [ -z "$TARGET_VERSION" ]; then
+            echo "Failed to resolve target release tag for installer smoke test." >&2
+            exit 1
+          fi
+          EXPECTED_VER="${TARGET_VERSION#v}"
+          echo "version=${TARGET_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "expected_ver=${EXPECTED_VER}" >> "$GITHUB_OUTPUT"
+          echo "Target release version: ${TARGET_VERSION} (expected CLI output: snipflow ${EXPECTED_VER})"
+
       - name: Prepare installer smoke harness
         shell: bash
+        env:
+          TARGET_VERSION: ${{ steps.target.outputs.version }}
+          EXPECTED_VER: ${{ steps.target.outputs.expected_ver }}
         run: |
           {
-            printf '#!/bin/bash\n(\n'
+            printf '#!/bin/bash\n'
+            printf 'set -euo pipefail\n'
+            printf 'export SNIPFLOW_VARIANT="cli"\n'
+            printf 'export SNIPFLOW_NO_FALLBACK="1"\n'
+            printf 'export SNIPFLOW_VERSION="%s"\n' "$TARGET_VERSION"
+            printf '(\n'
             cat install.sh
-            printf '\n)\ninstaller_status=$?\n[ "$installer_status" -eq 0 ] || exit "$installer_status"\n'
-            cat <<'EOF'
-          binary="$HOME/.local/bin/snipflow"
-          test -x "$binary" || { echo "Installer did not create $binary" >&2; exit 1; }
-          echo "[Smoke Test] Verifying installed binary at $binary..."
-          if ! "$binary" --help 2>/tmp/smoke_err.txt; then
-            err_msg="$(cat /tmp/smoke_err.txt)"
-            # Handle headless/musl containers lacking desktop GUI libraries or glibc interpreter
-            if echo "$err_msg" | grep -Eq "error while loading shared libraries|cannot execute|not found"; then
-              echo "[Notice] Headless/musl container lacks desktop GUI libraries or glibc interpreter:"
-              echo "$err_msg"
-              test -s "$binary" || exit 1
-            else
-              cat /tmp/smoke_err.txt >&2
-              exit 1
-            fi
+            printf '\n)\n'
+            cat <<EOF
+          binary="\$HOME/.local/bin/snipflow-cli"
+          test -x "\$binary" || { echo "[!] Installer did not create \$binary" >&2; exit 1; }
+          echo "[Smoke Test] Verifying headless CLI at \$binary..."
+          actual_ver="\$("\$binary" --version)"
+          echo "[Smoke Test] --version output: \$actual_ver"
+          expected_out="snipflow ${EXPECTED_VER}"
+          if [ "\$actual_ver" != "\$expected_out" ]; then
+            echo "[!] Version mismatch! expected='\$expected_out' actual='\$actual_ver'" >&2
+            exit 1
           fi
+          "\$binary" --help >/dev/null
+          echo "[OK] Verified exact headless CLI release \$actual_ver"
           EOF
           } > installer-smoke.sh
           chmod +x installer-smoke.sh

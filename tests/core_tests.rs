@@ -469,13 +469,96 @@ fn test_waveform_short_audio_fills_full_timeline() {
 
 #[test]
 fn test_nle_fcpxml_uri_encoding_and_sequence_duration() {
-    let path = Path::new(r#"D:\测试 目录\my clip #1.mp4"#);
+    #[cfg(windows)]
+    let (path, expected_uri) = (
+        Path::new(r#"D:\测试 目录\my clip #1.mp4"#),
+        "file:///D:/%E6%B5%8B%E8%AF%95%20%E7%9B%AE%E5%BD%95/my%20clip%20%231.mp4",
+    );
+    #[cfg(not(windows))]
+    let (path, expected_uri) = (
+        Path::new("/tmp/测试 目录/my clip #1.mp4"),
+        "file:///tmp/%E6%B5%8B%E8%AF%95%20%E7%9B%AE%E5%BD%95/my%20clip%20%231.mp4",
+    );
     let segments = vec![(0.0, 1.3334), (2.0, 3.3334), (4.5, 5.8334)];
     let xml = generate_fcpxml_string_with_meta(path, &segments, 10.0, 1920, 1080, 30.0);
 
-    assert!(xml.contains("file:///D:/%E6%B5%8B%E8%AF%95%20%E7%9B%AE%E5%BD%95/my%20clip%20%231.mp4"));
+    assert!(
+        xml.contains(expected_uri),
+        "expected URI {expected_uri} in XML:\n{xml}"
+    );
     assert!(xml.contains("<sequence format=\"r1\" duration=\"120/30s\">"));
     assert!(xml.contains("offset=\"80/30s\" start=\"135/30s\" duration=\"40/30s\""));
+}
+
+#[test]
+fn test_nle_fcpxml_uri_chinese_spaces_and_unc() {
+    #[cfg(windows)]
+    {
+        let drive_xml = generate_fcpxml_string_with_meta(
+            Path::new(r#"D:\测试 目录\clip 100% #2.mp4"#),
+            &[(0.0, 1.0)],
+            5.0,
+            1920,
+            1080,
+            30.0,
+        );
+        assert!(drive_xml.contains(
+            "file:///D:/%E6%B5%8B%E8%AF%95%20%E7%9B%AE%E5%BD%95/clip%20100%25%20%232.mp4"
+        ));
+
+        let verbatim_xml = generate_fcpxml_string_with_meta(
+            Path::new(r#"\\?\D:\测试 目录\clip #1.mp4"#),
+            &[(0.0, 1.0)],
+            5.0,
+            1920,
+            1080,
+            30.0,
+        );
+        assert!(verbatim_xml.contains(
+            "file:///D:/%E6%B5%8B%E8%AF%95%20%E7%9B%AE%E5%BD%95/clip%20%231.mp4"
+        ));
+        assert!(!verbatim_xml.contains("\\\\?\\"));
+
+        let unc_xml = generate_fcpxml_string_with_meta(
+            Path::new(r#"\\nas-01\媒体 共享\中文 目录\clip #1.mp4"#),
+            &[(0.0, 1.0)],
+            5.0,
+            1920,
+            1080,
+            30.0,
+        );
+        assert!(unc_xml.contains(
+            "src=\"file://nas-01/%E5%AA%92%E4%BD%93%20%E5%85%B1%E4%BA%AB/%E4%B8%AD%E6%96%87%20%E7%9B%AE%E5%BD%95/clip%20%231.mp4\""
+        ));
+
+        let verbatim_unc_xml = generate_fcpxml_string_with_meta(
+            Path::new(r#"\\?\UNC\nas-01\媒体 共享\clip 2.mp4"#),
+            &[(0.0, 1.0)],
+            5.0,
+            1920,
+            1080,
+            30.0,
+        );
+        assert!(verbatim_unc_xml.contains(
+            "src=\"file://nas-01/%E5%AA%92%E4%BD%93%20%E5%85%B1%E4%BA%AB/clip%202.mp4\""
+        ));
+    }
+
+    #[cfg(not(windows))]
+    {
+        let posix_xml = generate_fcpxml_string_with_meta(
+            Path::new("/mnt/媒体 共享/中文 目录/clip 100% & #2.mp4"),
+            &[(0.0, 1.0)],
+            5.0,
+            1920,
+            1080,
+            30.0,
+        );
+        assert!(posix_xml.contains(
+            "src=\"file:///mnt/%E5%AA%92%E4%BD%93%20%E5%85%B1%E4%BA%AB/%E4%B8%AD%E6%96%87%20%E7%9B%AE%E5%BD%95/clip%20100%25%20%26%20%232.mp4\""
+        ));
+        assert!(posix_xml.contains("clip 100% &amp; #2.mp4"));
+    }
 }
 
 #[test]

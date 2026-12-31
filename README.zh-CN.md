@@ -56,6 +56,8 @@
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Mresyzz/SnipFlow/main/install.sh | bash
+# 仅安装无头 CLI（Linux x86_64 为静态 musl 构建，零 GTK/WebKit 依赖）：
+curl -fsSL https://raw.githubusercontent.com/Mresyzz/SnipFlow/main/install.sh | SNIPFLOW_VARIANT=cli bash
 ```
 
 ### Cargo

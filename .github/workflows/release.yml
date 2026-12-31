@@ -69,12 +69,12 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libgtk-3-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libgtk-3-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev musl-tools
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.target == 'x86_64-unknown-linux-gnu' && 'x86_64-unknown-linux-gnu,x86_64-unknown-linux-musl' || matrix.target }}
 
       - name: Setup Rust caching
         uses: Swatinem/rust-cache@v2
@@ -85,13 +85,24 @@ jobs:
         run: cargo build --release --features custom-protocol --target ${{ matrix.target }}
 
       - name: Build headless CLI binary
-        run: cargo build --release --no-default-features --bin snipflow-cli --target ${{ matrix.target }}
+        shell: bash
+        run: |
+          if [ "${{ matrix.target }}" = "x86_64-unknown-linux-gnu" ]; then
+            cargo build --release --no-default-features --bin snipflow-cli --target x86_64-unknown-linux-musl
+          else
+            cargo build --release --no-default-features --bin snipflow-cli --target ${{ matrix.target }}
+          fi
 
       - name: Strip debug symbols (Unix)
         if: runner.os != 'Windows'
+        shell: bash
         run: |
           strip "target/${{ matrix.target }}/release/${{ matrix.bin_name }}"
-          strip "target/${{ matrix.target }}/release/snipflow-cli"
+          if [ "${{ matrix.target }}" = "x86_64-unknown-linux-gnu" ]; then
+            strip "target/x86_64-unknown-linux-musl/release/snipflow-cli"
+          else
+            strip "target/${{ matrix.target }}/release/snipflow-cli"
+          fi
 
       - name: Prepare package directory
         shell: bash
@@ -101,6 +112,8 @@ jobs:
           cp "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "$PKG_DIR/"
           if [ "${{ runner.os }}" = "Windows" ]; then
             cp "target/${{ matrix.target }}/release/snipflow-cli.exe" "$PKG_DIR/"
+          elif [ "${{ matrix.target }}" = "x86_64-unknown-linux-gnu" ]; then
+            cp "target/x86_64-unknown-linux-musl/release/snipflow-cli" "$PKG_DIR/"
           else
             cp "target/${{ matrix.target }}/release/snipflow-cli" "$PKG_DIR/"
           fi
@@ -111,9 +124,9 @@ jobs:
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         shell: bash
         run: |
-          CLI_DIR="snipflow-cli-${{ env.RELEASE_TAG }}-${{ matrix.target }}"
+          CLI_DIR="snipflow-cli-${{ env.RELEASE_TAG }}-x86_64-unknown-linux-musl"
           mkdir -p "$CLI_DIR"
-          cp "target/${{ matrix.target }}/release/snipflow-cli" "$CLI_DIR/"
+          cp "target/x86_64-unknown-linux-musl/release/snipflow-cli" "$CLI_DIR/"
           cp README.md "$CLI_DIR/"
           cp LICENSE "$CLI_DIR/"
           ARCHIVE_NAME="${CLI_DIR}.tar.gz"
@@ -236,6 +249,14 @@ jobs:
           npm ci
           npm run build
 
+      - name: Install Linux build dependencies for crates.io verification
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libgtk-3-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
       - name: Publish Crate to Crates.io
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
@@ -261,3 +282,10 @@ jobs:
             exit 1
           fi
           cargo publish --allow-dirty
+
+  verify-release-installer:
+    name: Verify Release Installer (Exact Version)
+    needs: [publish-release]
+    uses: ./.github/workflows/installer-smoke.yml
+    with:
+      version: ${{ github.event.inputs.tag != '' && github.event.inputs.tag || github.ref_name }}

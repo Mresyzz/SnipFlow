@@ -112,13 +112,32 @@ fn percent_encode_uri_path(path_slash: &str) -> String {
     encoded
 }
 
-fn strip_windows_verbatim_prefix(path_str: &str) -> String {
-    if let Some(rest) = path_str.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{rest}")
-    } else if let Some(rest) = path_str.strip_prefix(r"\\?\") {
-        rest.to_string()
+fn format_fcpxml_uri_from_str(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        let normalized = rest.replace('\\', "/");
+        let trimmed = normalized.trim_start_matches('/');
+        return format!("file://{}", percent_encode_uri_path(trimmed));
+    }
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        let normalized = rest.replace('\\', "/");
+        let encoded = percent_encode_uri_path(&normalized);
+        return if encoded.starts_with('/') {
+            format!("file://{encoded}")
+        } else {
+            format!("file:///{encoded}")
+        };
+    }
+    if (raw.starts_with(r"\\") && !raw.starts_with(r"\\.\")) || raw.starts_with("//") {
+        let normalized = raw.replace('\\', "/");
+        let trimmed = normalized.trim_start_matches('/');
+        return format!("file://{}", percent_encode_uri_path(trimmed));
+    }
+    let normalized = raw.replace('\\', "/");
+    let encoded = percent_encode_uri_path(&normalized);
+    if encoded.starts_with('/') {
+        format!("file://{encoded}")
     } else {
-        path_str.to_string()
+        format!("file:///{encoded}")
     }
 }
 
@@ -131,13 +150,7 @@ fn resolve_fcpxml_file_uri(video_path: &Path) -> String {
             .unwrap_or_else(|_| video_path.to_path_buf())
     };
     let raw_lossy = abs_path.to_string_lossy();
-    let cleaned = strip_windows_verbatim_prefix(&raw_lossy).replace('\\', "/");
-    let encoded_path = percent_encode_uri_path(&cleaned);
-    if encoded_path.starts_with('/') {
-        format!("file://{encoded_path}")
-    } else {
-        format!("file:///{encoded_path}")
-    }
+    format_fcpxml_uri_from_str(&raw_lossy)
 }
 
 pub fn generate_cmx3600_edl_with_options(
@@ -653,4 +666,33 @@ pub fn parse_segments_csv_str(content: &str, max_duration: f64) -> Vec<(f64, f64
 
     parsed.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
     parsed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_fcpxml_uri_from_str;
+
+    #[test]
+    fn test_format_fcpxml_uri_cross_platform() {
+        assert_eq!(
+            format_fcpxml_uri_from_str(r#"D:\测试 目录\my clip #1 100%.mp4"#),
+            "file:///D:/%E6%B5%8B%E8%AF%95%20%E7%9B%AE%E5%BD%95/my%20clip%20%231%20100%25.mp4"
+        );
+        assert_eq!(
+            format_fcpxml_uri_from_str(r#"\\?\D:\测试 目录\clip #1.mp4"#),
+            "file:///D:/%E6%B5%8B%E8%AF%95%20%E7%9B%AE%E5%BD%95/clip%20%231.mp4"
+        );
+        assert_eq!(
+            format_fcpxml_uri_from_str(r#"\\nas-01\媒体 共享\中文 目录\clip #1.mp4"#),
+            "file://nas-01/%E5%AA%92%E4%BD%93%20%E5%85%B1%E4%BA%AB/%E4%B8%AD%E6%96%87%20%E7%9B%AE%E5%BD%95/clip%20%231.mp4"
+        );
+        assert_eq!(
+            format_fcpxml_uri_from_str(r#"\\?\UNC\nas-01\媒体 共享\clip 2.mp4"#),
+            "file://nas-01/%E5%AA%92%E4%BD%93%20%E5%85%B1%E4%BA%AB/clip%202.mp4"
+        );
+        assert_eq!(
+            format_fcpxml_uri_from_str("/tmp/测试 目录/my clip #1 100%.mp4"),
+            "file:///tmp/%E6%B5%8B%E8%AF%95%20%E7%9B%AE%E5%BD%95/my%20clip%20%231%20100%25.mp4"
+        );
+    }
 }

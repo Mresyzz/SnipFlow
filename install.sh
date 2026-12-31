@@ -3,8 +3,27 @@
 set -eu
 
 REPO="Mresyzz/SnipFlow"
-BINARY_NAME="snipflow"
-FALLBACK_VERSION="v0.9.0"
+FALLBACK_VERSION="v0.9.1"
+
+VARIANT="${SNIPFLOW_VARIANT:-desktop}"
+case "$VARIANT" in
+  desktop)
+    BINARY_NAME="snipflow"
+    ;;
+  cli)
+    BINARY_NAME="snipflow-cli"
+    ;;
+  *)
+    echo "[!] Invalid SNIPFLOW_VARIANT='${VARIANT}' (expected 'desktop' or 'cli')." >&2
+    exit 1
+    ;;
+esac
+
+NO_FALLBACK="${SNIPFLOW_NO_FALLBACK:-0}"
+STRICT_VERSION=0
+if [ -n "${SNIPFLOW_VERSION:-}" ] || [ "$NO_FALLBACK" = "1" ]; then
+  STRICT_VERSION=1
+fi
 
 INSTALL_DIR="${SNIPFLOW_INSTALL_DIR:-"$HOME/.local/bin"}"
 mkdir -p "$INSTALL_DIR"
@@ -32,12 +51,19 @@ esac
 
 if [ "$OS" = "linux" ]; then
   if [ "$ARCH" = "x86_64" ]; then
-    TARGET="x86_64-unknown-linux-gnu"
+    if [ "$VARIANT" = "cli" ]; then
+      TARGET="x86_64-unknown-linux-musl"
+      ARCHIVE_PREFIX="snipflow-cli"
+    else
+      TARGET="x86_64-unknown-linux-gnu"
+      ARCHIVE_PREFIX="snipflow"
+    fi
   else
     echo "[!] Pre-built Linux binaries require x86_64." >&2
     exit 1
   fi
 elif [ "$OS" = "darwin" ]; then
+  ARCHIVE_PREFIX="snipflow"
   if [ "$ARCH" = "aarch64" ]; then
     TARGET="aarch64-apple-darwin"
   else
@@ -83,11 +109,15 @@ if [ -z "$VERSION" ]; then
   fi
 
   if [ -z "$VERSION" ]; then
+    if [ "$STRICT_VERSION" = "1" ]; then
+      echo "[!] Failed to resolve latest release version and fallback is disabled." >&2
+      exit 1
+    fi
     VERSION="$FALLBACK_VERSION"
   fi
 fi
 
-ARCHIVE_NAME="snipflow-${VERSION}-${TARGET}.tar.gz"
+ARCHIVE_NAME="${ARCHIVE_PREFIX}-${VERSION}-${TARGET}.tar.gz"
 DOWNLOAD_URL="https://github.com/${REPO}/releases/download/${VERSION}/${ARCHIVE_NAME}"
 
 TMP_DIR="$(mktemp -d 2>/dev/null || mktemp -d -t snipflow-install)"
@@ -96,20 +126,25 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-echo "[*] Installing SnipFlow ${VERSION} (${TARGET})"
+echo "[*] Installing SnipFlow (${VARIANT}) ${VERSION} (${TARGET})"
 echo "[*] Downloading ${DOWNLOAD_URL}"
 
 download_asset() {
   _url="$1"
   _dest="$2"
   if [ "$DOWNLOADER" = "curl" ]; then
-    curl -fL --retry 2 --connect-timeout 10 "$_url" -o "$_dest" 2>/dev/null
+    curl -fL --retry 3 --retry-delay 2 --connect-timeout 10 "$_url" -o "$_dest" 2>/dev/null
   else
     wget -q "$_url" -O "$_dest" 2>/dev/null
   fi
 }
 
 if ! download_asset "$DOWNLOAD_URL" "$TMP_DIR/archive.tar.gz"; then
+  if [ "$STRICT_VERSION" = "1" ]; then
+    echo "[!] Failed to download ${ARCHIVE_NAME} for exact version ${VERSION} (fallback disabled)." >&2
+    exit 1
+  fi
+
   echo "[!] Asset for ${VERSION} not available yet, checking older releases..."
 
   if [ "$DOWNLOADER" = "curl" ]; then
@@ -122,7 +157,7 @@ if ! download_asset "$DOWNLOAD_URL" "$TMP_DIR/archive.tar.gz"; then
 
   if [ -n "$ALT_VERSION" ] && [ "$ALT_VERSION" != "$VERSION" ]; then
     echo "[*] Falling back to ${ALT_VERSION}"
-    ARCHIVE_NAME="snipflow-${ALT_VERSION}-${TARGET}.tar.gz"
+    ARCHIVE_NAME="${ARCHIVE_PREFIX}-${ALT_VERSION}-${TARGET}.tar.gz"
     ALT_URL="https://github.com/${REPO}/releases/download/${ALT_VERSION}/${ARCHIVE_NAME}"
     if ! download_asset "$ALT_URL" "$TMP_DIR/archive.tar.gz"; then
       echo "[!] Failed to download ${ALT_VERSION}." >&2
@@ -191,12 +226,21 @@ fi
 
 chmod +x "$TMP_DIR/$BINARY_NAME"
 mv "$TMP_DIR/$BINARY_NAME" "$INSTALL_DIR/$BINARY_NAME"
-
 echo "[OK] Installed to $INSTALL_DIR/$BINARY_NAME"
 
-if [ "$OS" = "linux" ] && [ -f /etc/alpine-release ]; then
+if [ "$VARIANT" = "desktop" ]; then
+  FOUND_CLI="$(find "$TMP_DIR" -type f -name "snipflow-cli" | head -n 1 || true)"
+  if [ -n "$FOUND_CLI" ]; then
+    cp "$FOUND_CLI" "$TMP_DIR/snipflow-cli.install"
+    chmod +x "$TMP_DIR/snipflow-cli.install"
+    mv "$TMP_DIR/snipflow-cli.install" "$INSTALL_DIR/snipflow-cli"
+    echo "[OK] Installed companion CLI to $INSTALL_DIR/snipflow-cli"
+  fi
+fi
+
+if [ "$VARIANT" = "desktop" ] && [ "$OS" = "linux" ] && [ -f /etc/alpine-release ]; then
   if [ ! -f /lib/ld-linux-x86-64.so.2 ] && [ ! -f /usr/glibc-compat/lib/ld-linux-x86-64.so.2 ]; then
-    echo "[*] Alpine detected (glibc build): install compatibility via 'apk add gcompat'"
+    echo "[*] Alpine detected (glibc desktop build): install compatibility via 'apk add gcompat'"
   fi
 fi
 
