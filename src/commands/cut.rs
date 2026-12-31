@@ -1,19 +1,108 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use serde::Serialize;
 use tauri::{command, AppHandle, Emitter};
 use snipflow::{
-    batch_export_segments_with_options, detect_silence_track_with_duration,
-    export_cmx3600_edl_with_mode, export_fcpxml_full, export_segments_csv,
+    batch_export_media, cut_media, detect_silence_track_with_duration,
+    export_cmx3600_edl_with_options, export_fcpxml_with_options, export_segments_csv,
     extract_audio_stream_with_options, extract_frame_snapshot,
     extract_merged_audio_segments_with_options, invert_silence_with_padding_and_filter,
-    is_audio_only_ext, lossless_cut_with_options, probe_audio_volume, probe_media_summary,
-    seamless_merge_with_options, unique_output_path, CutMode, SnipFlowError,
+    is_audio_only_ext, is_supported_media_ext, is_supported_snapshot_ext, merge_media,
+    probe_audio_volume, probe_media_summary, resolve_effective_cut_mode, sanitize_extension,
+    unique_output_path, CutMode, CutOptions, EdlOptions, FcpxmlOptions, SnipFlowError,
 };
 
-static EXPORT_CANCEL: AtomicBool = AtomicBool::new(false);
+static ACTIVE_EXPORT_SLOT: OnceLock<Mutex<Option<Arc<AtomicBool>>>> = OnceLock::new();
 const EXPORT_PROGRESS_EVENT: &str = "snipflow://export-progress";
 const BATCH_ITEM_EVENT: &str = "snipflow://batch-item";
+
+fn export_slot() -> &'static Mutex<Option<Arc<AtomicBool>>> {
+    ACTIVE_EXPORT_SLOT.get_or_init(|| Mutex::new(None))
+}
+
+struct ActiveExportGuard {
+    token: Arc<AtomicBool>,
+}
+
+impl ActiveExportGuard {
+    fn token(&self) -> &AtomicBool {
+        &self.token
+    }
+}
+
+impl Drop for ActiveExportGuard {
+    fn drop(&mut self) {
+        let mut guard = export_slot().lock().unwrap_or_else(|e| e.into_inner());
+        if guard
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &self.token))
+        {
+            *guard = None;
+        }
+    }
+}
+
+fn acquire_export_token() -> Result<ActiveExportGuard, String> {
+    let mut guard = export_slot().lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_some() {
+        return Err("EXPORT_BUSY: Another export is already running".to_string());
+    }
+    let token = Arc::new(AtomicBool::new(false));
+    *guard = Some(Arc::clone(&token));
+    Ok(ActiveExportGuard { token })
+}
+
+fn validate_media_output_ext(path: &Path) -> Result<(), String> {
+    let Some(ext) = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .and_then(sanitize_extension)
+    else {
+        return Err(format!(
+            "Unsupported or missing output media extension: {}",
+            path.display()
+        ));
+    };
+    if !is_supported_media_ext(&ext) {
+        return Err(format!("Unsupported output media extension: .{ext}"));
+    }
+    Ok(())
+}
+
+fn validate_audio_output_ext(path: &Path) -> Result<(), String> {
+    let Some(ext) = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .and_then(sanitize_extension)
+    else {
+        return Err(format!(
+            "Unsupported or missing output audio extension: {}",
+            path.display()
+        ));
+    };
+    if !is_audio_only_ext(&ext) {
+        return Err(format!("Unsupported output audio extension: .{ext}"));
+    }
+    Ok(())
+}
+
+fn validate_snapshot_output_ext(path: &Path) -> Result<(), String> {
+    let Some(ext) = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .and_then(sanitize_extension)
+    else {
+        return Err(format!(
+            "Unsupported or missing snapshot image extension: {}",
+            path.display()
+        ));
+    };
+    if !is_supported_snapshot_ext(&ext) {
+        return Err(format!("Unsupported snapshot image extension: .{ext}"));
+    }
+    Ok(())
+}
 
 #[derive(Serialize, Clone, Debug)]
 pub struct ExportProgressPayload {
@@ -21,6 +110,8 @@ pub struct ExportProgressPayload {
     pub completed: usize,
     pub total: usize,
     pub label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_path: Option<String>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -44,7 +135,14 @@ pub struct BatchQueueResult {
     pub items: Vec<BatchQueueItemResult>,
 }
 
-fn emit_progress(app: &AppHandle, kind: &str, completed: usize, total: usize, label: Option<String>) {
+fn emit_progress(
+    app: &AppHandle,
+    kind: &str,
+    completed: usize,
+    total: usize,
+    label: Option<String>,
+    current_path: Option<String>,
+) {
     let _ = app.emit(
         EXPORT_PROGRESS_EVENT,
         ExportProgressPayload {
@@ -52,6 +150,7 @@ fn emit_progress(app: &AppHandle, kind: &str, completed: usize, total: usize, la
             completed,
             total,
             label,
+            current_path,
         },
     );
 }
@@ -66,14 +165,19 @@ fn push_batch_item(
 }
 
 fn resolve_container_ext(src: &Path, fmt: Option<&str>) -> String {
-    let src_ext = src.extension().unwrap_or_default().to_string_lossy().to_string();
-    if is_audio_only_ext(&src_ext) {
-        return src_ext;
+    let src_ext = src
+        .extension()
+        .and_then(|e| e.to_str())
+        .and_then(sanitize_extension)
+        .filter(|ext| is_supported_media_ext(ext));
+    if let Some(ref ext) = src_ext {
+        if is_audio_only_ext(ext) {
+            return ext.clone();
+        }
     }
-    match fmt {
+    match fmt.and_then(sanitize_extension).as_deref() {
         Some(ext @ ("mp4" | "mkv" | "mov")) => ext.to_string(),
-        _ if !src_ext.is_empty() => src_ext,
-        _ => "mp4".to_string(),
+        _ => src_ext.unwrap_or_else(|| "mp4".to_string()),
     }
 }
 
@@ -87,8 +191,11 @@ fn format_cut_error(err: &SnipFlowError) -> String {
 
 #[command]
 pub fn cancel_export_cmd() {
-    EXPORT_CANCEL.store(true, Ordering::SeqCst);
-    log::info!(target: "cut", "Export cancellation requested");
+    let guard = export_slot().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(ref token) = *guard {
+        token.store(true, Ordering::SeqCst);
+        log::info!(target: "cut", "Export cancellation requested");
+    }
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -113,6 +220,8 @@ pub struct CutResult {
     pub end: f64,
     pub duration: f64,
     pub mode: CutMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -121,6 +230,10 @@ pub struct BatchExportResult {
     pub total_elapsed_ms: f64,
     pub output_dir: String,
     pub clips: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effective_mode: Option<CutMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -138,37 +251,56 @@ pub async fn lossless_cut_cmd(
     output_path: String,
     cut_mode: Option<CutMode>,
     normalize_audio: Option<bool>,
+    track_index: Option<usize>,
 ) -> Result<CutResult, String> {
-    EXPORT_CANCEL.store(false, Ordering::SeqCst);
+    let export_guard = acquire_export_token()?;
 
     tokio::task::spawn_blocking(move || {
+        let _guard = export_guard;
         let src = PathBuf::from(&source_path);
         let raw_dst = PathBuf::from(&output_path);
+        validate_media_output_ext(&raw_dst)?;
         let dst = if raw_dst == src {
             raw_dst
         } else {
             unique_output_path(&raw_dst)
         };
-        let mode = cut_mode.unwrap_or_default();
+        let requested_mode = cut_mode.unwrap_or_default();
         let norm_audio = normalize_audio.unwrap_or(false);
+        let (effective_mode, fallback_reason) = if requested_mode == CutMode::SmartCopy {
+            let validation = probe_media_summary(&src).ok().map(|(v, _)| v);
+            let (m, r) = resolve_effective_cut_mode(requested_mode, validation.as_ref(), &dst);
+            if let Some(reason) = r {
+                log::info!(
+                    target: "cut",
+                    "Smart Cut downgraded to lossless stream copy ({reason}) for {source_path}"
+                );
+            }
+            (m, r.map(str::to_string))
+        } else {
+            (requested_mode, None)
+        };
 
         let t0 = std::time::Instant::now();
-        if let Err(e) = lossless_cut_with_options(
+        if let Err(e) = cut_media(
             &src,
             start,
             end,
             &dst,
-            mode,
-            norm_audio,
-            Some(&EXPORT_CANCEL),
+            CutOptions {
+                mode: effective_mode,
+                normalize_audio: norm_audio,
+                audio_track_index: track_index,
+            },
+            Some(_guard.token()),
         ) {
-            log::error!(target: "cut", "Cut failed ({mode:?}) for {source_path}: {e}");
+            log::error!(target: "cut", "Cut failed ({effective_mode:?}) for {source_path}: {e}");
             return Err(format_cut_error(&e));
         }
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         log::info!(
             target: "cut",
-            "Exported cut ({mode:?}) [{start:.2}s..{end:.2}s] -> {} ({elapsed_ms:.1}ms)",
+            "Exported cut ({effective_mode:?}) [{start:.2}s..{end:.2}s] -> {} ({elapsed_ms:.1}ms)",
             dst.display()
         );
 
@@ -178,7 +310,8 @@ pub async fn lossless_cut_cmd(
             start,
             end,
             duration: end - start,
-            mode,
+            mode: effective_mode,
+            fallback_reason,
         })
     })
     .await
@@ -194,16 +327,18 @@ pub async fn batch_export_segments_cmd(
     cut_mode: Option<CutMode>,
     container_format: Option<String>,
     normalize_audio: Option<bool>,
+    track_index: Option<usize>,
 ) -> Result<BatchExportResult, String> {
-    EXPORT_CANCEL.store(false, Ordering::SeqCst);
+    let export_guard = acquire_export_token()?;
 
     tokio::task::spawn_blocking(move || {
+        let _guard = export_guard;
         let src = PathBuf::from(&source_path);
         if !src.exists() {
             return Err(format!("Source media not found: {source_path}"));
         }
 
-        let mode = cut_mode.unwrap_or_default();
+        let requested_mode = cut_mode.unwrap_or_default();
         let norm_audio = normalize_audio.unwrap_or(false);
         let out_dir = match output_dir_override {
             Some(d) => PathBuf::from(d),
@@ -215,24 +350,42 @@ pub async fn batch_export_segments_cmd(
 
         std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
         let ext_str = resolve_container_ext(&src, container_format.as_deref());
+        let probe_out = out_dir.join(format!("clip_001.{ext_str}"));
+        let (effective_mode, fallback_reason) = if requested_mode == CutMode::SmartCopy {
+            let validation = probe_media_summary(&src).ok().map(|(v, _)| v);
+            let (m, r) =
+                resolve_effective_cut_mode(requested_mode, validation.as_ref(), &probe_out);
+            if let Some(reason) = r {
+                log::info!(
+                    target: "cut",
+                    "Smart Cut downgraded to lossless stream copy ({reason}) for batch {source_path}"
+                );
+            }
+            (m, r.map(str::to_string))
+        } else {
+            (requested_mode, None)
+        };
         let valid_total = segments.iter().filter(|&&(s, e)| e > s).count();
-        emit_progress(&app, "batch", 0, valid_total, None);
+        emit_progress(&app, "batch", 0, valid_total, None, None);
 
         let t0 = std::time::Instant::now();
         let app_clone = app.clone();
-        let clip_paths = batch_export_segments_with_options(
+        let clip_paths = batch_export_media(
             &src,
             &segments,
             &out_dir,
             "clip",
             &ext_str,
-            mode,
-            norm_audio,
-            Some(&EXPORT_CANCEL),
-            move |done, total| emit_progress(&app_clone, "batch", done, total, None),
+            CutOptions {
+                mode: effective_mode,
+                normalize_audio: norm_audio,
+                audio_track_index: track_index,
+            },
+            Some(_guard.token()),
+            move |done, total| emit_progress(&app_clone, "batch", done, total, None, None),
         )
         .map_err(|e| {
-            log::error!(target: "cut", "Batch export failed ({mode:?}) for {source_path}: {e}");
+            log::error!(target: "cut", "Batch export failed ({effective_mode:?}) for {source_path}: {e}");
             format_cut_error(&e)
         })?;
 
@@ -244,7 +397,7 @@ pub async fn batch_export_segments_cmd(
         let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
         log::info!(
             target: "cut",
-            "Batch exported {} clips ({mode:?}) -> {} ({total_ms:.1}ms)",
+            "Batch exported {} clips ({effective_mode:?}) -> {} ({total_ms:.1}ms)",
             created_clips.len(),
             out_dir.display()
         );
@@ -254,6 +407,8 @@ pub async fn batch_export_segments_cmd(
             total_elapsed_ms: total_ms,
             output_dir: out_dir.to_string_lossy().to_string(),
             clips: created_clips,
+            effective_mode: Some(effective_mode),
+            fallback_reason,
         })
     })
     .await
@@ -265,6 +420,10 @@ pub struct SeamlessMergeResult {
     pub output_path: String,
     pub total_elapsed_ms: f64,
     pub merged_segments_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effective_mode: Option<CutMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
 }
 
 #[command]
@@ -275,55 +434,73 @@ pub async fn export_seamless_merge_cmd(
     output_path_override: Option<String>,
     cut_mode: Option<CutMode>,
     normalize_audio: Option<bool>,
+    track_index: Option<usize>,
 ) -> Result<SeamlessMergeResult, String> {
-    EXPORT_CANCEL.store(false, Ordering::SeqCst);
+    let export_guard = acquire_export_token()?;
 
     tokio::task::spawn_blocking(move || {
+        let _guard = export_guard;
         let src = PathBuf::from(&source_path);
         if !src.exists() {
             return Err(format!("Source media not found: {source_path}"));
         }
 
-        let mode = cut_mode.unwrap_or_default();
+        let requested_mode = cut_mode.unwrap_or_default();
         let norm_audio = normalize_audio.unwrap_or(false);
         let raw_dst = match output_path_override {
             Some(p) => PathBuf::from(p),
             None => {
                 let stem = src.file_stem().unwrap_or_default().to_string_lossy();
-                let ext = src.extension().unwrap_or_default().to_string_lossy();
-                let ext_str = if ext.is_empty() { "mp4" } else { &ext };
+                let ext_str = resolve_container_ext(&src, None);
                 src.parent()
                     .unwrap_or(PathBuf::from(".").as_path())
                     .join(format!("{stem}_seamless_cut.{ext_str}"))
             }
         };
+        validate_media_output_ext(&raw_dst)?;
         let dst = if raw_dst == src {
             raw_dst
         } else {
             unique_output_path(&raw_dst)
         };
+        let (effective_mode, fallback_reason) = if requested_mode == CutMode::SmartCopy {
+            let validation = probe_media_summary(&src).ok().map(|(v, _)| v);
+            let (m, r) = resolve_effective_cut_mode(requested_mode, validation.as_ref(), &dst);
+            if let Some(reason) = r {
+                log::info!(
+                    target: "cut",
+                    "Smart Cut downgraded to lossless stream copy ({reason}) for merge {source_path}"
+                );
+            }
+            (m, r.map(str::to_string))
+        } else {
+            (requested_mode, None)
+        };
 
         let valid_total = segments.iter().filter(|&&(s, e)| e > s).count().max(1);
-        emit_progress(&app, "merge", 0, valid_total, None);
+        emit_progress(&app, "merge", 0, valid_total, None, None);
 
         let t0 = std::time::Instant::now();
         let app_clone = app.clone();
-        if let Err(e) = seamless_merge_with_options(
+        if let Err(e) = merge_media(
             &src,
             &segments,
             &dst,
-            mode,
-            norm_audio,
-            Some(&EXPORT_CANCEL),
-            move |done, total| emit_progress(&app_clone, "merge", done, total, None),
+            CutOptions {
+                mode: effective_mode,
+                normalize_audio: norm_audio,
+                audio_track_index: track_index,
+            },
+            Some(_guard.token()),
+            move |done, total| emit_progress(&app_clone, "merge", done, total, None, None),
         ) {
-            log::error!(target: "cut", "Seamless merge failed ({mode:?}) for {source_path}: {e}");
+            log::error!(target: "cut", "Seamless merge failed ({effective_mode:?}) for {source_path}: {e}");
             return Err(format_cut_error(&e));
         }
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         log::info!(
             target: "cut",
-            "Merged {} clips ({mode:?}) -> {} ({elapsed_ms:.1}ms)",
+            "Merged {} clips ({effective_mode:?}) -> {} ({elapsed_ms:.1}ms)",
             segments.len(),
             dst.display()
         );
@@ -332,6 +509,8 @@ pub async fn export_seamless_merge_cmd(
             output_path: dst.to_string_lossy().to_string(),
             total_elapsed_ms: elapsed_ms,
             merged_segments_count: segments.len(),
+            effective_mode: Some(effective_mode),
+            fallback_reason,
         })
     })
     .await
@@ -355,9 +534,10 @@ pub async fn batch_queue_files_cmd(
     if file_paths.is_empty() {
         return Err("No files provided in batch queue".to_string());
     }
-    EXPORT_CANCEL.store(false, Ordering::SeqCst);
+    let export_guard = acquire_export_token()?;
 
     tokio::task::spawn_blocking(move || {
+        let _guard = export_guard;
         let t0 = std::time::Instant::now();
         let mode = cut_mode.unwrap_or_default();
         let norm_audio = normalize_audio.unwrap_or(false);
@@ -385,7 +565,7 @@ pub async fn batch_queue_files_cmd(
         let mut items = Vec::with_capacity(total);
 
         for (idx, raw_path) in file_paths.iter().enumerate() {
-            if EXPORT_CANCEL.load(Ordering::Relaxed) {
+            if _guard.token().load(Ordering::Relaxed) {
                 cancelled = true;
                 break;
             }
@@ -395,7 +575,14 @@ pub async fn batch_queue_files_cmd(
                 .file_name()
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_else(|| raw_path.clone());
-            emit_progress(&app, "queue", idx, total, Some(file_label.clone()));
+            emit_progress(
+                &app,
+                "queue",
+                idx,
+                total,
+                Some(file_label.clone()),
+                Some(raw_path.clone()),
+            );
 
             if !src.exists() {
                 failed += 1;
@@ -519,35 +706,53 @@ pub async fn batch_queue_files_cmd(
                     .fps
                     .filter(|f| f.is_finite() && *f > 0.0)
                     .unwrap_or(30.0);
-                let edl_fps = target_fps.round().clamp(1.0, 240.0) as u32;
                 let width = validation.width.unwrap_or(1920);
                 let height = validation.height.unwrap_or(1080);
-                let _ = export_cmx3600_edl_with_mode(
+                let _ = export_cmx3600_edl_with_options(
                     &src,
                     &active,
-                    edl_fps,
-                    validation.has_video,
+                    EdlOptions {
+                        fps: target_fps,
+                        has_video: validation.has_video,
+                        has_audio: validation.has_audio,
+                        drop_frame: None,
+                    },
                     &edl_path,
                 );
-                let _ = export_fcpxml_full(
+                let _ = export_fcpxml_with_options(
                     &src,
                     &active,
-                    duration,
-                    width,
-                    height,
-                    target_fps,
-                    validation.has_video,
+                    FcpxmlOptions {
+                        total_duration: duration,
+                        width,
+                        height,
+                        fps: target_fps,
+                        has_video: validation.has_video,
+                        has_audio: validation.has_audio,
+                    },
                     &fcpxml_path,
                 );
             }
 
-            match seamless_merge_with_options(
+            let (effective_mode, fallback_reason) =
+                resolve_effective_cut_mode(mode, Some(&validation), &dst);
+            if let Some(reason) = fallback_reason {
+                log::info!(
+                    target: "cut",
+                    "Queue item Smart Cut downgraded to stream copy ({reason}) for {raw_path}"
+                );
+            }
+
+            match merge_media(
                 &src,
                 &active,
                 &dst,
-                mode,
-                norm_audio,
-                Some(&EXPORT_CANCEL),
+                CutOptions {
+                    mode: effective_mode,
+                    normalize_audio: norm_audio,
+                    audio_track_index: None,
+                },
+                Some(_guard.token()),
                 |_, _| {},
             ) {
                 Ok(()) => {
@@ -585,7 +790,14 @@ pub async fn batch_queue_files_cmd(
                 }
             }
 
-            emit_progress(&app, "queue", idx + 1, total, Some(file_label));
+            emit_progress(
+                &app,
+                "queue",
+                idx + 1,
+                total,
+                Some(file_label),
+                Some(raw_path.clone()),
+            );
         }
 
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -619,6 +831,7 @@ pub async fn export_nle_timeline_cmd(
     width: Option<u32>,
     height: Option<u32>,
     has_video: Option<bool>,
+    has_audio: Option<bool>,
 ) -> Result<NleExportResult, String> {
     tokio::task::spawn_blocking(move || {
         let src = PathBuf::from(&source_path);
@@ -638,23 +851,37 @@ pub async fn export_nle_timeline_cmd(
         let fcpxml_path = unique_output_path(&out_dir.join(format!("{stem}_timeline.fcpxml")));
 
         let target_fps = fps.filter(|f| f.is_finite() && *f > 0.0).unwrap_or(30.0);
-        let edl_fps = target_fps.round().clamp(1.0, 240.0) as u32;
         let target_width = width.unwrap_or(1920);
         let target_height = height.unwrap_or(1080);
         let include_video = has_video.unwrap_or(true);
+        let include_audio = has_audio.unwrap_or(true);
 
-        export_cmx3600_edl_with_mode(&src, &segments, edl_fps, include_video, &edl_path).map_err(|e| {
+        export_cmx3600_edl_with_options(
+            &src,
+            &segments,
+            EdlOptions {
+                fps: target_fps,
+                has_video: include_video,
+                has_audio: include_audio,
+                drop_frame: None,
+            },
+            &edl_path,
+        )
+        .map_err(|e| {
             log::error!(target: "cut", "EDL export failed for {source_path}: {e}");
             e.to_string()
         })?;
-        export_fcpxml_full(
+        export_fcpxml_with_options(
             &src,
             &segments,
-            total_duration,
-            target_width,
-            target_height,
-            target_fps,
-            include_video,
+            FcpxmlOptions {
+                total_duration,
+                width: target_width,
+                height: target_height,
+                fps: target_fps,
+                has_video: include_video,
+                has_audio: include_audio,
+            },
             &fcpxml_path,
         )
         .map_err(|e| {
@@ -736,6 +963,7 @@ pub async fn export_frame_snapshot_cmd(
             let sec_str = format!("{:.2}", timestamp_sec).replace('.', "_");
             parent.join(format!("{}_snapshot_{}s.jpg", stem, sec_str))
         };
+        validate_snapshot_output_ext(&raw_dst)?;
         let dst = if raw_dst == src {
             raw_dst
         } else {
@@ -775,9 +1003,10 @@ pub async fn export_audio_only_cmd(
     format_override: Option<String>,
     normalize_audio: Option<bool>,
 ) -> Result<AudioExportResult, String> {
-    EXPORT_CANCEL.store(false, Ordering::SeqCst);
+    let export_guard = acquire_export_token()?;
 
     tokio::task::spawn_blocking(move || {
+        let _guard = export_guard;
         let src = PathBuf::from(&source_path);
         if !src.exists() {
             return Err(format!("Source media not found: {source_path}"));
@@ -791,7 +1020,15 @@ pub async fn export_audio_only_cmd(
             .collect();
 
         let stem = src.file_stem().unwrap_or_default().to_string_lossy();
-        let ext = format_override.unwrap_or_else(|| "m4a".to_string());
+        let ext = match format_override {
+            Some(ref raw) => {
+                let clean = sanitize_extension(raw)
+                    .filter(|e| is_audio_only_ext(e))
+                    .ok_or_else(|| format!("Unsupported audio export format: {raw}"))?;
+                clean
+            }
+            None => "m4a".to_string(),
+        };
 
         let raw_dst = match output_path_override {
             Some(p) => PathBuf::from(p),
@@ -808,6 +1045,7 @@ pub async fn export_audio_only_cmd(
                 }
             }
         };
+        validate_audio_output_ext(&raw_dst)?;
         let dst = if raw_dst == src {
             raw_dst
         } else {
@@ -822,7 +1060,7 @@ pub async fn export_audio_only_cmd(
                 &dst,
                 track_index,
                 norm_audio,
-                Some(&EXPORT_CANCEL),
+                Some(_guard.token()),
             )
         } else if valid_segments.len() == 1 {
             let (s, e) = valid_segments[0];
@@ -833,7 +1071,7 @@ pub async fn export_audio_only_cmd(
                 &dst,
                 track_index,
                 norm_audio,
-                Some(&EXPORT_CANCEL),
+                Some(_guard.token()),
             )
         } else {
             extract_audio_stream_with_options(
@@ -843,7 +1081,7 @@ pub async fn export_audio_only_cmd(
                 &dst,
                 track_index,
                 norm_audio,
-                Some(&EXPORT_CANCEL),
+                Some(_guard.token()),
             )
         };
 
@@ -875,4 +1113,49 @@ pub async fn export_audio_only_cmd(
     })
     .await
     .map_err(|e| format!("Audio export failed: {e}"))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_active_export_guard_mutex_and_token_isolation() {
+        let g1 = acquire_export_token().expect("first guard should acquire");
+        let second = acquire_export_token();
+        assert!(second.is_err(), "concurrent export must be rejected");
+
+        let t1 = Arc::clone(&g1.token);
+        assert!(!t1.load(Ordering::Relaxed));
+        cancel_export_cmd();
+        assert!(t1.load(Ordering::Relaxed), "cancel must flip active task token");
+
+        drop(g1);
+
+        let g2 = acquire_export_token().expect("slot should release after drop");
+        assert!(
+            !g2.token().load(Ordering::Relaxed),
+            "new task must receive a fresh uncancelled token"
+        );
+        assert!(
+            t1.load(Ordering::Relaxed),
+            "starting new task must not reset previous task token"
+        );
+        drop(g2);
+    }
+
+    #[test]
+    fn test_output_ext_validators() {
+        assert!(validate_media_output_ext(Path::new("clip.mp4")).is_ok());
+        assert!(validate_media_output_ext(Path::new("clip.m4a")).is_ok());
+        assert!(validate_media_output_ext(Path::new("clip.exe")).is_err());
+        assert!(validate_media_output_ext(Path::new("clip")).is_err());
+
+        assert!(validate_audio_output_ext(Path::new("out.mp3")).is_ok());
+        assert!(validate_audio_output_ext(Path::new("out.mp4")).is_err());
+
+        assert!(validate_snapshot_output_ext(Path::new("frame.jpg")).is_ok());
+        assert!(validate_snapshot_output_ext(Path::new("frame.png")).is_ok());
+        assert!(validate_snapshot_output_ext(Path::new("frame.sh")).is_err());
+    }
 }

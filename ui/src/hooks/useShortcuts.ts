@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 
 interface ShortcutActions {
   enabled?: boolean;
@@ -33,42 +33,16 @@ interface ShortcutActions {
   invertSegments?: () => void;
 }
 
-export function useShortcuts({
-  enabled = true,
-  togglePlay,
-  markIn,
-  markOut,
-  triggerExport,
-  onNextHighlight,
-  stepFrameForward,
-  stepFrameBackward,
-  seekPrevKeyframe,
-  seekNextKeyframe,
-  sliceAtPlayhead,
-  mergeWithNext,
-  toggleSkipSilencePreview,
-  toggleLoopSelection,
-  toggleMute,
-  cyclePlaybackSpeed,
-  rewindShuttle,
-  zoomIn,
-  zoomOut,
-  resetZoom,
-  undo,
-  redo,
-  openFile,
-  exportSnapshot,
-  toggleInspector,
-  toggleLogs,
-  deleteCurrentClip,
-  selectPrevClip,
-  selectNextClip,
-  invertSegments,
-}: ShortcutActions) {
+export function useShortcuts(actions: ShortcutActions) {
+  const { enabled = true } = actions;
+  const actionsRef = useRef<ShortcutActions>(actions);
+  actionsRef.current = actions;
+
   useEffect(() => {
     if (!enabled) return;
 
     const handleKeyDown = (e: KeyboardEvent) => {
+      const a = actionsRef.current;
       const target = e.target as HTMLElement | null;
       if (target) {
         if (target.isContentEditable || target.tagName === "TEXTAREA" || target.tagName === "SELECT") {
@@ -99,42 +73,42 @@ export function useShortcuts({
 
       if ((e.ctrlKey || e.metaKey) && e.code === "KeyZ") {
         e.preventDefault();
-        if (e.shiftKey && redo) {
-          redo();
-        } else if (undo) {
-          undo();
+        if (e.shiftKey && a.redo) {
+          a.redo();
+        } else if (a.undo) {
+          a.undo();
         }
         return;
       }
 
-      if ((e.ctrlKey || e.metaKey) && e.code === "KeyY") {
-        if (redo) {
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.code === "KeyY") {
+        if (a.redo) {
           e.preventDefault();
-          redo();
+          a.redo();
         }
         return;
       }
 
-      if ((e.ctrlKey || e.metaKey) && e.code === "KeyI") {
-        if (toggleInspector) {
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.code === "KeyI") {
+        if (a.toggleInspector) {
           e.preventDefault();
-          toggleInspector();
+          a.toggleInspector();
         }
         return;
       }
 
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.code === "KeyL") {
-        if (toggleLogs) {
+        if (a.toggleLogs) {
           e.preventDefault();
-          toggleLogs();
+          a.toggleLogs();
         }
         return;
       }
 
-      if ((e.ctrlKey || e.metaKey) && e.code === "KeyO") {
-        if (openFile) {
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.code === "KeyO") {
+        if (a.openFile) {
           e.preventDefault();
-          openFile();
+          a.openFile();
         }
         return;
       }
@@ -145,74 +119,88 @@ export function useShortcuts({
 
       switch (e.code) {
         case "Space":
-        case "KeyK":
           e.preventDefault();
-          togglePlay();
+          a.togglePlay();
+          break;
+        case "KeyK":
+          if (e.shiftKey) return;
+          e.preventDefault();
+          a.togglePlay();
           break;
         case "KeyJ":
-          if (rewindShuttle) {
+          if (e.shiftKey) return;
+          if (a.rewindShuttle) {
             e.preventDefault();
-            rewindShuttle();
+            a.rewindShuttle();
           }
           break;
         case "KeyL":
-          if (cyclePlaybackSpeed) {
+          if (e.shiftKey) return;
+          if (a.cyclePlaybackSpeed) {
             e.preventDefault();
-            cyclePlaybackSpeed();
+            a.cyclePlaybackSpeed();
           }
           break;
         case "KeyI":
           e.preventDefault();
-          if (e.shiftKey && invertSegments) {
-            invertSegments();
-          } else {
-            markIn();
+          if (e.shiftKey && a.invertSegments) {
+            a.invertSegments();
+          } else if (!e.shiftKey) {
+            a.markIn();
           }
           break;
         case "KeyO":
+          if (e.shiftKey) return;
           e.preventDefault();
-          markOut();
+          a.markOut();
           break;
         case "KeyX":
-          if (sliceAtPlayhead) {
+          if (e.shiftKey) return;
+          if (a.sliceAtPlayhead) {
             e.preventDefault();
-            sliceAtPlayhead();
+            a.sliceAtPlayhead();
           }
           break;
         case "KeyG":
-          if (mergeWithNext) {
+          if (e.shiftKey) return;
+          if (a.mergeWithNext) {
             e.preventDefault();
-            mergeWithNext();
+            a.mergeWithNext();
           }
           break;
         case "KeyS":
-          if (toggleSkipSilencePreview) {
+          if (e.shiftKey) return;
+          if (a.toggleSkipSilencePreview) {
             e.preventDefault();
-            toggleSkipSilencePreview();
+            a.toggleSkipSilencePreview();
           }
           break;
         case "KeyR":
-          if (toggleLoopSelection) {
+          if (e.shiftKey) return;
+          if (a.toggleLoopSelection) {
             e.preventDefault();
-            toggleLoopSelection();
+            a.toggleLoopSelection();
           }
           break;
         case "KeyM":
-          if (toggleMute) {
+          if (e.shiftKey) return;
+          if (a.toggleMute) {
             e.preventDefault();
-            toggleMute();
+            a.toggleMute();
           }
           break;
         case "KeyH":
-          if (onNextHighlight) {
+          if (e.shiftKey) return;
+          if (a.onNextHighlight) {
             e.preventDefault();
-            onNextHighlight();
+            a.onNextHighlight();
           }
           break;
         case "KeyP":
-          if (exportSnapshot) {
+          if (e.shiftKey) return;
+          if (a.exportSnapshot) {
             e.preventDefault();
-            exportSnapshot();
+            a.exportSnapshot();
           }
           break;
         case "Enter":
@@ -224,62 +212,62 @@ export function useShortcuts({
             return;
           }
           e.preventDefault();
-          triggerExport();
+          a.triggerExport();
           break;
         case "Delete":
         case "Backspace":
-          if (deleteCurrentClip) {
+          if (a.deleteCurrentClip) {
             e.preventDefault();
-            deleteCurrentClip();
+            a.deleteCurrentClip();
           }
           break;
         case "BracketLeft":
-          if (selectPrevClip) {
+          if (a.selectPrevClip) {
             e.preventDefault();
-            selectPrevClip();
+            a.selectPrevClip();
           }
           break;
         case "BracketRight":
-          if (selectNextClip) {
+          if (a.selectNextClip) {
             e.preventDefault();
-            selectNextClip();
+            a.selectNextClip();
           }
           break;
         case "ArrowRight":
           e.preventDefault();
-          if (e.shiftKey && seekNextKeyframe) {
-            seekNextKeyframe();
-          } else if (stepFrameForward) {
-            stepFrameForward();
+          if (e.shiftKey && a.seekNextKeyframe) {
+            a.seekNextKeyframe();
+          } else if (a.stepFrameForward) {
+            a.stepFrameForward();
           }
           break;
         case "ArrowLeft":
           e.preventDefault();
-          if (e.shiftKey && seekPrevKeyframe) {
-            seekPrevKeyframe();
-          } else if (stepFrameBackward) {
-            stepFrameBackward();
+          if (e.shiftKey && a.seekPrevKeyframe) {
+            a.seekPrevKeyframe();
+          } else if (a.stepFrameBackward) {
+            a.stepFrameBackward();
           }
           break;
         case "Equal":
         case "NumpadAdd":
-          if (zoomIn) {
+          if (a.zoomIn) {
             e.preventDefault();
-            zoomIn();
+            a.zoomIn();
           }
           break;
         case "Minus":
         case "NumpadSubtract":
-          if (zoomOut) {
+          if (a.zoomOut) {
             e.preventDefault();
-            zoomOut();
+            a.zoomOut();
           }
           break;
         case "Digit0":
         case "Numpad0":
-          if (resetZoom) {
+          if (a.resetZoom) {
             e.preventDefault();
-            resetZoom();
+            a.resetZoom();
           }
           break;
       }
@@ -287,36 +275,5 @@ export function useShortcuts({
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [
-    enabled,
-    togglePlay,
-    markIn,
-    markOut,
-    triggerExport,
-    onNextHighlight,
-    stepFrameForward,
-    stepFrameBackward,
-    seekPrevKeyframe,
-    seekNextKeyframe,
-    sliceAtPlayhead,
-    mergeWithNext,
-    toggleSkipSilencePreview,
-    toggleLoopSelection,
-    toggleMute,
-    cyclePlaybackSpeed,
-    rewindShuttle,
-    zoomIn,
-    zoomOut,
-    resetZoom,
-    undo,
-    redo,
-    openFile,
-    exportSnapshot,
-    toggleInspector,
-    toggleLogs,
-    deleteCurrentClip,
-    selectPrevClip,
-    selectNextClip,
-    invertSegments,
-  ]);
+  }, [enabled]);
 }

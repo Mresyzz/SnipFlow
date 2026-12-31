@@ -1,20 +1,26 @@
 use snipflow::{
     batch_export_segments_with_progress, build_audio_concat_filter_script,
     build_audio_concat_filter_script_with_options, build_highlight_segments,
-    check_keyframe_alignment, clear_logs, compute_waveform_peaks_from_pcm_s16le,
+    check_keyframe_alignment, clear_logs, compute_adaptive_waveform_bins,
+    compute_parallel_worker_plan, compute_waveform_peaks_from_pcm_s16le,
     export_cmx3600_edl_with_mode, export_fcpxml_full, export_segments_csv,
-    extract_merged_audio_segments, extract_stream_rotation, find_nearest_keyframe,
-    find_next_gop_boundary, format_utc_timestamp, generate_cmx3600_edl_string, generate_cmx3600_edl_string_with_mode, generate_fcpxml_string,
-    generate_fcpxml_string_full, generate_fcpxml_string_with_meta, generate_segments_csv_string,
+    extract_merged_audio_segments, extract_stream_rotation, find_aligned_start_keyframe,
+    find_nearest_keyframe, find_next_gop_boundary, format_utc_timestamp, format_x264_level,
+    generate_cmx3600_edl_string, generate_cmx3600_edl_string_with_mode,
+    generate_cmx3600_edl_with_options, generate_fcpxml_string, generate_fcpxml_string_full,
+    generate_fcpxml_string_with_meta, generate_fcpxml_with_options, generate_segments_csv_string,
     generate_youtube_chapters_string, get_logs_snapshot, init_logging, invert_silence,
     invert_silence_with_padding, invert_silence_with_padding_and_filter, is_attached_pic_stream,
-    lossless_cut_with_mode, merge_and_dedup_peaks, parse_duration_tag_str, parse_ebur128_peaks,
-    parse_frame_rate, parse_keyframe_frames_compact, parse_keyframe_packets_compact,
-    parse_segments_csv_str, parse_showinfo_scene_peaks, parse_silencedetect_logs,
-    parse_time_base_den, parse_time_spec, parse_volumedetect_output, record_log,
-    resolve_log_file_path, run_command_cancellable, seamless_merge_with_progress,
-    seconds_to_smpte, summarize_command_stderr, unique_output_path, AudioStreamInfo, CutMode,
-    MediaContainerValidation, SnipFlowError,
+    is_smart_cut_pix_fmt_supported, is_supported_media_ext, is_supported_media_file,
+    is_supported_snapshot_ext, lossless_cut_with_mode, merge_and_dedup_peaks,
+    parse_duration_tag_str, parse_ebur128_peaks, parse_frame_rate, parse_keyframe_frames_compact,
+    parse_keyframe_packets_compact, parse_non_square_sar, parse_segments_csv_str,
+    parse_showinfo_scene_peaks, parse_silencedetect_logs, parse_time_base_den, parse_time_spec,
+    parse_volumedetect_output, prepare_ffmpeg_input_path, prepare_ffmpeg_output_path, record_log,
+    resolve_effective_cut_mode, resolve_log_file_path, run_command_cancellable, sanitize_extension,
+    seamless_merge_with_progress, seconds_to_smpte, seconds_to_smpte_drop_frame,
+    summarize_command_stderr, unique_output_path, AudioStreamInfo, CutMode, EdlOptions,
+    FcpxmlOptions, MediaContainerValidation, SnipFlowError,
 };
 use std::path::Path;
 use std::process::Command;
@@ -304,7 +310,7 @@ fn test_nle_fcpxml_with_meta() {
     );
     assert!(xml.contains(r#"width="3840" height="2160""#));
     assert!(xml.contains(r#"frameDuration="1001/60000s""#));
-    assert!(xml.contains(r#"name="FFVideoFormat2160p60""#));
+    assert!(xml.contains(r#"name="FFVideoFormat2160p5994""#));
 }
 
 #[test]
@@ -826,4 +832,532 @@ fn test_media_container_validation_rotation_serde_compat() {
         serde_json::from_str(legacy_json).expect("legacy MediaContainerValidation JSON must parse");
     assert_eq!(parsed.rotation, None);
     assert_eq!(parsed.width, Some(1920));
+}
+
+#[test]
+fn test_sanitize_extension_and_whitelists() {
+    assert_eq!(sanitize_extension("MP4"), Some("mp4".to_string()));
+    assert_eq!(sanitize_extension(" .Mkv "), Some("mkv".to_string()));
+    assert_eq!(sanitize_extension("mp4'\nfile 'evil"), None);
+    assert_eq!(sanitize_extension("../mp4"), None);
+    assert_eq!(sanitize_extension(""), None);
+    assert_eq!(sanitize_extension("abcdefghijk"), None);
+
+    assert!(is_supported_media_ext("mp4"));
+    assert!(is_supported_media_ext(".MKV"));
+    assert!(is_supported_media_ext("m4a"));
+    assert!(!is_supported_media_ext("exe"));
+    assert!(!is_supported_media_ext("sh"));
+
+    assert!(is_supported_media_file(Path::new("demo.mov")));
+    assert!(!is_supported_media_file(Path::new("script.ps1")));
+
+    assert!(is_supported_snapshot_ext("jpg"));
+    assert!(is_supported_snapshot_ext(".PNG"));
+    assert!(is_supported_snapshot_ext("webp"));
+    assert!(!is_supported_snapshot_ext("svg"));
+}
+
+#[test]
+fn test_prepare_ffmpeg_paths_safety() {
+    let dash_in = prepare_ffmpeg_input_path(Path::new("-evil.mp4")).expect("dash file should normalize");
+    assert!(dash_in.is_absolute(), "relative input must become absolute");
+    assert!(dash_in.ends_with("-evil.mp4"));
+
+    assert!(prepare_ffmpeg_input_path(Path::new("")).is_err());
+    assert!(prepare_ffmpeg_input_path(Path::new("a\0b.mp4")).is_err());
+    assert!(prepare_ffmpeg_input_path(Path::new("a\nb.mp4")).is_err());
+    assert!(prepare_ffmpeg_input_path(Path::new("a\rb.mp4")).is_err());
+
+    let dash_out = prepare_ffmpeg_output_path(Path::new("-out.mp4")).expect("dash output should normalize");
+    assert!(dash_out.is_absolute());
+    assert!(prepare_ffmpeg_output_path(Path::new("http://example.com/out.mp4")).is_err());
+    assert!(prepare_ffmpeg_output_path(Path::new("concat://a|b")).is_err());
+    assert!(prepare_ffmpeg_output_path(Path::new("out\n.mp4")).is_err());
+}
+
+#[test]
+fn test_find_aligned_start_keyframe_avoids_backward_seek() {
+    let keyframes = vec![0.0, 2.0, 4.0, 6.0];
+
+    // 1.990 is within 18ms of kf=2.0 -> must snap forward to 2.0 so FFmpeg -ss won't jump back to 0.0
+    assert_eq!(find_aligned_start_keyframe(&keyframes, 1.990, 5.0), Some(2.0));
+    assert_eq!(find_aligned_start_keyframe(&keyframes, 2.012, 5.0), Some(2.0));
+    assert_eq!(find_aligned_start_keyframe(&keyframes, 2.050, 5.0), None);
+    // Too close to end must not align
+    assert_eq!(find_aligned_start_keyframe(&keyframes, 1.990, 2.020), None);
+}
+
+#[test]
+fn test_resolve_effective_cut_mode_fallbacks() {
+    let base = MediaContainerValidation {
+        is_valid: true,
+        format_name: "mp4".to_string(),
+        duration: 10.0,
+        has_video: true,
+        has_audio: true,
+        video_codec: Some("h264".to_string()),
+        video_profile: Some("High".to_string()),
+        video_level: Some(40),
+        video_pix_fmt: Some("yuv420p".to_string()),
+        color_space: Some("bt709".to_string()),
+        color_primaries: Some("bt709".to_string()),
+        color_transfer: Some("bt709".to_string()),
+        color_range: Some("tv".to_string()),
+        sample_aspect_ratio: Some("1:1".to_string()),
+        audio_codec: Some("aac".to_string()),
+        audio_sample_rate: Some(48000),
+        audio_channels: Some(2),
+        audio_bit_rate: Some(192000),
+        width: Some(1920),
+        height: Some(1080),
+        fps: Some(30.0),
+        video_time_base: Some(30000),
+        file_size_bytes: Some(1024),
+        bit_rate: Some(1000),
+        rotation: None,
+        error_message: None,
+    };
+
+    assert_eq!(
+        resolve_effective_cut_mode(CutMode::SmartCopy, Some(&base), Path::new("out.mp4")),
+        (CutMode::SmartCopy, None)
+    );
+    assert_eq!(
+        resolve_effective_cut_mode(CutMode::ExactFrame, Some(&base), Path::new("out.mp4")),
+        (CutMode::ExactFrame, None)
+    );
+
+    let mut hevc = base.clone();
+    hevc.video_codec = Some("hevc".to_string());
+    assert_eq!(
+        resolve_effective_cut_mode(CutMode::SmartCopy, Some(&hevc), Path::new("out.mp4")),
+        (CutMode::StreamCopy, Some("non_h264"))
+    );
+
+    let mut rotated = base.clone();
+    rotated.rotation = Some(90);
+    assert_eq!(
+        resolve_effective_cut_mode(CutMode::SmartCopy, Some(&rotated), Path::new("out.mp4")),
+        (CutMode::StreamCopy, Some("rotated"))
+    );
+
+    let mut opus = base.clone();
+    opus.audio_codec = Some("opus".to_string());
+    assert_eq!(
+        resolve_effective_cut_mode(CutMode::SmartCopy, Some(&opus), Path::new("out.mp4")),
+        (CutMode::StreamCopy, Some("non_aac_audio"))
+    );
+
+    assert_eq!(
+        resolve_effective_cut_mode(CutMode::SmartCopy, Some(&base), Path::new("out.webm")),
+        (CutMode::StreamCopy, Some("webm_container"))
+    );
+
+    let mut audio_only = base.clone();
+    audio_only.has_video = false;
+    audio_only.video_codec = None;
+    assert_eq!(
+        resolve_effective_cut_mode(CutMode::SmartCopy, Some(&audio_only), Path::new("out.m4a")),
+        (CutMode::StreamCopy, Some("audio_only"))
+    );
+
+    let mut ten_bit = base.clone();
+    ten_bit.video_pix_fmt = Some("yuv420p10le".to_string());
+    assert_eq!(
+        resolve_effective_cut_mode(CutMode::SmartCopy, Some(&ten_bit), Path::new("out.mp4")),
+        (CutMode::StreamCopy, Some("unsupported_pix_fmt"))
+    );
+}
+
+#[test]
+fn test_smart_cut_encoding_helpers_and_worker_plan() {
+    assert!(is_smart_cut_pix_fmt_supported(None));
+    assert!(is_smart_cut_pix_fmt_supported(Some("yuv420p")));
+    assert!(is_smart_cut_pix_fmt_supported(Some("YUVJ420P")));
+    assert!(!is_smart_cut_pix_fmt_supported(Some("yuv420p10le")));
+    assert!(!is_smart_cut_pix_fmt_supported(Some("yuv422p")));
+
+    assert_eq!(format_x264_level(40), Some("4.0".to_string()));
+    assert_eq!(format_x264_level(51), Some("5.1".to_string()));
+    assert_eq!(format_x264_level(-99), None);
+    assert_eq!(format_x264_level(9), None);
+
+    assert_eq!(parse_non_square_sar("1:1"), None);
+    assert_eq!(parse_non_square_sar("4:3"), Some((4, 3)));
+    assert_eq!(parse_non_square_sar("0:1"), None);
+
+    let (w1, t1) = compute_parallel_worker_plan(1);
+    assert_eq!((w1, t1), (1, None));
+    let (w4, t4) = compute_parallel_worker_plan(8);
+    assert!((1..=4).contains(&w4));
+    if w4 > 1 {
+        assert!(t4.is_some_and(|t| t >= 1));
+    }
+}
+
+#[test]
+fn test_version_consistency_across_manifests() {
+    let cargo_ver = env!("CARGO_PKG_VERSION");
+
+    let tauri_raw = std::fs::read_to_string("tauri.conf.json").expect("read tauri.conf.json");
+    let tauri_json: serde_json::Value =
+        serde_json::from_str(&tauri_raw).expect("parse tauri.conf.json");
+    assert_eq!(tauri_json["version"].as_str(), Some(cargo_ver));
+
+    let pkg_raw = std::fs::read_to_string("ui/package.json").expect("read ui/package.json");
+    let pkg_json: serde_json::Value =
+        serde_json::from_str(&pkg_raw).expect("parse ui/package.json");
+    assert_eq!(pkg_json["version"].as_str(), Some(cargo_ver));
+}
+
+#[test]
+fn test_fcpxml_options_abs_uri_vertical_and_no_audio() {
+    let xml = generate_fcpxml_with_options(
+        Path::new("relative_clip.mp4"),
+        &[(0.0, 2.0)],
+        FcpxmlOptions {
+            total_duration: 10.0,
+            width: 1080,
+            height: 1920,
+            fps: 30.0,
+            has_video: true,
+            has_audio: false,
+        },
+    );
+    assert!(xml.contains(r#"name="FFVideoFormatRateUndefined""#));
+    assert!(xml.contains(r#"hasVideo="1" hasAudio="0""#));
+    assert!(
+        xml.contains("src=\"file:///") && !xml.contains("src=\"file:///relative_clip.mp4\""),
+        "relative path must be resolved to absolute file:// URI: {xml}"
+    );
+    assert!(!xml.contains("\\\\?\\"), "Windows verbatim prefix must be stripped");
+
+    let xml_2398 = generate_fcpxml_with_options(
+        Path::new("film.mov"),
+        &[(0.0, 1.0)],
+        FcpxmlOptions {
+            total_duration: 5.0,
+            width: 1920,
+            height: 1080,
+            fps: 23.976,
+            has_video: true,
+            has_audio: true,
+        },
+    );
+    assert!(xml_2398.contains(r#"name="FFVideoFormat1080p2398""#));
+    assert!(xml_2398.contains(r#"frameDuration="1001/24000s""#));
+}
+
+#[test]
+fn test_edl_drop_frame_smpte_and_over_999_events() {
+    let fps_2997 = 30000.0 / 1001.0;
+    assert_eq!(seconds_to_smpte_drop_frame(1799.0 / fps_2997, fps_2997), "00:00:59;29");
+    assert_eq!(seconds_to_smpte_drop_frame(1800.0 / fps_2997, fps_2997), "00:01:00;02");
+    assert_eq!(seconds_to_smpte_drop_frame(17982.0 / fps_2997, fps_2997), "00:10:00;00");
+    assert_eq!(seconds_to_smpte_drop_frame(107892.0 / fps_2997, fps_2997), "01:00:00;00");
+
+    let fps_5994 = 60000.0 / 1001.0;
+    assert_eq!(seconds_to_smpte_drop_frame(3599.0 / fps_5994, fps_5994), "00:00:59;59");
+    assert_eq!(seconds_to_smpte_drop_frame(3600.0 / fps_5994, fps_5994), "00:01:00;04");
+    assert_eq!(seconds_to_smpte_drop_frame(35964.0 / fps_5994, fps_5994), "00:10:00;00");
+    assert_eq!(seconds_to_smpte_drop_frame(215784.0 / fps_5994, fps_5994), "01:00:00;00");
+
+    assert_eq!(seconds_to_smpte_drop_frame(65.5, 30.0), "00:01:05:15");
+
+    let edl_df = generate_cmx3600_edl_with_options(
+        "silent.mp4",
+        &[(0.0, 2.0)],
+        EdlOptions {
+            fps: 29.97,
+            has_video: true,
+            has_audio: false,
+            drop_frame: None,
+        },
+    );
+    assert!(edl_df.contains("FCM: DROP FRAME"));
+    assert!(edl_df.contains("001  AX       V     C"));
+    assert!(edl_df.contains("00:00:00;00"));
+
+    let many_segs: Vec<(f64, f64)> = (0..1005).map(|i| (i as f64, i as f64 + 0.5)).collect();
+    let edl_many = generate_cmx3600_edl_with_options(
+        "long.mp4",
+        &many_segs,
+        EdlOptions {
+            fps: 30.0,
+            has_video: true,
+            has_audio: true,
+            drop_frame: Some(false),
+        },
+    );
+    assert!(edl_many.contains("FCM: NON-DROP FRAME"));
+    assert!(edl_many.contains("1000  AX"));
+    assert!(edl_many.contains("1005  AX"));
+}
+
+#[test]
+fn test_adaptive_waveform_bins_scaling() {
+    assert_eq!(compute_adaptive_waveform_bins(0.0), 1200);
+    assert_eq!(compute_adaptive_waveform_bins(-5.0), 1200);
+    assert_eq!(compute_adaptive_waveform_bins(f64::NAN), 1200);
+    assert_eq!(compute_adaptive_waveform_bins(120.0), 1200);
+    assert_eq!(compute_adaptive_waveform_bins(600.0), 2400);
+    assert_eq!(compute_adaptive_waveform_bins(1200.0), 4800);
+    assert_eq!(compute_adaptive_waveform_bins(3600.0), 9600);
+    assert_eq!(compute_adaptive_waveform_bins(99999.0), 12000);
+}
+
+#[test]
+fn test_cli_parser_validation_and_equals_syntax() {
+    use snipflow::cli::{
+        dispatch_cli, parse_cli_trim_args, parse_cut_args, parse_info_args, CliOutcome,
+    };
+    let s = |vals: &[&str]| vals.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+
+    assert_eq!(dispatch_cli(&[], "snipflow").unwrap(), CliOutcome::OpenGui(None));
+
+    let parsed = parse_cli_trim_args(&s(&[
+        "input.mp4",
+        "out.mp4",
+        "--db",
+        "-32",
+        "--min-silence=0.8",
+        "--padding=0.1",
+        "--mode=exact",
+        "--track=2",
+    ]))
+    .expect("valid cli args");
+    assert_eq!(parsed.custom_db, Some(-32.0));
+    assert_eq!(parsed.min_silence, 0.8);
+    assert_eq!(parsed.padding_sec, 0.1);
+    assert_eq!(parsed.mode, CutMode::ExactFrame);
+    assert_eq!(parsed.track_index, Some(2));
+
+    let parsed_eq_db =
+        parse_cli_trim_args(&s(&["input.mp4", "--db=-28.5", "--track", "1"])).expect("eq db");
+    assert_eq!(parsed_eq_db.custom_db, Some(-28.5));
+    assert_eq!(parsed_eq_db.track_index, Some(1));
+
+    let cut = parse_cut_args(&s(&["in.mp4", "1", "5", "--mode=copy", "--track=1"]))
+        .expect("cut args");
+    assert_eq!(cut.mode, CutMode::StreamCopy);
+    assert_eq!(cut.track_index, Some(1));
+
+    assert!(parse_cli_trim_args(&s(&["in.mp4", "--track=abc"])).is_err());
+    assert!(parse_cli_trim_args(&s(&["in.mp4", "--mode=bogus"])).is_err());
+    assert!(parse_cli_trim_args(&s(&["in.mp4", "--min-silence=nan"])).is_err());
+    assert!(parse_cli_trim_args(&s(&["in.mp4", "--min-silence=0"])).is_err());
+    assert!(parse_cli_trim_args(&s(&["in.mp4", "--padding=-0.1"])).is_err());
+    assert!(parse_cli_trim_args(&s(&["in.mp4", "--segments"])).is_err());
+    assert!(parse_cli_trim_args(&s(&["in.mp4", "--db"])).is_err());
+    assert!(parse_info_args(&s(&["in.mp4", "--json=true"])).is_err());
+}
+
+#[test]
+fn test_proxy_strategy_and_cache_lru() {
+    use snipflow::{
+        choose_proxy_strategy, compute_proxy_cache_filename, prune_proxy_cache, ProxyStrategy,
+    };
+
+    let h264_aac = MediaContainerValidation {
+        is_valid: true,
+        format_name: "matroska,webm".to_string(),
+        duration: 10.0,
+        has_video: true,
+        has_audio: true,
+        video_codec: Some("h264".to_string()),
+        video_profile: None,
+        video_level: None,
+        video_pix_fmt: Some("yuv420p".to_string()),
+        color_space: None,
+        color_primaries: None,
+        color_transfer: None,
+        color_range: None,
+        sample_aspect_ratio: None,
+        audio_codec: Some("aac".to_string()),
+        audio_sample_rate: None,
+        audio_channels: None,
+        audio_bit_rate: None,
+        width: None,
+        height: None,
+        fps: None,
+        video_time_base: None,
+        file_size_bytes: None,
+        bit_rate: None,
+        rotation: None,
+        error_message: None,
+    };
+    assert_eq!(choose_proxy_strategy(Some(&h264_aac)), ProxyStrategy::RemuxFast);
+
+    let mut h264_ac3 = h264_aac.clone();
+    h264_ac3.audio_codec = Some("ac3".to_string());
+    assert_eq!(
+        choose_proxy_strategy(Some(&h264_ac3)),
+        ProxyStrategy::RemuxVideoTranscodeAudio
+    );
+
+    let mut hevc = h264_aac.clone();
+    hevc.video_codec = Some("hevc".to_string());
+    assert_eq!(
+        choose_proxy_strategy(Some(&hevc)),
+        ProxyStrategy::TranscodeLightProxy
+    );
+
+    let mut rotated = h264_aac.clone();
+    rotated.rotation = Some(90);
+    assert_eq!(
+        choose_proxy_strategy(Some(&rotated)),
+        ProxyStrategy::TranscodeLightProxy
+    );
+
+    let audio_only = MediaContainerValidation {
+        is_valid: true,
+        format_name: "flac".to_string(),
+        duration: 10.0,
+        has_video: false,
+        has_audio: true,
+        video_codec: None,
+        video_profile: None,
+        video_level: None,
+        video_pix_fmt: None,
+        color_space: None,
+        color_primaries: None,
+        color_transfer: None,
+        color_range: None,
+        sample_aspect_ratio: None,
+        audio_codec: Some("flac".to_string()),
+        audio_sample_rate: None,
+        audio_channels: None,
+        audio_bit_rate: None,
+        width: None,
+        height: None,
+        fps: None,
+        video_time_base: None,
+        file_size_bytes: None,
+        bit_rate: None,
+        rotation: None,
+        error_message: None,
+    };
+    assert_eq!(
+        choose_proxy_strategy(Some(&audio_only)),
+        ProxyStrategy::TranscodeAudioOnlyProxy
+    );
+
+    let n1 = compute_proxy_cache_filename(Path::new("a.mkv"), 100, 10, Some(0), ProxyStrategy::RemuxFast);
+    let n2 = compute_proxy_cache_filename(Path::new("a.mkv"), 100, 10, Some(1), ProxyStrategy::RemuxFast);
+    let n3 = compute_proxy_cache_filename(Path::new("a.flac"), 100, 10, Some(0), ProxyStrategy::TranscodeAudioOnlyProxy);
+    assert_ne!(n1, n2);
+    assert!(n1.ends_with(".mp4"));
+    assert!(n3.ends_with(".m4a"));
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("snipflow_proxy_lru_{stamp}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let old_file = dir.join("proxy_0000000000000001.mp4");
+    let new_file = dir.join("proxy_0000000000000002.mp4");
+    let tmp_file = dir.join("proxy_0000000000000003.1.0.tmp.mp4");
+    std::fs::write(&old_file, vec![1u8; 60]).unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    std::fs::write(&new_file, vec![2u8; 60]).unwrap();
+    std::fs::write(&tmp_file, vec![3u8; 60]).unwrap();
+
+    let removed = prune_proxy_cache(&dir, 80).expect("prune cache");
+    assert_eq!(removed, 1);
+    assert!(!old_file.exists());
+    assert!(new_file.exists());
+    assert!(tmp_file.exists(), ".tmp files must be ignored by LRU prune");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_transcript_parse_srt_vtt_whisper_json() {
+    use snipflow::parse_transcript_str;
+
+    let srt = "\u{feff}1\r\n00:00:00,000 --> 00:00:01,500\r\n<i>Intro</i> text\r\n\r\n2\r\n00:00:02,000 --> 00:00:03,000\r\n嗯...\r\n";
+    let doc_srt = parse_transcript_str(srt, Some("srt"), &[]).expect("parse srt");
+    assert_eq!(doc_srt.source_format, "srt");
+    assert_eq!(doc_srt.cues.len(), 2);
+    assert_eq!(doc_srt.cues[0].text, "Intro text");
+    assert!(doc_srt.cues[1].is_filler);
+    assert_eq!(doc_srt.filler_count, 1);
+
+    let vtt = "WEBVTT\n\nNOTE ignore\n\n00:03.500 --> 00:06.000 line:10%\nMain section\n";
+    let doc_vtt = parse_transcript_str(vtt, None, &[]).expect("parse vtt");
+    assert_eq!(doc_vtt.source_format, "vtt");
+    assert_eq!(doc_vtt.cues.len(), 1);
+    assert_eq!(doc_vtt.cues[0].start, 3.5);
+    assert_eq!(doc_vtt.cues[0].end, 6.0);
+
+    let cpp_json = r#"{"transcription":[{"offsets":{"from":0,"to":2000},"text":"Opening"},{"offsets":{"from":2100,"to":2700},"text":"um uh"}]}"#;
+    let doc_cpp = parse_transcript_str(cpp_json, Some("json"), &[]).expect("parse whisper.cpp json");
+    assert_eq!(doc_cpp.cues.len(), 2);
+    assert_eq!(doc_cpp.filler_count, 1);
+
+    let oai_json = r#"{"segments":[{"start":1.0,"end":4.0,"text":"那个方案非常好"}]}"#;
+    let doc_oai = parse_transcript_str(oai_json, None, &[]).expect("parse openai whisper json");
+    assert_eq!(doc_oai.cues.len(), 1);
+    assert!(!doc_oai.cues[0].is_filler);
+}
+
+#[test]
+fn test_transcript_filler_removal_and_titled_chapters() {
+    use snipflow::{
+        build_transcript_cut_segments, generate_titled_youtube_chapters, is_filler_cue_text,
+        parse_transcript_str, subtract_cut_intervals,
+    };
+
+    assert!(is_filler_cue_text("um, you know", &[]));
+    assert!(is_filler_cue_text("那个呃", &[]));
+    assert!(is_filler_cue_text("口头禅", &["口头禅".to_string()]));
+    assert!(!is_filler_cue_text("um we ship this today", &[]));
+    assert!(!is_filler_cue_text("其实这个想法非常可行", &[]));
+
+    let srt = "1\n00:00:00,000 --> 00:00:04,000\nWelcome to SnipFlow\n\n2\n00:00:04,200 --> 00:00:05,000\nuh\n\n3\n00:00:05,200 --> 00:00:09,000\nSmart Cut Demo\n";
+    let doc = parse_transcript_str(srt, Some("srt"), &[]).expect("parse doc");
+    let segs = build_transcript_cut_segments(&doc.cues, &[0, 2], 10.0, 0.05, 0.1);
+    assert_eq!(segs.len(), 2);
+
+    let chapters = generate_titled_youtube_chapters(&segs, &doc.cues);
+    assert_eq!(chapters, "00:00 Welcome to SnipFlow\n00:04 Smart Cut Demo");
+
+    let after_sub = subtract_cut_intervals(&[(0.0, 10.0)], &[(4.2, 5.0)], 0.2);
+    assert_eq!(after_sub, vec![(0.0, 4.2), (5.0, 10.0)]);
+}
+
+#[test]
+fn test_cli_transcript_and_transcribe_parser() {
+    use snipflow::cli::{parse_cli_trim_args, parse_transcribe_args};
+    let s = |vals: &[&str]| vals.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+
+    let trim = parse_cli_trim_args(&s(&[
+        "talk.mp4",
+        "--transcript=talk.srt",
+        "--remove-fillers",
+        "--filler-words=foo, bar",
+        "--whisper-model=ggml-base.bin",
+        "--language=zh",
+    ]))
+    .expect("parse cli transcript flags");
+    assert_eq!(trim.transcript_path.unwrap().to_str(), Some("talk.srt"));
+    assert!(trim.remove_fillers);
+    assert_eq!(trim.filler_words, vec!["foo".to_string(), "bar".to_string()]);
+    assert_eq!(trim.language.as_deref(), Some("zh"));
+
+    let tr = parse_transcribe_args(&s(&[
+        "talk.mp4",
+        "out.srt",
+        "--whisper-model",
+        "ggml-base.bin",
+        "--track=1",
+        "--chapters",
+    ]))
+    .expect("parse transcribe args");
+    assert_eq!(tr.track_index, Some(1));
+    assert!(tr.export_chapters);
+
+    assert!(parse_transcribe_args(&s(&["talk.mp4"])).is_err());
+    assert!(parse_cli_trim_args(&s(&["talk.mp4", "--remove-fillers=true"])).is_err());
 }

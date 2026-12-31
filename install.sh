@@ -4,7 +4,7 @@ set -eu
 
 REPO="Mresyzz/SnipFlow"
 BINARY_NAME="snipflow"
-FALLBACK_VERSION="v0.8.0"
+FALLBACK_VERSION="v0.9.0"
 
 INSTALL_DIR="${SNIPFLOW_INSTALL_DIR:-"$HOME/.local/bin"}"
 mkdir -p "$INSTALL_DIR"
@@ -122,7 +122,8 @@ if ! download_asset "$DOWNLOAD_URL" "$TMP_DIR/archive.tar.gz"; then
 
   if [ -n "$ALT_VERSION" ] && [ "$ALT_VERSION" != "$VERSION" ]; then
     echo "[*] Falling back to ${ALT_VERSION}"
-    ALT_URL="https://github.com/${REPO}/releases/download/${ALT_VERSION}/snipflow-${ALT_VERSION}-${TARGET}.tar.gz"
+    ARCHIVE_NAME="snipflow-${ALT_VERSION}-${TARGET}.tar.gz"
+    ALT_URL="https://github.com/${REPO}/releases/download/${ALT_VERSION}/${ARCHIVE_NAME}"
     if ! download_asset "$ALT_URL" "$TMP_DIR/archive.tar.gz"; then
       echo "[!] Failed to download ${ALT_VERSION}." >&2
       exit 1
@@ -133,6 +134,43 @@ if ! download_asset "$DOWNLOAD_URL" "$TMP_DIR/archive.tar.gz"; then
     exit 1
   fi
 fi
+
+CHECKSUMS_URL="https://github.com/${REPO}/releases/download/${VERSION}/checksums.txt"
+if ! download_asset "$CHECKSUMS_URL" "$TMP_DIR/checksums.txt"; then
+  echo "[!] Failed to download checksums.txt for ${VERSION}." >&2
+  exit 1
+fi
+
+EXPECTED_HASH="$(awk -v name="$ARCHIVE_NAME" '$2 == name || $2 == ("*" name) { print tolower($1); exit }' "$TMP_DIR/checksums.txt")"
+case "$EXPECTED_HASH" in
+  ""|*[!0-9a-f]*)
+    echo "[!] Checksum entry missing or invalid for ${ARCHIVE_NAME}." >&2
+    exit 1
+    ;;
+  *)
+    if [ "${#EXPECTED_HASH}" -ne 64 ]; then
+      echo "[!] Invalid SHA256 digest length for ${ARCHIVE_NAME}." >&2
+      exit 1
+    fi
+    ;;
+esac
+
+if command -v sha256sum >/dev/null 2>&1; then
+  ACTUAL_HASH="$(sha256sum "$TMP_DIR/archive.tar.gz" | awk '{ print tolower($1) }')"
+elif command -v shasum >/dev/null 2>&1; then
+  ACTUAL_HASH="$(shasum -a 256 "$TMP_DIR/archive.tar.gz" | awk '{ print tolower($1) }')"
+else
+  echo "[!] Need sha256sum or shasum in PATH to verify download integrity." >&2
+  exit 1
+fi
+
+if [ "$ACTUAL_HASH" != "$EXPECTED_HASH" ]; then
+  echo "[!] SHA256 verification failed for ${ARCHIVE_NAME}!" >&2
+  echo "    expected: $EXPECTED_HASH" >&2
+  echo "    actual:   $ACTUAL_HASH" >&2
+  exit 1
+fi
+echo "[OK] SHA256 verified for ${ARCHIVE_NAME}"
 
 # --no-same-owner prevents chown EPERM inside unprivileged containers
 if tar --help 2>&1 | grep -q -- '--no-same-owner'; then

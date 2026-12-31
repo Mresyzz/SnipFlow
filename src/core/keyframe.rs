@@ -1,7 +1,10 @@
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use serde::{Deserialize, Serialize};
-use crate::core::ffmpeg::{find_binary, run_command};
+use crate::core::ffmpeg::{
+    find_binary, prepare_ffmpeg_input_path, run_command_cancellable, FFMPEG_PROTOCOL_WHITELIST,
+};
 use crate::error::{Result, SnipFlowError};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -139,40 +142,57 @@ pub fn parse_keyframe_frames_compact(stdout: &str) -> Vec<f64> {
 }
 
 // Probe packet keyframes first without decoding; fall back to frame-level scan for raw streams.
-pub fn get_keyframes(video_path: &Path) -> Result<Vec<f64>> {
+pub fn get_keyframes_cancellable(
+    video_path: &Path,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<Vec<f64>> {
     if !video_path.exists() {
         return Err(SnipFlowError::FileNotFound(video_path.to_path_buf()));
     }
+    if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+        return Err(SnipFlowError::Cancelled);
+    }
 
+    let safe_path = prepare_ffmpeg_input_path(video_path)?;
     let ffprobe_path = find_binary("ffprobe")?;
     let mut cmd = Command::new(&ffprobe_path);
 
     cmd.args([
         "-v", "error",
+        "-protocol_whitelist", FFMPEG_PROTOCOL_WHITELIST,
         "-select_streams", "v:0",
         "-show_entries", "packet=pts_time,dts_time,flags",
         "-of", "compact=p=0",
     ]);
-    cmd.arg(video_path);
+    cmd.arg(&safe_path);
 
-    let output = run_command(&mut cmd, "ffprobe extract packet keyframes")?;
+    let output = run_command_cancellable(&mut cmd, "ffprobe extract packet keyframes", cancel_flag)?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let packet_keyframes = parse_keyframe_packets_compact(&stdout);
     if !packet_keyframes.is_empty() {
         return Ok(packet_keyframes);
     }
+    if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+        return Err(SnipFlowError::Cancelled);
+    }
 
     let mut fallback_cmd = Command::new(ffprobe_path);
     fallback_cmd.args([
         "-v", "error",
+        "-protocol_whitelist", FFMPEG_PROTOCOL_WHITELIST,
         "-select_streams", "v:0",
         "-skip_frame", "nokey",
         "-show_entries", "frame=pts_time,best_effort_timestamp_time,key_frame",
         "-of", "compact=p=0",
     ]);
-    fallback_cmd.arg(video_path);
+    fallback_cmd.arg(&safe_path);
 
-    let fallback_out = run_command(&mut fallback_cmd, "ffprobe extract frame keyframes")?;
+    let fallback_out =
+        run_command_cancellable(&mut fallback_cmd, "ffprobe extract frame keyframes", cancel_flag)?;
     let fallback_stdout = String::from_utf8_lossy(&fallback_out.stdout);
     Ok(parse_keyframe_frames_compact(&fallback_stdout))
+}
+
+pub fn get_keyframes(video_path: &Path) -> Result<Vec<f64>> {
+    get_keyframes_cancellable(video_path, None)
 }

@@ -22,7 +22,6 @@ import { useI18n } from "../i18n";
 interface ToolbarProps {
   inPoint: number | null;
   outPoint: number | null;
-  currentTime: number;
   keyframes: number[];
   isMagneticSnapEnabled: boolean;
   noiseDb: number;
@@ -64,7 +63,7 @@ interface ToolbarProps {
   onBuildHighlightReel: () => void;
 }
 
-export const Toolbar: React.FC<ToolbarProps> = ({
+const ToolbarComponent: React.FC<ToolbarProps> = ({
   inPoint,
   outPoint,
   keyframes,
@@ -511,3 +510,5 @@ export const Toolbar: React.FC<ToolbarProps> = ({
     </div>
   );
 };
+
+export const Toolbar = React.memo(ToolbarComponent);

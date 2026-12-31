@@ -1,7 +1,23 @@
 use std::path::Path;
 use std::process::Command;
-use crate::core::ffmpeg::{find_binary, run_command};
+use std::sync::atomic::{AtomicBool, Ordering};
+use crate::core::ffmpeg::{
+    find_binary, prepare_ffmpeg_input_path, run_command_cancellable, FFMPEG_PROTOCOL_WHITELIST,
+};
 use crate::error::{Result, SnipFlowError};
+
+/// Compute adaptive waveform bin count based on media duration.
+pub fn compute_adaptive_waveform_bins(duration_sec: f64) -> usize {
+    if !duration_sec.is_finite() || duration_sec <= 120.0 {
+        return 1200;
+    }
+    if duration_sec <= 1200.0 {
+        ((duration_sec * 4.0).round() as usize).clamp(1200, 4800)
+    } else {
+        let extra = ((duration_sec - 1200.0) * 2.0).round() as usize;
+        (4800 + extra).clamp(4800, 12000)
+    }
+}
 
 pub fn compute_waveform_peaks_from_pcm_s16le(raw_bytes: &[u8], samples_count: usize) -> Vec<f32> {
     if samples_count == 0 {
@@ -48,19 +64,24 @@ pub fn compute_waveform_peaks_from_pcm_s16le(raw_bytes: &[u8], samples_count: us
     peaks
 }
 
-pub fn generate_waveform_peaks(
+pub fn generate_waveform_peaks_cancellable(
     video_path: &Path,
     samples_count: usize,
     track_index: Option<usize>,
+    cancel_flag: Option<&AtomicBool>,
 ) -> Result<Vec<f32>> {
     if !video_path.exists() {
         return Err(SnipFlowError::FileNotFound(video_path.to_path_buf()));
+    }
+    if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+        return Err(SnipFlowError::Cancelled);
     }
 
     if samples_count == 0 {
         return Ok(Vec::new());
     }
 
+    let safe_path = prepare_ffmpeg_input_path(video_path)?;
     let ffmpeg_path = find_binary("ffmpeg")?;
     let mut cmd = Command::new(ffmpeg_path);
 
@@ -70,10 +91,11 @@ pub fn generate_waveform_peaks(
     cmd.args([
         "-nostats",
         "-hide_banner",
+        "-protocol_whitelist", FFMPEG_PROTOCOL_WHITELIST,
         "-vn",
         "-i",
     ]);
-    cmd.arg(video_path);
+    cmd.arg(&safe_path);
     cmd.args([
         "-map",
         &map_arg,
@@ -86,6 +108,14 @@ pub fn generate_waveform_peaks(
         "-",
     ]);
 
-    let output = run_command(&mut cmd, "ffmpeg generate waveform")?;
+    let output = run_command_cancellable(&mut cmd, "ffmpeg generate waveform", cancel_flag)?;
     Ok(compute_waveform_peaks_from_pcm_s16le(&output.stdout, samples_count))
+}
+
+pub fn generate_waveform_peaks(
+    video_path: &Path,
+    samples_count: usize,
+    track_index: Option<usize>,
+) -> Result<Vec<f32>> {
+    generate_waveform_peaks_cancellable(video_path, samples_count, track_index, None)
 }

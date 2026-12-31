@@ -40,7 +40,17 @@ export interface MediaContainerValidation {
   has_audio: boolean;
   video_codec?: string;
   video_profile?: string | null;
+  video_level?: number | null;
+  video_pix_fmt?: string | null;
+  color_space?: string | null;
+  color_primaries?: string | null;
+  color_transfer?: string | null;
+  color_range?: string | null;
+  sample_aspect_ratio?: string | null;
   audio_codec?: string;
+  audio_sample_rate?: number | null;
+  audio_channels?: number | null;
+  audio_bit_rate?: number | null;
   width?: number;
   height?: number;
   fps?: number | null;
@@ -60,6 +70,7 @@ export interface MediaInspection {
   audio_tracks: AudioStreamInfo[];
   peak_highlights: number[];
   waveform_peaks: number[];
+  volume_profile?: AudioVolumeProfile | null;
   validation?: MediaContainerValidation;
 }
 
@@ -82,6 +93,7 @@ export interface CutResult {
   end: number;
   duration: number;
   mode?: CutMode;
+  fallback_reason?: string | null;
 }
 
 export interface BatchExportResult {
@@ -89,12 +101,16 @@ export interface BatchExportResult {
   total_elapsed_ms: number;
   output_dir: string;
   clips: string[];
+  effective_mode?: CutMode;
+  fallback_reason?: string | null;
 }
 
 export interface SeamlessMergeResult {
   output_path: string;
   total_elapsed_ms: number;
   merged_segments_count: number;
+  effective_mode?: CutMode;
+  fallback_reason?: string | null;
 }
 
 export interface NleExportResult {
@@ -121,6 +137,7 @@ export interface ExportProgressPayload {
   completed: number;
   total: number;
   label?: string | null;
+  current_path?: string | null;
 }
 
 export interface BatchQueueItemResult {
@@ -151,4 +168,38 @@ export interface ClipDraft {
   minSilenceDuration: number;
   silencePaddingSec: number;
   updatedAt: number;
+}
+
+export type ProxyStrategy =
+  | 'remux_fast'
+  | 'remux_video_transcode_audio'
+  | 'transcode_light_proxy'
+  | 'transcode_audio_only_proxy';
+
+export interface ProxyPreviewResult {
+  proxy_path: string;
+  strategy: ProxyStrategy;
+  cache_hit: boolean;
+  elapsed_ms: number;
+  file_size_bytes: number;
+}
+
+export interface TranscriptCue {
+  index: number;
+  start: number;
+  end: number;
+  text: string;
+  is_filler: boolean;
+}
+
+export interface TranscriptDocument {
+  source_format: string;
+  cues: TranscriptCue[];
+  filler_count: number;
+}
+
+export interface WhisperStatus {
+  available: boolean;
+  binary_path: string | null;
+  default_model: string | null;
 }

@@ -1,15 +1,180 @@
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 use serde::{Deserialize, Serialize};
 use crate::error::{Result, SnipFlowError};
+
+const MAX_CAPTURED_STDOUT_BYTES: usize = 64 * 1024 * 1024;
+const MAX_CAPTURED_STDERR_BYTES: usize = 8 * 1024 * 1024;
+
+type BinaryCacheKey = (String, String, String, String);
+static BINARY_CACHE: OnceLock<Mutex<HashMap<BinaryCacheKey, PathBuf>>> = OnceLock::new();
+
+fn binary_cache() -> &'static Mutex<HashMap<BinaryCacheKey, PathBuf>> {
+    BINARY_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn read_stream_capped<R: Read>(mut reader: R, max_bytes: usize, keep_tail: bool) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if buf.len() < max_bytes {
+                    let take = n.min(max_bytes - buf.len());
+                    buf.extend_from_slice(&chunk[..take]);
+                    if keep_tail && n > take {
+                        let overflow = n - take;
+                        if overflow >= max_bytes {
+                            buf.clear();
+                            buf.extend_from_slice(&chunk[n - max_bytes..n]);
+                        } else {
+                            buf.drain(..overflow);
+                            buf.extend_from_slice(&chunk[take..n]);
+                        }
+                    }
+                } else if keep_tail && max_bytes > 0 {
+                    if n >= max_bytes {
+                        buf.clear();
+                        buf.extend_from_slice(&chunk[n - max_bytes..n]);
+                    } else {
+                        buf.drain(..n);
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    buf
+}
+
+fn sanitize_color_tag(raw: Option<String>) -> Option<String> {
+    let val = raw?;
+    let trimmed = val.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("unknown")
+        || trimmed.eq_ignore_ascii_case("unspecified")
+        || trimmed.eq_ignore_ascii_case("reserved")
+    {
+        return None;
+    }
+    Some(trimmed.to_ascii_lowercase())
+}
+
+fn sanitize_sample_aspect_ratio(raw: Option<String>) -> Option<String> {
+    let val = raw?;
+    let trimmed = val.trim();
+    let (num_str, den_str) = trimmed.split_once(':')?;
+    let num = num_str.trim().parse::<u32>().ok()?;
+    let den = den_str.trim().parse::<u32>().ok()?;
+    (num > 0 && den > 0).then(|| format!("{num}:{den}"))
+}
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x08000000; // Suppress child console flash on Windows GUI launches
+
+pub const FFMPEG_PROTOCOL_WHITELIST: &str = "file,pipe";
+
+pub fn is_supported_media_ext(ext: &str) -> bool {
+    matches!(
+        ext.trim().trim_start_matches('.').to_ascii_lowercase().as_str(),
+        "mp4"
+            | "mkv"
+            | "mov"
+            | "webm"
+            | "avi"
+            | "flv"
+            | "ts"
+            | "m4v"
+            | "mp3"
+            | "wav"
+            | "m4a"
+            | "flac"
+            | "ogg"
+            | "aac"
+    )
+}
+
+pub fn is_supported_media_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(is_supported_media_ext)
+        .unwrap_or(false)
+}
+
+pub fn is_supported_snapshot_ext(ext: &str) -> bool {
+    matches!(
+        ext.trim().trim_start_matches('.').to_ascii_lowercase().as_str(),
+        "jpg" | "jpeg" | "png" | "webp"
+    )
+}
+
+pub fn sanitize_extension(ext: &str) -> Option<String> {
+    let clean = ext.trim().trim_start_matches('.');
+    if clean.is_empty() || clean.len() > 10 {
+        return None;
+    }
+    if clean.chars().all(|c| c.is_ascii_alphanumeric()) {
+        Some(clean.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+pub fn prepare_ffmpeg_input_path(path: &Path) -> Result<PathBuf> {
+    let raw = path.to_string_lossy();
+    if raw.trim().is_empty() {
+        return Err(SnipFlowError::ParseError(
+            "Input media path cannot be empty".to_string(),
+        ));
+    }
+    if raw.contains('\0') || raw.contains('\r') || raw.contains('\n') {
+        return Err(SnipFlowError::ParseError(
+            "Input media path contains invalid control characters".to_string(),
+        ));
+    }
+    if path.is_absolute() {
+        Ok(path.to_path_buf())
+    } else {
+        Ok(std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path))
+    }
+}
+
+pub fn prepare_ffmpeg_output_path(path: &Path) -> Result<PathBuf> {
+    let raw = path.to_string_lossy();
+    if raw.trim().is_empty() {
+        return Err(SnipFlowError::ParseError(
+            "Output media path cannot be empty".to_string(),
+        ));
+    }
+    if raw.contains('\0') || raw.contains('\r') || raw.contains('\n') {
+        return Err(SnipFlowError::ParseError(
+            "Output media path contains invalid control characters".to_string(),
+        ));
+    }
+    if raw.contains("://") {
+        return Err(SnipFlowError::ParseError(
+            "Output media path cannot use URI protocol schemes".to_string(),
+        ));
+    }
+    if path.is_absolute() {
+        Ok(path.to_path_buf())
+    } else {
+        Ok(std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path))
+    }
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct AudioStreamInfo {
@@ -192,16 +357,49 @@ pub fn parse_duration_tag_str(raw: &str) -> Option<f64> {
 
 pub fn find_binary(binary_name: &str) -> Result<PathBuf> {
     let env_key = format!("SNIPFLOW_{}", binary_name.to_uppercase());
-    if let Ok(custom_path) = std::env::var(&env_key) {
-        let path = PathBuf::from(custom_path);
+    let generic_env = format!("{}_PATH", binary_name.to_uppercase());
+    let env_custom = std::env::var(&env_key).unwrap_or_default();
+    let env_generic = std::env::var(&generic_env).unwrap_or_default();
+    let env_path = std::env::var("PATH").unwrap_or_default();
+    let cache_key = (
+        binary_name.to_ascii_lowercase(),
+        env_custom.clone(),
+        env_generic.clone(),
+        env_path.clone(),
+    );
+
+    {
+        let guard = binary_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = guard.get(&cache_key) {
+            if !cached.is_absolute() || cached.is_file() {
+                return Ok(cached.clone());
+            }
+        }
+    }
+
+    let resolved = find_binary_uncached(binary_name, &env_custom, &env_generic, &env_path)?;
+    {
+        let mut guard = binary_cache().lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(cache_key, resolved.clone());
+    }
+    Ok(resolved)
+}
+
+fn find_binary_uncached(
+    binary_name: &str,
+    env_custom: &str,
+    env_generic: &str,
+    env_path: &str,
+) -> Result<PathBuf> {
+    if !env_custom.is_empty() {
+        let path = PathBuf::from(env_custom);
         if path.is_file() {
             return Ok(path);
         }
     }
 
-    let generic_env = format!("{}_PATH", binary_name.to_uppercase());
-    if let Ok(custom_path) = std::env::var(&generic_env) {
-        let path = PathBuf::from(custom_path);
+    if !env_generic.is_empty() {
+        let path = PathBuf::from(env_generic);
         if path.is_file() {
             return Ok(path);
         }
@@ -241,8 +439,8 @@ pub fn find_binary(binary_name: &str) -> Result<PathBuf> {
     }
 
     let exe_name = format_exe_name(binary_name);
-    if let Ok(path_var) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_var) {
+    if !env_path.is_empty() {
+        for dir in std::env::split_paths(env_path) {
             let candidate = dir.join(&exe_name);
             if candidate.is_file() {
                 return Ok(candidate);
@@ -397,18 +595,14 @@ pub fn run_command_cancellable(
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
     let out_handle = std::thread::spawn(move || -> Vec<u8> {
-        let mut buf = Vec::new();
-        if let Some(mut r) = stdout_pipe {
-            let _ = r.read_to_end(&mut buf);
-        }
-        buf
+        stdout_pipe
+            .map(|r| read_stream_capped(r, MAX_CAPTURED_STDOUT_BYTES, false))
+            .unwrap_or_default()
     });
     let err_handle = std::thread::spawn(move || -> Vec<u8> {
-        let mut buf = Vec::new();
-        if let Some(mut r) = stderr_pipe {
-            let _ = r.read_to_end(&mut buf);
-        }
-        buf
+        stderr_pipe
+            .map(|r| read_stream_capped(r, MAX_CAPTURED_STDERR_BYTES, true))
+            .unwrap_or_default()
     });
 
     let status = loop {
@@ -453,14 +647,16 @@ pub fn get_duration(video_path: &Path) -> Result<f64> {
         return Ok(validation.duration);
     }
 
+    let safe_path = prepare_ffmpeg_input_path(video_path)?;
     let ffprobe_path = find_binary("ffprobe")?;
     let mut cmd = Command::new(ffprobe_path);
     cmd.args([
         "-v", "error",
+        "-protocol_whitelist", FFMPEG_PROTOCOL_WHITELIST,
         "-show_entries", "format=duration:stream=duration:stream_tags=DURATION,duration",
         "-of", "default=noprint_wrappers=1:nokey=1",
     ]);
-    cmd.arg(video_path);
+    cmd.arg(&safe_path);
 
     let output = run_command(&mut cmd, "ffprobe probe duration")?;
     let stdout_str = String::from_utf8_lossy(&output.stdout);
@@ -491,15 +687,17 @@ struct FFprobeOutput {
 }
 
 pub fn get_audio_streams(video_path: &Path) -> Result<Vec<AudioStreamInfo>> {
+    let safe_path = prepare_ffmpeg_input_path(video_path)?;
     let ffprobe_path = find_binary("ffprobe")?;
     let mut cmd = Command::new(ffprobe_path);
     cmd.args([
         "-v", "error",
+        "-protocol_whitelist", FFMPEG_PROTOCOL_WHITELIST,
         "-select_streams", "a",
         "-show_entries", "stream=index,codec_name,channels:stream_tags=title,language",
         "-of", "json",
     ]);
-    cmd.arg(video_path);
+    cmd.arg(&safe_path);
 
     let output = run_command(&mut cmd, "ffprobe extract audio tracks")?;
     let json_str = String::from_utf8_lossy(&output.stdout);
@@ -537,7 +735,27 @@ pub struct MediaContainerValidation {
     pub video_codec: Option<String>,
     #[serde(default)]
     pub video_profile: Option<String>,
+    #[serde(default)]
+    pub video_level: Option<i32>,
+    #[serde(default)]
+    pub video_pix_fmt: Option<String>,
+    #[serde(default)]
+    pub color_space: Option<String>,
+    #[serde(default)]
+    pub color_primaries: Option<String>,
+    #[serde(default)]
+    pub color_transfer: Option<String>,
+    #[serde(default)]
+    pub color_range: Option<String>,
+    #[serde(default)]
+    pub sample_aspect_ratio: Option<String>,
     pub audio_codec: Option<String>,
+    #[serde(default)]
+    pub audio_sample_rate: Option<u32>,
+    #[serde(default)]
+    pub audio_channels: Option<u32>,
+    #[serde(default)]
+    pub audio_bit_rate: Option<u64>,
     pub width: Option<u32>,
     pub height: Option<u32>,
     #[serde(default)]
@@ -567,6 +785,15 @@ struct FFprobeStreamSection {
     codec_type: Option<String>,
     codec_name: Option<String>,
     profile: Option<String>,
+    level: Option<i32>,
+    pix_fmt: Option<String>,
+    color_space: Option<String>,
+    color_primaries: Option<String>,
+    color_transfer: Option<String>,
+    color_range: Option<String>,
+    sample_aspect_ratio: Option<String>,
+    sample_rate: Option<String>,
+    bit_rate: Option<String>,
     width: Option<u32>,
     height: Option<u32>,
     channels: Option<u32>,
@@ -630,7 +857,17 @@ fn invalid_validation(msg: impl Into<String>) -> MediaContainerValidation {
         has_audio: false,
         video_codec: None,
         video_profile: None,
+        video_level: None,
+        video_pix_fmt: None,
+        color_space: None,
+        color_primaries: None,
+        color_transfer: None,
+        color_range: None,
+        sample_aspect_ratio: None,
         audio_codec: None,
+        audio_sample_rate: None,
+        audio_channels: None,
+        audio_bit_rate: None,
         width: None,
         height: None,
         fps: None,
@@ -665,14 +902,20 @@ pub fn probe_media_summary(video_path: &Path) -> Result<(MediaContainerValidatio
         }
     };
 
+    let safe_path = match prepare_ffmpeg_input_path(video_path) {
+        Ok(p) => p,
+        Err(e) => return Ok((invalid_validation(e.to_string()), Vec::new())),
+    };
+
     let mut cmd = Command::new(ffprobe_path);
     cmd.args([
         "-v", "error",
+        "-protocol_whitelist", FFMPEG_PROTOCOL_WHITELIST,
         "-show_format",
         "-show_streams",
         "-of", "json",
     ]);
-    cmd.arg(video_path);
+    cmd.arg(&safe_path);
 
     let output = match run_command(&mut cmd, "ffprobe preflight validation") {
         Ok(o) => o,
@@ -727,7 +970,17 @@ pub fn probe_media_summary(video_path: &Path) -> Result<(MediaContainerValidatio
     let mut has_audio = false;
     let mut video_codec = None;
     let mut video_profile = None;
+    let mut video_level = None;
+    let mut video_pix_fmt = None;
+    let mut color_space = None;
+    let mut color_primaries = None;
+    let mut color_transfer = None;
+    let mut color_range = None;
+    let mut sample_aspect_ratio = None;
     let mut audio_codec = None;
+    let mut audio_sample_rate = None;
+    let mut audio_channels = None;
+    let mut audio_bit_rate = None;
     let mut width = None;
     let mut height = None;
     let mut fps = None;
@@ -763,6 +1016,16 @@ pub fn probe_media_summary(video_path: &Path) -> Result<(MediaContainerValidatio
                     has_video = true;
                     video_codec = s.codec_name;
                     video_profile = s.profile;
+                    video_level = s.level.filter(|&l| l > 0);
+                    video_pix_fmt = s
+                        .pix_fmt
+                        .map(|p| p.trim().to_ascii_lowercase())
+                        .filter(|p| !p.is_empty());
+                    color_space = sanitize_color_tag(s.color_space);
+                    color_primaries = sanitize_color_tag(s.color_primaries);
+                    color_transfer = sanitize_color_tag(s.color_transfer);
+                    color_range = sanitize_color_tag(s.color_range);
+                    sample_aspect_ratio = sanitize_sample_aspect_ratio(s.sample_aspect_ratio);
                     width = s.width;
                     height = s.height;
                     fps = s
@@ -781,6 +1044,17 @@ pub fn probe_media_summary(video_path: &Path) -> Result<(MediaContainerValidatio
                     if !has_audio {
                         has_audio = true;
                         audio_codec = Some(codec.clone());
+                        audio_sample_rate = s
+                            .sample_rate
+                            .as_deref()
+                            .and_then(|v| v.trim().parse::<u32>().ok())
+                            .filter(|&r| r > 0);
+                        audio_channels = s.channels.filter(|&c| c > 0);
+                        audio_bit_rate = s
+                            .bit_rate
+                            .as_deref()
+                            .and_then(|v| v.trim().parse::<u64>().ok())
+                            .filter(|&b| b > 0);
                     }
 
                     audio_tracks.push(AudioStreamInfo {
@@ -805,7 +1079,17 @@ pub fn probe_media_summary(video_path: &Path) -> Result<(MediaContainerValidatio
         has_audio,
         video_codec,
         video_profile,
+        video_level,
+        video_pix_fmt,
+        color_space,
+        color_primaries,
+        color_transfer,
+        color_range,
+        sample_aspect_ratio,
         audio_codec,
+        audio_sample_rate,
+        audio_channels,
+        audio_bit_rate,
         width,
         height,
         fps,

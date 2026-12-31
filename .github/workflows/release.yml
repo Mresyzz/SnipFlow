@@ -62,7 +62,7 @@ jobs:
         shell: bash
         run: |
           cd ui
-          npm install
+          npm ci
           npm run build
 
       - name: Install Linux build dependencies
@@ -84,10 +84,14 @@ jobs:
       - name: Build release binary
         run: cargo build --release --features custom-protocol --target ${{ matrix.target }}
 
+      - name: Build headless CLI binary
+        run: cargo build --release --no-default-features --bin snipflow-cli --target ${{ matrix.target }}
+
       - name: Strip debug symbols (Unix)
         if: runner.os != 'Windows'
         run: |
           strip "target/${{ matrix.target }}/release/${{ matrix.bin_name }}"
+          strip "target/${{ matrix.target }}/release/snipflow-cli"
 
       - name: Prepare package directory
         shell: bash
@@ -95,28 +99,58 @@ jobs:
           PKG_DIR="snipflow-${{ env.RELEASE_TAG }}-${{ matrix.target }}"
           mkdir -p "$PKG_DIR"
           cp "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "$PKG_DIR/"
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            cp "target/${{ matrix.target }}/release/snipflow-cli.exe" "$PKG_DIR/"
+          else
+            cp "target/${{ matrix.target }}/release/snipflow-cli" "$PKG_DIR/"
+          fi
           cp README.md "$PKG_DIR/"
           cp LICENSE "$PKG_DIR/"
+
+      - name: Create standalone Linux headless CLI archive
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        shell: bash
+        run: |
+          CLI_DIR="snipflow-cli-${{ env.RELEASE_TAG }}-${{ matrix.target }}"
+          mkdir -p "$CLI_DIR"
+          cp "target/${{ matrix.target }}/release/snipflow-cli" "$CLI_DIR/"
+          cp README.md "$CLI_DIR/"
+          cp LICENSE "$CLI_DIR/"
+          ARCHIVE_NAME="${CLI_DIR}.tar.gz"
+          tar -czvf "$ARCHIVE_NAME" "$CLI_DIR"
+          sha256sum "$ARCHIVE_NAME" > "${ARCHIVE_NAME}.sha256"
 
       - name: Bundle portable FFmpeg for Windows
         if: matrix.target == 'x86_64-pc-windows-msvc'
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           $PkgDir = "snipflow-$($env:RELEASE_TAG)-${{ matrix.target }}"
-          Write-Host "Downloading standalone FFmpeg & FFprobe for Windows bundle..."
-          $FfmpegZip = "$env:TEMP\ffmpeg-win64.zip"
-          try {
-              Invoke-WebRequest -Uri "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip" -OutFile $FfmpegZip
-              Expand-Archive -Path $FfmpegZip -DestinationPath "$env:TEMP\ffmpeg-extracted" -Force
-              $BinFolder = Get-ChildItem -Path "$env:TEMP\ffmpeg-extracted" -Recurse -Directory -Filter "bin" | Select-Object -First 1
-              if ($BinFolder) {
-                  Copy-Item -Path "$($BinFolder.FullName)\ffmpeg.exe" -Destination "$PkgDir\ffmpeg.exe"
-                  Copy-Item -Path "$($BinFolder.FullName)\ffprobe.exe" -Destination "$PkgDir\ffprobe.exe"
-                  Write-Host "[OK] Successfully bundled ffmpeg.exe and ffprobe.exe into package"
-              }
-          } catch {
-              Write-Warning "FFmpeg pre-bundle download failed: $_"
+          $FfmpegVersion = "9.1"
+          $FfmpegUrl = "https://github.com/GyanD/codexffmpeg/releases/download/$FfmpegVersion/ffmpeg-$FfmpegVersion-essentials_build.zip"
+          $ExpectedSha256 = "b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd"
+          $FfmpegZip = "$env:TEMP\ffmpeg-$FfmpegVersion-win64.zip"
+          Write-Host "Downloading pinned FFmpeg $FfmpegVersion for Windows bundle..."
+          Invoke-WebRequest -Uri $FfmpegUrl -OutFile $FfmpegZip
+          $ActualSha256 = (Get-FileHash -Path $FfmpegZip -Algorithm SHA256).Hash.ToLower()
+          if ($ActualSha256 -ne $ExpectedSha256) {
+              throw "FFmpeg SHA256 mismatch! expected=$ExpectedSha256 actual=$ActualSha256"
           }
+          $ExtractDir = "$env:TEMP\ffmpeg-extracted"
+          if (Test-Path $ExtractDir) { Remove-Item -Recurse -Force $ExtractDir }
+          Expand-Archive -Path $FfmpegZip -DestinationPath $ExtractDir -Force
+          $BinFolder = Get-ChildItem -Path $ExtractDir -Recurse -Directory -Filter "bin" | Select-Object -First 1
+          if (-not $BinFolder) {
+              throw "FFmpeg archive missing bin directory"
+          }
+          $FfmpegExe = Join-Path $BinFolder.FullName "ffmpeg.exe"
+          $FfprobeExe = Join-Path $BinFolder.FullName "ffprobe.exe"
+          if (-not (Test-Path $FfmpegExe) -or -not (Test-Path $FfprobeExe)) {
+              throw "FFmpeg archive missing ffmpeg.exe or ffprobe.exe"
+          }
+          Copy-Item -Path $FfmpegExe -Destination "$PkgDir\ffmpeg.exe" -Force
+          Copy-Item -Path $FfprobeExe -Destination "$PkgDir\ffprobe.exe" -Force
+          Write-Host "[OK] Verified SHA256 and bundled FFmpeg $FfmpegVersion"
 
       - name: Create archive (Windows)
         if: runner.os == 'Windows'
@@ -199,13 +233,31 @@ jobs:
         shell: bash
         run: |
           cd ui
-          npm install
+          npm ci
           npm run build
 
       - name: Publish Crate to Crates.io
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        shell: bash
         run: |
-          if [ -n "$CARGO_REGISTRY_TOKEN" ]; then
-            cargo publish --no-verify --allow-dirty || echo "Crate version already published on crates.io"
+          set -euo pipefail
+          if [ -z "${CARGO_REGISTRY_TOKEN:-}" ]; then
+            echo "CARGO_REGISTRY_TOKEN not configured; skipping crates.io publish."
+            exit 0
           fi
+          CRATE_VER="$(sed -nE 's/^version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' Cargo.toml | head -n 1)"
+          if [ -z "$CRATE_VER" ]; then
+            echo "Failed to read crate version from Cargo.toml" >&2
+            exit 1
+          fi
+          STATUS="$(curl -s -o /dev/null -w "%{http_code}" -H "User-Agent: SnipFlow-CI/1.0" "https://crates.io/api/v1/crates/snipflow/${CRATE_VER}")"
+          if [ "$STATUS" = "200" ]; then
+            echo "snipflow v${CRATE_VER} already published on crates.io; skipping."
+            exit 0
+          fi
+          if [ "$STATUS" != "404" ]; then
+            echo "Unexpected crates.io API status ${STATUS} when checking snipflow v${CRATE_VER}" >&2
+            exit 1
+          fi
+          cargo publish --allow-dirty

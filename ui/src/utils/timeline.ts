@@ -1,5 +1,5 @@
-import { TranslationKey } from "../i18n";
-import { ContainerFormat, CutMode, MediaInspection } from "../types";
+import type { TranslationKey } from "../i18n";
+import type { ContainerFormat, CutMode, MediaInspection } from "../types";
 
 const PREFS_STORAGE_KEY = "snipflow.prefs";
 const ALLOWED_MIN_SILENCES = [0.3, 0.5, 0.8, 1.2] as const;

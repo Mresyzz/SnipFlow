@@ -1,4 +1,4 @@
-import { ClipDraft } from "../types";
+import type { ClipDraft } from "../types";
 
 const DRAFTS_STORAGE_KEY = "snipflow.drafts.v1";
 const RECENT_STORAGE_KEY = "snipflow.recent.v1";

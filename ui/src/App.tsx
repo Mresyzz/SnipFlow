@@ -1,4 +1,4 @@
-import React, { useState, useCallback, useEffect, useMemo, useRef } from "react";
+import React, { useState, useCallback, useEffect, useRef } from "react";
 import { DropZone } from "./components/DropZone";
 import { VideoPlayer } from "./components/VideoPlayer";
 import { TimelineCanvas } from "./components/TimelineCanvas";
@@ -9,61 +9,26 @@ import { LanguagePopover } from "./components/LanguagePopover";
 import { ShortcutsModal } from "./components/ShortcutsModal";
 import { LogsModal } from "./components/LogsModal";
 import { BatchQueueModal } from "./components/BatchQueueModal";
-import { ToastContainer, ToastMessage, ToastVariant } from "./components/ToastContainer";
+import { TranscriptModal } from "./components/TranscriptModal";
+import { ToastContainer } from "./components/ToastContainer";
 import { useShortcuts } from "./hooks/useShortcuts";
-import { TranslationKey, useI18n } from "./i18n";
-import { convertTauriFileSrc, invokeTauri, isTauriRuntime, listenTauriEvent } from "./utils/tauri";
+import { useToastsAndLogs } from "./hooks/useToastsAndLogs";
+import { useClipEditor, type StatusParamValue } from "./hooks/useClipEditor";
+import { useMediaSession } from "./hooks/useMediaSession";
+import { useExportActions } from "./hooks/useExportActions";
+import { type TranslationKey, useI18n } from "./i18n";
+import { invokeTauri, isTauriRuntime } from "./utils/tauri";
 import { copyTextToClipboard } from "./utils/clipboard";
+import { createPlayheadStore, type PlayheadStore } from "./utils/playheadStore";
+import { areSegmentListsEqual, loadClipDraft } from "./utils/drafts";
 import {
-  areSegmentListsEqual,
-  deleteClipDraft,
-  loadClipDraft,
-  loadRecentFiles,
-  RecentFileEntry,
-  recordRecentFile,
-  removeRecentFile,
-  saveClipDraft,
-} from "./utils/drafts";
-import {
-  SavedPrefs,
-  buildExportFilePath,
-  buildHighlightSegmentsFromPeaks,
-  clampSegmentBounds,
-  computeActiveSegmentsWithPadding,
-  cutModeLabelKey,
-  formatMediaBadge,
-  formatSegmentsCsv,
-  formatYouTubeChapters,
-  insertSegmentSorted,
-  invertActiveSegments,
+  type SavedPrefs,
   isAudioOnlyFileName,
-  isSupportedVideoFileName,
   loadSavedPrefs,
-  mergeAdjacentSegments,
   parseSegmentsCsv,
   savePrefs,
-  utcNowString,
 } from "./utils/timeline";
-import {
-  MediaInspection,
-  CutResult,
-  BatchExportResult,
-  BatchQueueItemResult,
-  BatchQueueResult,
-  SeamlessMergeResult,
-  NleExportResult,
-  SnapshotResult,
-  AudioExportResult,
-  EnvironmentStatus,
-  AudioStreamInfo,
-  AudioVolumeProfile,
-  ClipDraft,
-  ContainerFormat,
-  CutMode,
-  ExportProgressPayload,
-  LogEntry,
-  LogsSnapshot,
-} from "./types";
+import type { ContainerFormat, CutMode, TranscriptDocument } from "./types";
 import {
   AlertTriangle,
   FolderOpen,
@@ -80,11 +45,6 @@ import {
   X,
 } from "lucide-react";
 
-type StatusParamValue =
-  | string
-  | number
-  | { key: TranslationKey; params?: Record<string, string | number> };
-
 type StatusState =
   | { key: TranslationKey; params?: Record<string, StatusParamValue> }
   | { raw: string };
@@ -92,25 +52,24 @@ type StatusState =
 export const App: React.FC = () => {
   const { t, currentLocaleOption } = useI18n();
   const isTauri = isTauriRuntime();
+
   const browserFileInputRef = useRef<HTMLInputElement | null>(null);
   const browserBatchInputRef = useRef<HTMLInputElement | null>(null);
   const browserCsvInputRef = useRef<HTMLInputElement | null>(null);
-  const initialFileCheckedRef = useRef<boolean>(false);
   const exportMenuTriggerRef = useRef<HTMLButtonElement | null>(null);
   const languageMenuTriggerRef = useRef<HTMLButtonElement | null>(null);
+
+  const playheadRef = useRef<PlayheadStore | null>(null);
+  if (!playheadRef.current) {
+    playheadRef.current = createPlayheadStore(0);
+  }
+  const playhead = playheadRef.current;
+
   const initialPrefsRef = useRef<SavedPrefs | null>(null);
   if (!initialPrefsRef.current) {
     initialPrefsRef.current = loadSavedPrefs();
   }
 
-  const [filePath, setFilePath] = useState<string | null>(null);
-  const [videoUrl, setVideoUrl] = useState<string | null>(null);
-  const [isLoading, setIsLoading] = useState<boolean>(false);
-
-  const [envStatus, setEnvStatus] = useState<EnvironmentStatus | null>(null);
-
-  const [duration, setDuration] = useState<number>(0);
-  const [currentTime, setCurrentTime] = useState<number>(0);
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
   const [playbackRate, setPlaybackRate] = useState<number>(1.0);
   const [skipSilencePreview, setSkipSilencePreview] = useState<boolean>(false);
@@ -118,21 +77,6 @@ export const App: React.FC = () => {
   const [isMuted, setIsMuted] = useState<boolean>(false);
   const [volume, setVolume] = useState<number>(initialPrefsRef.current.volume);
 
-  const [keyframes, setKeyframes] = useState<number[]>([]);
-  const [silenceIntervals, setSilenceIntervals] = useState<[number, number][]>([]);
-  const [activeSegments, setActiveSegments] = useState<[number, number][]>([]);
-  const [selectedClipIndex, setSelectedClipIndex] = useState<number | null>(null);
-  const [audioTracks, setAudioTracks] = useState<AudioStreamInfo[]>([]);
-  const [selectedTrackIndex, setSelectedTrackIndex] = useState<number>(0);
-  const [peakHighlights, setPeakHighlights] = useState<number[]>([]);
-  const [waveformPeaks, setWaveformPeaks] = useState<number[]>([]);
-
-  // Undo / Redo stacks for activeSegments edits
-  const [undoStack, setUndoStack] = useState<[number, number][][]>([]);
-  const [redoStack, setRedoStack] = useState<[number, number][][]>([]);
-
-  const [inPoint, setInPoint] = useState<number | null>(null);
-  const [outPoint, setOutPoint] = useState<number | null>(null);
   const [isMagneticSnapEnabled, setIsMagneticSnapEnabled] = useState<boolean>(
     initialPrefsRef.current.isMagneticSnapEnabled
   );
@@ -145,7 +89,6 @@ export const App: React.FC = () => {
   );
   const [zoomLevel, setZoomLevel] = useState<number>(1);
   const [customOutputDir, setCustomOutputDir] = useState<string | null>(null);
-
   const [cutMode, setCutMode] = useState<CutMode>(initialPrefsRef.current.cutMode);
   const [containerFormat, setContainerFormat] = useState<ContainerFormat>(
     initialPrefsRef.current.containerFormat
@@ -153,62 +96,22 @@ export const App: React.FC = () => {
   const [normalizeAudio, setNormalizeAudio] = useState<boolean>(
     initialPrefsRef.current.normalizeAudio
   );
-  const [isCalibrating, setIsCalibrating] = useState<boolean>(false);
-  const [inspectionData, setInspectionData] = useState<MediaInspection | null>(null);
+
   const [isInspectorOpen, setIsInspectorOpen] = useState<boolean>(false);
   const [isShortcutsOpen, setIsShortcutsOpen] = useState<boolean>(false);
   const [isExportMenuOpen, setIsExportMenuOpen] = useState<boolean>(false);
   const [isLanguageMenuOpen, setIsLanguageMenuOpen] = useState<boolean>(false);
-  const [isLogsOpen, setIsLogsOpen] = useState<boolean>(false);
-  const [isBatchQueueOpen, setIsBatchQueueOpen] = useState<boolean>(false);
-  const [batchQueueFiles, setBatchQueueFiles] = useState<string[]>([]);
-  const [isBatchQueueRunning, setIsBatchQueueRunning] = useState<boolean>(false);
-  const [batchLiveItems, setBatchLiveItems] = useState<Record<string, BatchQueueItemResult>>({});
-  const [batchQueueResult, setBatchQueueResult] = useState<BatchQueueResult | null>(null);
-  const [pendingDraft, setPendingDraft] = useState<ClipDraft | null>(null);
-  const [recentFiles, setRecentFiles] = useState<RecentFileEntry[]>(() => loadRecentFiles());
-  const [exportProgress, setExportProgress] = useState<ExportProgressPayload | null>(null);
-  const [logEntries, setLogEntries] = useState<LogEntry[]>([]);
-  const [logFilePath, setLogFilePath] = useState<string | null>(null);
-  const [isLoadingLogs, setIsLoadingLogs] = useState<boolean>(false);
-  const [hasUnreadErrors, setHasUnreadErrors] = useState<boolean>(false);
-  const [volumeProfile, setVolumeProfile] = useState<AudioVolumeProfile | null>(null);
-
-  const [isExporting, setIsExporting] = useState<boolean>(false);
+  const [isTranscriptOpen, setIsTranscriptOpen] = useState<boolean>(false);
+  const [transcriptDoc, setTranscriptDoc] = useState<TranscriptDocument | null>(null);
   const [status, setStatus] = useState<StatusState>({ key: "status.ready" });
   const [statusTone, setStatusTone] = useState<"idle" | "busy" | "error">("idle");
-  const [isWorkspaceDragOver, setIsWorkspaceDragOver] = useState<boolean>(false);
-  const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
-  const rescanReqIdRef = useRef<number>(0);
-  const loadReqIdRef = useRef<number>(0);
-  const selectedClipIndexRef = useRef<number | null>(selectedClipIndex);
-  selectedClipIndexRef.current = selectedClipIndex;
-  const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const draftSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const toastSeqRef = useRef<number>(0);
-  const blobUrlRef = useRef<string | null>(null);
-  const isExportingRef = useRef<boolean>(false);
-  isExportingRef.current = isExporting || isBatchQueueRunning;
-  const isLogsOpenRef = useRef<boolean>(isLogsOpen);
-  isLogsOpenRef.current = isLogsOpen;
-  const localLogSeqRef = useRef<number>(1);
-  const localLogsRef = useRef<LogEntry[]>([
-    {
-      id: 1,
-      timestamp: utcNowString(),
-      level: "INFO",
-      target: "ui",
-      message: "SnipFlow UI initialized",
+  const setStatusKey = useCallback(
+    (key: TranslationKey, params?: Record<string, StatusParamValue>) => {
+      setStatus({ key, params });
     },
-  ]);
-
-  const replaceActiveBlobUrl = useCallback((nextBlob?: string | null) => {
-    if (blobUrlRef.current && blobUrlRef.current !== nextBlob) {
-      URL.revokeObjectURL(blobUrlRef.current);
-    }
-    blobUrlRef.current = nextBlob && nextBlob.startsWith("blob:") ? nextBlob : null;
-  }, []);
+    []
+  );
 
   useEffect(() => {
     savePrefs({
@@ -232,615 +135,158 @@ export const App: React.FC = () => {
     volume,
   ]);
 
-  useEffect(() => {
-    return () => {
-      if (debounceTimerRef.current) {
-        clearTimeout(debounceTimerRef.current);
-      }
-      if (draftSaveTimerRef.current) {
-        clearTimeout(draftSaveTimerRef.current);
-      }
-      if (blobUrlRef.current) {
-        URL.revokeObjectURL(blobUrlRef.current);
-        blobUrlRef.current = null;
-      }
-    };
+  const closePopovers = useCallback(() => {
+    setIsExportMenuOpen(false);
+    setIsLanguageMenuOpen(false);
   }, []);
 
-  useEffect(() => {
-    const fileLabel = filePath ? filePath.split(/[/\\]/).pop() : null;
-    if (!fileLabel) {
-      document.title = "SnipFlow";
-      return;
-    }
-    if (isExporting && exportProgress && exportProgress.total > 0) {
-      const pct = Math.min(100, Math.round((exportProgress.completed / exportProgress.total) * 100));
-      document.title = `[${pct}%] ${fileLabel} — SnipFlow`;
-      return;
-    }
-    document.title = `${fileLabel} — SnipFlow`;
-  }, [filePath, isExporting, exportProgress]);
+  const logs = useToastsAndLogs({ t, onBeforeOpenLogs: closePopovers });
 
-  useEffect(() => {
-    if (!isExporting && !isBatchQueueRunning) return;
-    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
-      e.preventDefault();
-      e.returnValue = "";
-    };
-    window.addEventListener("beforeunload", handleBeforeUnload);
-    return () => window.removeEventListener("beforeunload", handleBeforeUnload);
-  }, [isExporting, isBatchQueueRunning]);
+  // Refs bridging sibling hooks cleanly without circular initialization
+  const isExportingBridgeRef = useRef<boolean>(false);
+  const resetMediaClipsBridgeRef = useRef<
+    (
+      nextPath: string | null,
+      nextDuration: number,
+      nextSegments: [number, number][],
+      checkDraft: boolean
+    ) => void
+  >(() => {});
+  const applyRescannedBridgeRef = useRef<
+    (nextSegments: [number, number][], pushUndo?: boolean) => void
+  >(() => {});
+  const enqueueBatchBridgeRef = useRef<(paths: string[]) => void>(() => {});
 
-  useEffect(() => {
-    if (!isTauriRuntime()) return;
-    let active = true;
-    let unlistenProgress: (() => void) | null = null;
-    let unlistenBatchItem: (() => void) | null = null;
-    void listenTauriEvent<ExportProgressPayload>("snipflow://export-progress", (payload) => {
-      if (active) {
-        setExportProgress(payload);
-      }
-    })
-      .then((fn) => {
-        if (active) {
-          unlistenProgress = fn;
-        } else {
-          fn();
-        }
-      })
-      .catch(() => {});
+  const onResetMediaClipsProxy = useCallback(
+    (
+      nextPath: string | null,
+      nextDuration: number,
+      nextSegments: [number, number][],
+      checkDraft: boolean
+    ) => {
+      resetMediaClipsBridgeRef.current(nextPath, nextDuration, nextSegments, checkDraft);
+    },
+    []
+  );
 
-    void listenTauriEvent<BatchQueueItemResult>("snipflow://batch-item", (item) => {
-      if (active && item?.input_path) {
-        setBatchLiveItems((prev) => ({ ...prev, [item.input_path]: item }));
-      }
-    })
-      .then((fn) => {
-        if (active) {
-          unlistenBatchItem = fn;
-        } else {
-          fn();
-        }
-      })
-      .catch(() => {});
+  const onApplyRescannedProxy = useCallback(
+    (nextSegments: [number, number][], pushUndo?: boolean) => {
+      applyRescannedBridgeRef.current(nextSegments, pushUndo);
+    },
+    []
+  );
 
-    return () => {
-      active = false;
-      if (unlistenProgress) unlistenProgress();
-      if (unlistenBatchItem) unlistenBatchItem();
-    };
+  const onEnqueueBatchProxy = useCallback((paths: string[]) => {
+    enqueueBatchBridgeRef.current(paths);
   }, []);
 
-  useEffect(() => {
-    if (
-      !filePath ||
-      duration <= 0 ||
-      isLoading ||
-      activeSegments.length === 0 ||
-      pendingDraft ||
-      (undoStack.length === 0 && redoStack.length === 0)
-    ) {
-      return;
-    }
-    if (draftSaveTimerRef.current) {
-      clearTimeout(draftSaveTimerRef.current);
-    }
-    draftSaveTimerRef.current = setTimeout(() => {
-      saveClipDraft({
-        path: filePath,
-        duration,
-        activeSegments,
-        selectedClipIndex,
-        noiseDb,
-        minSilenceDuration,
-        silencePaddingSec,
-        updatedAt: Date.now(),
-      });
-    }, 500);
-  }, [
-    filePath,
-    duration,
-    isLoading,
-    activeSegments,
-    selectedClipIndex,
+  const media = useMediaSession({
+    t,
+    playhead,
     noiseDb,
     minSilenceDuration,
     silencePaddingSec,
-    pendingDraft,
-    undoStack.length,
-    redoStack.length,
-  ]);
+    setNoiseDb,
+    setMinSilenceDuration,
+    setZoomLevel,
+    setIsPlaying,
+    isExportingRef: isExportingBridgeRef,
+    browserFileInputRef,
+    onResetMediaClips: onResetMediaClipsProxy,
+    onApplyRescannedSegments: onApplyRescannedProxy,
+    onEnqueueBatchFiles: onEnqueueBatchProxy,
+    setStatusKey,
+    setStatusTone,
+    pushToast: logs.pushToast,
+    logUiEvent: logs.logUiEvent,
+  });
 
-  const dismissToast = useCallback((id: string) => {
-    setToasts((prev) => prev.filter((t) => t.id !== id));
-  }, []);
+  const clip = useClipEditor({
+    playhead,
+    filePath: media.filePath,
+    duration: media.duration,
+    isLoading: media.isLoading,
+    keyframes: media.keyframes,
+    silenceIntervals: media.silenceIntervals,
+    peakHighlights: media.peakHighlights,
+    noiseDb,
+    minSilenceDuration,
+    silencePaddingSec,
+    setSilencePaddingSec,
+    setStatusKey,
+    setStatusTone,
+  });
 
-  const logUiEvent = useCallback(
-    (level: "INFO" | "WARN" | "ERROR", target: string, message: string) => {
-      const clean = message.trim();
-      if (!clean) return;
+  resetMediaClipsBridgeRef.current = clip.resetForNewMedia;
+  applyRescannedBridgeRef.current = clip.applyRescannedSegments;
 
-      if (!isLogsOpenRef.current && level === "ERROR") {
-        setHasUnreadErrors(true);
+  const isAudioOnly = media.inspectionData?.validation
+    ? !media.inspectionData.validation.has_video && media.inspectionData.validation.has_audio
+    : media.filePath
+    ? isAudioOnlyFileName(media.filePath)
+    : false;
+  const effectiveExportFormat: ContainerFormat = isAudioOnly ? "auto" : containerFormat;
+
+  const applyImportedSegments = useCallback(
+    (segments: [number, number][]) => {
+      if (segments.length === 0) {
+        logs.pushToast({
+          variant: "warning",
+          title: t("toast.csvImportFailed"),
+        });
+        return;
       }
-
-      const nextEntry: LogEntry = {
-        id: ++localLogSeqRef.current,
-        timestamp: utcNowString(),
-        level,
-        target,
-        message: clean,
-      };
-      localLogsRef.current = [...localLogsRef.current.slice(-499), nextEntry];
-
-      if (isTauriRuntime()) {
-        if (isLogsOpenRef.current) {
-          setLogEntries((prev) => [...prev.slice(-499), nextEntry]);
-        }
-        void invokeTauri("append_frontend_log_cmd", { level, target, message: clean })
-          .then(async () => {
-            if (isLogsOpenRef.current) {
-              const snap = await invokeTauri<LogsSnapshot>("get_logs_cmd");
-              if (isLogsOpenRef.current) {
-                setLogEntries(snap.entries);
-                setLogFilePath(snap.log_file_path);
-              }
-            }
-          })
-          .catch(() => {});
-      } else if (isLogsOpenRef.current) {
-        setLogEntries([...localLogsRef.current]);
-      }
-    },
-    []
-  );
-
-  useEffect(() => {
-    const onWindowError = (event: ErrorEvent) => {
-      logUiEvent("ERROR", "ui", event.message || "Unhandled window error");
-    };
-    const onUnhandledRejection = (event: PromiseRejectionEvent) => {
-      const reason =
-        event.reason instanceof Error ? event.reason.message : String(event.reason);
-      logUiEvent("ERROR", "ui", `Unhandled promise rejection: ${reason}`);
-    };
-    window.addEventListener("error", onWindowError);
-    window.addEventListener("unhandledrejection", onUnhandledRejection);
-    return () => {
-      window.removeEventListener("error", onWindowError);
-      window.removeEventListener("unhandledrejection", onUnhandledRejection);
-    };
-  }, [logUiEvent]);
-
-  const loadLogs = useCallback(async () => {
-    setIsLoadingLogs(true);
-    try {
-      if (isTauriRuntime()) {
-        const snap = await invokeTauri<LogsSnapshot>("get_logs_cmd");
-        setLogEntries(snap.entries);
-        setLogFilePath(snap.log_file_path);
-      } else {
-        setLogEntries([...localLogsRef.current]);
-        setLogFilePath(null);
-      }
-    } catch (err) {
-      logUiEvent("ERROR", "ui", `Failed to load logs: ${String(err)}`);
-    } finally {
-      setIsLoadingLogs(false);
-    }
-  }, [logUiEvent]);
-
-  const handleOpenLogs = useCallback(() => {
-    setIsExportMenuOpen(false);
-    setIsLanguageMenuOpen(false);
-    setHasUnreadErrors(false);
-    setIsLogsOpen(true);
-    void loadLogs();
-  }, [loadLogs]);
-
-  const pushToast = useCallback(
-    (payload: {
-      variant: ToastVariant;
-      title: string;
-      description?: string;
-      elapsedMs?: number;
-      filePath?: string;
-      durationMs?: number;
-    }) => {
-      const id = `toast-${++toastSeqRef.current}`;
-      setToasts((prev) => [...prev.slice(-3), { id, ...payload }]);
-      if (payload.variant === "error" || payload.variant === "warning") {
-        const summary = payload.description
-          ? `${payload.title}: ${payload.description}`
-          : payload.title;
-        logUiEvent(payload.variant === "error" ? "ERROR" : "WARN", "ui", summary);
-      }
-    },
-    [logUiEvent]
-  );
-
-  const handleClearLogs = useCallback(async () => {
-    try {
-      if (isTauriRuntime()) {
-        await invokeTauri("clear_logs_cmd");
-      }
-      localLogsRef.current = [];
-      setLogEntries([]);
-      setHasUnreadErrors(false);
-      pushToast({
-        variant: "info",
-        title: t("logs.cleared"),
+      clip.pushUndoSnapshot(clip.activeSegments);
+      clip.setActiveSegments(segments);
+      clip.setSelectedClipIndex(0);
+      clip.setInPoint(segments[0][0]);
+      clip.setOutPoint(segments[0][1]);
+      setStatusKey("status.csvImported", { count: segments.length });
+      setStatusTone("idle");
+      logs.pushToast({
+        variant: "success",
+        title: t("toast.csvImported", { count: segments.length }),
       });
-    } catch (err) {
-      pushToast({
-        variant: "error",
-        title: t("logs.title"),
-        description: String(err),
-      });
-    }
-  }, [pushToast, t]);
-
-  const setStatusKey = useCallback(
-    (key: TranslationKey, params?: Record<string, StatusParamValue>) => {
-      setStatus({ key, params });
     },
-    []
+    [clip, logs, setStatusKey, t]
   );
 
-  const pushUndoSnapshot = useCallback((snapshot: [number, number][]) => {
-    setUndoStack((prev) => [...prev.slice(-29), snapshot]);
-    setRedoStack([]);
-    setPendingDraft(null);
-  }, []);
+  const clearPendingDraft = useCallback(() => {
+    clip.setPendingDraft(null);
+  }, [clip.setPendingDraft]);
 
-  const handleUndo = useCallback(() => {
-    if (undoStack.length === 0) {
-      setStatusKey("status.nothingToUndo");
-      setStatusTone("idle");
-      return;
-    }
-    const previousState = undoStack[undoStack.length - 1];
-    setUndoStack((prev) => prev.slice(0, -1));
-    setRedoStack((prev) => [...prev, activeSegments]);
-    setActiveSegments(previousState);
-    if (previousState.length > 0) {
-      const idx = Math.min(selectedClipIndex ?? 0, previousState.length - 1);
-      setSelectedClipIndex(idx);
-      setInPoint(previousState[idx][0]);
-      setOutPoint(previousState[idx][1]);
-    } else {
-      setSelectedClipIndex(null);
-    }
-    setStatusKey("status.undidEdit", { count: previousState.length });
-    setStatusTone("idle");
-  }, [undoStack, activeSegments, selectedClipIndex, setStatusKey]);
+  const exporter = useExportActions({
+    t,
+    playhead,
+    filePath: media.filePath,
+    duration: media.duration,
+    inspectionData: media.inspectionData,
+    isAudioOnly,
+    activeSegments: clip.activeSegments,
+    inPoint: clip.inPoint,
+    outPoint: clip.outPoint,
+    selectedTrackIndex: media.selectedTrackIndex,
+    cutMode,
+    containerFormat,
+    effectiveExportFormat,
+    normalizeAudio,
+    customOutputDir,
+    noiseDb,
+    minSilenceDuration,
+    silencePaddingSec,
+    transcriptCues: transcriptDoc?.cues,
+    browserCsvInputRef,
+    browserBatchInputRef,
+    setStatusKey,
+    setStatusTone,
+    pushToast: logs.pushToast,
+    logUiEvent: logs.logUiEvent,
+    onApplyImportedSegments: applyImportedSegments,
+    onClearPendingDraft: clearPendingDraft,
+  });
 
-  const handleRedo = useCallback(() => {
-    if (redoStack.length === 0) {
-      setStatusKey("status.nothingToRedo");
-      setStatusTone("idle");
-      return;
-    }
-    const nextState = redoStack[redoStack.length - 1];
-    setRedoStack((prev) => prev.slice(0, -1));
-    setUndoStack((prev) => [...prev, activeSegments]);
-    setActiveSegments(nextState);
-    if (nextState.length > 0) {
-      const idx = Math.min(selectedClipIndex ?? 0, nextState.length - 1);
-      setSelectedClipIndex(idx);
-      setInPoint(nextState[idx][0]);
-      setOutPoint(nextState[idx][1]);
-    } else {
-      setSelectedClipIndex(null);
-    }
-    setStatusKey("status.redidEdit", { count: nextState.length });
-    setStatusTone("idle");
-  }, [redoStack, activeSegments, selectedClipIndex, setStatusKey]);
-
-  const handleUpdateInPoint = useCallback(
-    (newIn: number) => {
-      if (selectedClipIndex !== null && selectedClipIndex >= 0 && selectedClipIndex < activeSegments.length) {
-        const currentOut = activeSegments[selectedClipIndex][1];
-        const [clampedIn] = clampSegmentBounds(
-          activeSegments,
-          selectedClipIndex,
-          newIn,
-          currentOut,
-          duration
-        );
-        setInPoint(clampedIn);
-        setActiveSegments((prev) => {
-          if (selectedClipIndex < 0 || selectedClipIndex >= prev.length) return prev;
-          const next = [...prev];
-          const [s, e] = clampSegmentBounds(prev, selectedClipIndex, newIn, prev[selectedClipIndex][1], duration);
-          next[selectedClipIndex] = [s, e];
-          return next;
-        });
-      } else {
-        setInPoint(newIn);
-      }
-    },
-    [selectedClipIndex, activeSegments, duration]
-  );
-
-  const handleUpdateOutPoint = useCallback(
-    (newOut: number) => {
-      if (selectedClipIndex !== null && selectedClipIndex >= 0 && selectedClipIndex < activeSegments.length) {
-        const currentIn = activeSegments[selectedClipIndex][0];
-        const [, clampedOut] = clampSegmentBounds(
-          activeSegments,
-          selectedClipIndex,
-          currentIn,
-          newOut,
-          duration
-        );
-        setOutPoint(clampedOut);
-        setActiveSegments((prev) => {
-          if (selectedClipIndex < 0 || selectedClipIndex >= prev.length) return prev;
-          const next = [...prev];
-          const [s, e] = clampSegmentBounds(prev, selectedClipIndex, prev[selectedClipIndex][0], newOut, duration);
-          next[selectedClipIndex] = [s, e];
-          return next;
-        });
-      } else {
-        setOutPoint(newOut);
-      }
-    },
-    [selectedClipIndex, activeSegments, duration]
-  );
-
-  useEffect(() => {
-    async function checkEnv() {
-      if (isTauriRuntime()) {
-        try {
-          const status = await invokeTauri<EnvironmentStatus>("check_environment_cmd");
-          setEnvStatus(status);
-        } catch (e) {
-          logUiEvent("ERROR", "ui", `Environment check error: ${String(e)}`);
-        }
-      }
-    }
-    checkEnv();
-  }, [logUiEvent]);
-
-  const handleFileSelected = useCallback(
-    async (selectedPath: string, blobUrl?: string) => {
-      const reqId = ++loadReqIdRef.current;
-      ++rescanReqIdRef.current;
-      if (debounceTimerRef.current) {
-        clearTimeout(debounceTimerRef.current);
-        debounceTimerRef.current = null;
-      }
-      setSelectedTrackIndex(0);
-      setZoomLevel(1);
-      setPendingDraft(null);
-      setIsLoading(true);
-      setIsPlaying(false);
-      setStatusKey("status.analyzingMedia");
-      setStatusTone("busy");
-
-      try {
-        if (isTauriRuntime()) {
-          const res = await invokeTauri<MediaInspection>("inspect_media_cmd", {
-            filePath: selectedPath,
-            noiseDb,
-            minSilenceDuration,
-            trackIndex: 0,
-            paddingSec: silencePaddingSec,
-          });
-          if (reqId !== loadReqIdRef.current) return;
-
-          setFilePath(selectedPath);
-          setRecentFiles(recordRecentFile(selectedPath));
-          setUndoStack([]);
-          setRedoStack([]);
-          setVolumeProfile(null);
-
-          try {
-            const converted = await convertTauriFileSrc(selectedPath);
-            if (reqId !== loadReqIdRef.current) return;
-            replaceActiveBlobUrl(null);
-            setVideoUrl(converted);
-          } catch {
-            replaceActiveBlobUrl(blobUrl ?? null);
-            setVideoUrl(blobUrl ?? null);
-          }
-
-          setInspectionData(res);
-          setDuration(res.duration);
-          setCurrentTime(0);
-          setKeyframes(res.keyframes);
-          setSilenceIntervals(res.silence_intervals);
-          setActiveSegments(res.active_segments);
-          setAudioTracks(res.audio_tracks);
-          setPeakHighlights(res.peak_highlights);
-          setWaveformPeaks(res.waveform_peaks || []);
-
-          if (res.active_segments.length > 0) {
-            setSelectedClipIndex(0);
-            setInPoint(res.active_segments[0][0]);
-            setOutPoint(res.active_segments[0][1]);
-          } else {
-            setSelectedClipIndex(null);
-            setInPoint(0);
-            setOutPoint(Math.min(res.duration, 10));
-          }
-
-          if (res.duration > 0) {
-            const saved = loadClipDraft(selectedPath, res.duration);
-            if (saved && !areSegmentListsEqual(saved.activeSegments, res.active_segments)) {
-              setPendingDraft(saved);
-            }
-          }
-
-          const tracksNoteParam: StatusParamValue =
-            res.audio_tracks.length === 0
-              ? { key: "status.noAudioTrack" }
-              : res.audio_tracks.length === 1
-              ? { key: "status.oneAudioTrack" }
-              : {
-                  key: "status.multiAudioTracks",
-                  params: { count: res.audio_tracks.length },
-                };
-
-          setStatusKey("status.readySummary", {
-            keyframes: res.keyframes.length,
-            silences: res.silence_intervals.length,
-            tracksNote: tracksNoteParam,
-          });
-          setStatusTone("idle");
-
-          if (res.audio_tracks.length > 0 || res.validation?.has_video) {
-            void invokeTauri<number[]>("scan_peak_highlights_cmd", {
-              filePath: selectedPath,
-              thresholdLufs: -14.0,
-            })
-              .then((highlights) => {
-                if (reqId === loadReqIdRef.current && Array.isArray(highlights)) {
-                  setPeakHighlights(highlights);
-                }
-              })
-              .catch(() => {});
-          }
-        } else {
-          setFilePath(selectedPath);
-          setInspectionData(null);
-          setDuration(0);
-          setCurrentTime(0);
-          setKeyframes([]);
-          setSilenceIntervals([]);
-          setActiveSegments([]);
-          setSelectedClipIndex(null);
-          setAudioTracks([]);
-          setWaveformPeaks([]);
-          setInPoint(null);
-          setOutPoint(null);
-          setUndoStack([]);
-          setRedoStack([]);
-          setVolumeProfile(null);
-          setPeakHighlights([]);
-          replaceActiveBlobUrl(blobUrl ?? null);
-          setVideoUrl(blobUrl ?? null);
-          setStatusKey("status.browserPreviewMode");
-          setStatusTone("idle");
-        }
-      } catch (err) {
-        if (reqId !== loadReqIdRef.current) return;
-        const message = String(err);
-        setStatusKey("status.analyzeFailed");
-        setStatusTone("error");
-        pushToast({
-          variant: "error",
-          title: t("toast.openMediaFailed"),
-          description: message,
-        });
-      } finally {
-        if (reqId === loadReqIdRef.current) {
-          setIsLoading(false);
-        }
-      }
-    },
-    [noiseDb, minSilenceDuration, silencePaddingSec, pushToast, setStatusKey, replaceActiveBlobUrl, t]
-  );
-
-  useEffect(() => {
-    if (initialFileCheckedRef.current || !isTauriRuntime()) return;
-    initialFileCheckedRef.current = true;
-    void invokeTauri<string | null>("take_initial_file_cmd")
-      .then((initialPath) => {
-        if (initialPath) {
-          void handleFileSelected(initialPath);
-        }
-      })
-      .catch(() => {});
-  }, [handleFileSelected]);
-
-  const handleEnqueueBatchFiles = useCallback((paths: string[]) => {
-    const valid = paths.filter(isSupportedVideoFileName);
-    if (valid.length === 0) return;
-    setBatchQueueFiles((prev) => {
-      const seen = new Set(prev);
-      const next = [...prev];
-      for (const p of valid) {
-        if (!seen.has(p)) {
-          seen.add(p);
-          next.push(p);
-        }
-      }
-      return next;
-    });
-    setBatchQueueResult(null);
-    setIsBatchQueueOpen(true);
-  }, []);
-
-  const handleOpenMediaDialog = useCallback(async () => {
-    if (isExportingRef.current) {
-      setStatusKey("status.exportBusySwitchBlocked");
-      setStatusTone("idle");
-      pushToast({ variant: "info", title: t("status.exportBusySwitchBlocked") });
-      return;
-    }
-    if (isTauriRuntime()) {
-      try {
-        const selected = await invokeTauri<string | null>("select_video_file_cmd");
-        if (selected) {
-          handleFileSelected(selected);
-        }
-      } catch (e) {
-        logUiEvent("ERROR", "ui", `Open file dialog error: ${String(e)}`);
-      }
-    } else {
-      browserFileInputRef.current?.click();
-    }
-  }, [handleFileSelected, logUiEvent, pushToast, setStatusKey, t]);
-
-  useEffect(() => {
-    if (!isTauriRuntime()) return;
-    let active = true;
-    const unlisteners: Array<() => void> = [];
-
-    import("@tauri-apps/api/event")
-      .then(async ({ listen }) => {
-        if (!active) return;
-        const uEnter = await listen("tauri://drag-enter", () => {
-          if (!isExportingRef.current) setIsWorkspaceDragOver(true);
-        });
-        const uLeave = await listen("tauri://drag-leave", () => setIsWorkspaceDragOver(false));
-        const uDrop = await listen<{ paths: string[] }>("tauri://drag-drop", (event) => {
-          setIsWorkspaceDragOver(false);
-          const droppedPaths = event.payload?.paths ?? [];
-          if (droppedPaths.length > 0 && isExportingRef.current) {
-            setStatusKey("status.exportBusySwitchBlocked");
-            setStatusTone("idle");
-            pushToast({ variant: "info", title: t("status.exportBusySwitchBlocked") });
-            return;
-          }
-          if (droppedPaths.length > 1) {
-            const videoPaths = droppedPaths.filter(isSupportedVideoFileName);
-            if (videoPaths.length > 1) {
-              handleEnqueueBatchFiles(videoPaths);
-              return;
-            }
-          }
-          if (droppedPaths.length > 0) {
-            handleFileSelected(droppedPaths[0]);
-          }
-        });
-        if (active) {
-          unlisteners.push(uEnter, uLeave, uDrop);
-        } else {
-          uEnter();
-          uLeave();
-          uDrop();
-        }
-      })
-      .catch(() => {});
-
-    return () => {
-      active = false;
-      unlisteners.forEach((fn) => fn());
-    };
-  }, [handleFileSelected, handleEnqueueBatchFiles, pushToast, setStatusKey, t]);
+  isExportingBridgeRef.current = exporter.isExporting || exporter.isBatchQueueRunning;
+  enqueueBatchBridgeRef.current = exporter.handleEnqueueBatchFiles;
 
   const handleRevealPath = useCallback(
     async (targetPath: string) => {
@@ -848,14 +294,14 @@ export const App: React.FC = () => {
       try {
         await invokeTauri("reveal_in_folder_cmd", { targetPath });
       } catch (err) {
-        pushToast({
+        logs.pushToast({
           variant: "error",
           title: t("toast.revealFailed"),
           description: String(err),
         });
       }
     },
-    [pushToast, t]
+    [logs.pushToast, t]
   );
 
   const handleSelectOutputDir = useCallback(async () => {
@@ -866,1324 +312,131 @@ export const App: React.FC = () => {
           setCustomOutputDir(dir);
           setStatusKey("status.outputDirSet", { dir });
           setStatusTone("idle");
-          pushToast({
+          logs.pushToast({
             variant: "info",
             title: t("toast.outputDirUpdated"),
             filePath: dir,
           });
         }
       } catch (e) {
-        logUiEvent("ERROR", "ui", `Directory dialog error: ${String(e)}`);
+        logs.logUiEvent("ERROR", "ui", `Directory dialog error: ${String(e)}`);
       }
     }
-  }, [pushToast, setStatusKey, logUiEvent, t]);
+  }, [logs.pushToast, logs.logUiEvent, setStatusKey, t]);
 
   const handleClearOutputDir = useCallback(() => {
     setCustomOutputDir(null);
     setStatusKey("status.outputDirReset");
     setStatusTone("idle");
-    pushToast({
+    logs.pushToast({
       variant: "info",
       title: t("toast.outputDirReset"),
       description: t("toast.outputDirResetDesc"),
     });
-  }, [pushToast, setStatusKey, t]);
-
-  const executeSilenceRescan = useCallback(
-    async (
-      targetDb: number,
-      targetMinDur: number,
-      targetTrack: number,
-      refreshWaveform: boolean = false
-    ) => {
-      if (!filePath) return;
-      const activeLoadReqId = loadReqIdRef.current;
-      const reqId = ++rescanReqIdRef.current;
-
-      try {
-        if (isTauriRuntime()) {
-          if (refreshWaveform) {
-            const [silences, waves] = await Promise.all([
-              invokeTauri<[number, number][]>("rescan_silence_cmd", {
-                filePath,
-                noiseDb: targetDb,
-                minSilenceDuration: targetMinDur,
-                trackIndex: targetTrack,
-                knownDuration: audioTracks.length > 0 && duration > 0 ? duration : null,
-              }),
-              invokeTauri<number[]>("extract_track_waveform_cmd", {
-                filePath,
-                trackIndex: targetTrack,
-              }),
-            ]);
-
-            if (reqId !== rescanReqIdRef.current || activeLoadReqId !== loadReqIdRef.current) return;
-            setSilenceIntervals(silences);
-            setWaveformPeaks(waves);
-            const updatedActive = computeActiveSegmentsWithPadding(
-              silences,
-              duration,
-              silencePaddingSec
-            );
-            setActiveSegments(updatedActive);
-            if (updatedActive.length > 0) {
-              const idx = Math.min(selectedClipIndexRef.current ?? 0, updatedActive.length - 1);
-              setSelectedClipIndex(idx);
-              setInPoint(updatedActive[idx][0]);
-              setOutPoint(updatedActive[idx][1]);
-            } else {
-              setSelectedClipIndex(null);
-            }
-            setStatusKey("status.trackScanSummary", {
-              track: targetTrack + 1,
-              silences: silences.length,
-              clips: updatedActive.length,
-            });
-            setStatusTone("idle");
-          } else {
-            const silences = await invokeTauri<[number, number][]>("rescan_silence_cmd", {
-              filePath,
-              noiseDb: targetDb,
-              minSilenceDuration: targetMinDur,
-              trackIndex: targetTrack,
-              knownDuration: audioTracks.length > 0 && duration > 0 ? duration : null,
-            });
-
-            if (reqId !== rescanReqIdRef.current || activeLoadReqId !== loadReqIdRef.current) return;
-            setSilenceIntervals(silences);
-            const updatedActive = computeActiveSegmentsWithPadding(
-              silences,
-              duration,
-              silencePaddingSec
-            );
-            setActiveSegments(updatedActive);
-            if (updatedActive.length > 0) {
-              const idx = Math.min(selectedClipIndexRef.current ?? 0, updatedActive.length - 1);
-              setSelectedClipIndex(idx);
-              setInPoint(updatedActive[idx][0]);
-              setOutPoint(updatedActive[idx][1]);
-            } else {
-              setSelectedClipIndex(null);
-            }
-            setStatusKey("status.thresholdRescanSummary", {
-              db: targetDb,
-              minDur: targetMinDur,
-              silences: silences.length,
-              clips: updatedActive.length,
-            });
-            setStatusTone("idle");
-          }
-        }
-      } catch (e) {
-        logUiEvent("ERROR", "ui", `Silence rescan failed: ${String(e)}`);
-        setStatusTone("error");
-        setStatusKey("status.rescanFailed");
-      }
-    },
-    [filePath, duration, audioTracks.length, silencePaddingSec, setStatusKey, logUiEvent]
-  );
-
-  const handleSelectTrack = async (trackIdx: number) => {
-    setSelectedTrackIndex(trackIdx);
-    if (!filePath) return;
-    setStatusKey("status.scanningTrack", { track: trackIdx + 1 });
-    setStatusTone("busy");
-    await executeSilenceRescan(noiseDb, minSilenceDuration, trackIdx, true);
-  };
-
-  const handleNoiseDbChange = useCallback(
-    (newDb: number) => {
-      setNoiseDb(newDb);
-      if (!filePath) return;
-
-      if (debounceTimerRef.current) {
-        clearTimeout(debounceTimerRef.current);
-      }
-      debounceTimerRef.current = setTimeout(() => {
-        executeSilenceRescan(newDb, minSilenceDuration, selectedTrackIndex, false);
-      }, 180);
-    },
-    [filePath, minSilenceDuration, selectedTrackIndex, executeSilenceRescan]
-  );
-
-  const handleMinSilenceDurationChange = useCallback(
-    (newMinDur: number) => {
-      setMinSilenceDuration(newMinDur);
-      if (!filePath) return;
-      executeSilenceRescan(noiseDb, newMinDur, selectedTrackIndex, false);
-    },
-    [filePath, noiseDb, selectedTrackIndex, executeSilenceRescan]
-  );
-
-  const handleSilencePaddingChange = useCallback(
-    (newPad: number) => {
-      setSilencePaddingSec(newPad);
-      if (!filePath || duration <= 0 || silenceIntervals.length === 0) return;
-      const nextSegs = computeActiveSegmentsWithPadding(silenceIntervals, duration, newPad);
-      if (nextSegs.length > 0) {
-        pushUndoSnapshot(activeSegments);
-        setActiveSegments(nextSegs);
-        const idx = Math.min(selectedClipIndexRef.current ?? 0, nextSegs.length - 1);
-        setSelectedClipIndex(idx);
-        setInPoint(nextSegs[idx][0]);
-        setOutPoint(nextSegs[idx][1]);
-      }
-      setStatusKey("status.paddingUpdated", {
-        ms: Math.round(newPad * 1000),
-        count: nextSegs.length,
-      });
-      setStatusTone("idle");
-    },
-    [filePath, duration, silenceIntervals, activeSegments, pushUndoSnapshot, setStatusKey]
-  );
+  }, [logs.pushToast, setStatusKey, t]);
 
   const handleNextHighlight = useCallback(() => {
-    if (peakHighlights.length === 0) {
+    if (media.peakHighlights.length === 0) {
       setStatusKey("status.noHighlights");
       setStatusTone("idle");
       return;
     }
-    const nextPeak = peakHighlights.find((p) => p > currentTime + 0.5);
-    const target = nextPeak !== undefined ? nextPeak : peakHighlights[0];
-    setCurrentTime(target);
+    const now = playhead.get();
+    const nextPeak = media.peakHighlights.find((p) => p > now + 0.5);
+    const target = nextPeak !== undefined ? nextPeak : media.peakHighlights[0];
+    playhead.set(target, "seek");
     setStatusKey("status.jumpedHighlight", { time: target.toFixed(2) });
     setStatusTone("idle");
-  }, [peakHighlights, currentTime, setStatusKey]);
-
-  const handleBuildHighlightReel = useCallback(() => {
-    if (peakHighlights.length === 0) {
-      setStatusKey("status.noHighlightPeaks");
-      setStatusTone("idle");
-      return;
-    }
-    const reelSegments = buildHighlightSegmentsFromPeaks(peakHighlights, duration, 2.5, 4.5);
-    if (reelSegments.length === 0) return;
-
-    pushUndoSnapshot(activeSegments);
-    setActiveSegments(reelSegments);
-    setSelectedClipIndex(0);
-    setInPoint(reelSegments[0][0]);
-    setOutPoint(reelSegments[0][1]);
-    setCurrentTime(reelSegments[0][0]);
-    setStatusKey("status.createdHighlights", { count: reelSegments.length });
-    setStatusTone("idle");
-  }, [peakHighlights, duration, activeSegments, pushUndoSnapshot, setStatusKey]);
-
-  const handleSnapInToKeyframe = useCallback(() => {
-    if (keyframes.length === 0 || inPoint === null) return;
-    let closest = keyframes[0];
-    let minDiff = Math.abs(keyframes[0] - inPoint);
-    for (const kf of keyframes) {
-      const diff = Math.abs(kf - inPoint);
-      if (diff < minDiff) {
-        minDiff = diff;
-        closest = kf;
-      }
-    }
-    pushUndoSnapshot(activeSegments);
-    handleUpdateInPoint(closest);
-    setCurrentTime(closest);
-    setStatusKey("status.snappedInKeyframe", { time: closest.toFixed(3) });
-    setStatusTone("idle");
-  }, [keyframes, inPoint, activeSegments, pushUndoSnapshot, handleUpdateInPoint, setStatusKey]);
+  }, [media.peakHighlights, playhead, setStatusKey]);
 
   const handleSeekPrevKeyframe = useCallback(() => {
-    if (keyframes.length === 0) return;
-    const prev = [...keyframes].reverse().find((kf) => kf < currentTime - 0.05);
-    const target = prev !== undefined ? prev : keyframes[0];
-    setCurrentTime(target);
+    if (media.keyframes.length === 0) return;
+    const now = playhead.get();
+    const prev = [...media.keyframes].reverse().find((kf) => kf < now - 0.05);
+    const target = prev !== undefined ? prev : media.keyframes[0];
+    playhead.set(target, "seek");
     setStatusKey("status.prevKeyframe", { time: target.toFixed(3) });
     setStatusTone("idle");
-  }, [keyframes, currentTime, setStatusKey]);
+  }, [media.keyframes, playhead, setStatusKey]);
 
   const handleSeekNextKeyframe = useCallback(() => {
-    if (keyframes.length === 0) return;
-    const next = keyframes.find((kf) => kf > currentTime + 0.05);
-    const target = next !== undefined ? next : keyframes[keyframes.length - 1];
-    setCurrentTime(target);
+    if (media.keyframes.length === 0) return;
+    const now = playhead.get();
+    const next = media.keyframes.find((kf) => kf > now + 0.05);
+    const target = next !== undefined ? next : media.keyframes[media.keyframes.length - 1];
+    playhead.set(target, "seek");
     setStatusKey("status.nextKeyframe", { time: target.toFixed(3) });
     setStatusTone("idle");
-  }, [keyframes, currentTime, setStatusKey]);
-
-  const handleSliceAtPlayhead = useCallback(() => {
-    if (activeSegments.length === 0) return;
-    const nextSegments: [number, number][] = [];
-    let sliced = false;
-    let newSelectedIdx = selectedClipIndex;
-
-    for (let i = 0; i < activeSegments.length; i++) {
-      const [s, e] = activeSegments[i];
-      if (!sliced && currentTime > s + 0.15 && currentTime < e - 0.15) {
-        nextSegments.push([s, currentTime]);
-        nextSegments.push([currentTime, e]);
-        newSelectedIdx = nextSegments.length - 1;
-        sliced = true;
-      } else {
-        nextSegments.push([s, e]);
-      }
-    }
-
-    if (sliced) {
-      pushUndoSnapshot(activeSegments);
-      setActiveSegments(nextSegments);
-      if (newSelectedIdx !== null && nextSegments[newSelectedIdx]) {
-        setSelectedClipIndex(newSelectedIdx);
-        setInPoint(nextSegments[newSelectedIdx][0]);
-        setOutPoint(nextSegments[newSelectedIdx][1]);
-      }
-      setStatusKey("status.splitClipAt", {
-        time: currentTime.toFixed(2),
-        count: nextSegments.length,
-      });
-      setStatusTone("idle");
-    } else {
-      setStatusKey("status.movePlayheadInside");
-      setStatusTone("idle");
-    }
-  }, [activeSegments, currentTime, selectedClipIndex, pushUndoSnapshot, setStatusKey]);
+  }, [media.keyframes, playhead, setStatusKey]);
 
   const handleCyclePlaybackRate = useCallback(() => {
-    const next =
-      playbackRate === 1.0
-        ? 1.5
-        : playbackRate === 1.5
-        ? 2.0
-        : playbackRate === 2.0
-        ? 4.0
-        : 1.0;
-    setPlaybackRate(next);
-    setStatusKey("status.playbackSpeed", { rate: next.toFixed(1) });
-    setStatusTone("idle");
-  }, [playbackRate, setStatusKey]);
+    setPlaybackRate((prev) => {
+      const next = prev === 1.0 ? 1.5 : prev === 1.5 ? 2.0 : prev === 2.0 ? 4.0 : 1.0;
+      setStatusKey("status.playbackSpeed", { rate: next.toFixed(1) });
+      setStatusTone("idle");
+      return next;
+    });
+  }, [setStatusKey]);
 
   const handleToggleSkipSilencePreview = useCallback(() => {
-    const next = !skipSilencePreview;
-    setSkipSilencePreview(next);
-    setStatusKey(next ? "status.skipSilenceEnabled" : "status.skipSilenceDisabled");
-    setStatusTone("idle");
-  }, [skipSilencePreview, setStatusKey]);
+    setSkipSilencePreview((prev) => {
+      const next = !prev;
+      setStatusKey(next ? "status.skipSilenceEnabled" : "status.skipSilenceDisabled");
+      setStatusTone("idle");
+      return next;
+    });
+  }, [setStatusKey]);
 
   const handleToggleLoopSelection = useCallback(() => {
-    const next = !loopSelection;
-    setLoopSelection(next);
-    setStatusKey(next ? "status.loopSelectionEnabled" : "status.loopSelectionDisabled");
-    setStatusTone("idle");
-  }, [loopSelection, setStatusKey]);
-
-  const handleToggleMute = useCallback(() => {
-    setIsMuted((prev) => !prev);
-  }, []);
-
-  const handleAutoCalibrateNoiseFloor = useCallback(async () => {
-    if (!filePath) return;
-    const activeLoadReqId = loadReqIdRef.current;
-    setIsCalibrating(true);
-    setStatusKey("status.measuringLoudness");
-    setStatusTone("busy");
-
-    try {
-      if (isTauriRuntime()) {
-        const profile = await invokeTauri<AudioVolumeProfile>("calibrate_silence_threshold_cmd", {
-          filePath,
-          trackIndex: selectedTrackIndex,
-        });
-        if (activeLoadReqId !== loadReqIdRef.current) return;
-
-        setVolumeProfile(profile);
-        setNoiseDb(profile.recommended_silence_db);
-
-        const reqId = ++rescanReqIdRef.current;
-        const silences = await invokeTauri<[number, number][]>("rescan_silence_cmd", {
-          filePath,
-          noiseDb: profile.recommended_silence_db,
-          minSilenceDuration,
-          trackIndex: selectedTrackIndex,
-          knownDuration: audioTracks.length > 0 && duration > 0 ? duration : null,
-        });
-        if (activeLoadReqId !== loadReqIdRef.current || reqId !== rescanReqIdRef.current) return;
-
-        pushUndoSnapshot(activeSegments);
-        setSilenceIntervals(silences);
-        const updatedActive = computeActiveSegmentsWithPadding(
-          silences,
-          duration,
-          silencePaddingSec
-        );
-        setActiveSegments(updatedActive);
-        if (updatedActive.length > 0) {
-          setSelectedClipIndex(0);
-          setInPoint(updatedActive[0][0]);
-          setOutPoint(updatedActive[0][1]);
-        } else {
-          setSelectedClipIndex(null);
-        }
-
-        setStatusKey("status.calibratedThreshold", {
-          db: profile.recommended_silence_db,
-          count: updatedActive.length,
-        });
-        setStatusTone("idle");
-        pushToast({
-          variant: "success",
-          title: t("toast.calibratedTitle", { db: profile.recommended_silence_db }),
-          description: t("toast.calibratedDesc", {
-            mean: profile.mean_volume_db,
-            max: profile.max_volume_db,
-            count: updatedActive.length,
-          }),
-        });
-      }
-    } catch (e) {
-      if (activeLoadReqId !== loadReqIdRef.current) return;
-      setStatusKey("status.calibrationFailed");
-      setStatusTone("error");
-      pushToast({
-        variant: "error",
-        title: t("toast.calibrationFailed"),
-        description: String(e),
-      });
-    } finally {
-      if (activeLoadReqId === loadReqIdRef.current) {
-        setIsCalibrating(false);
-      }
-    }
-  }, [
-    filePath,
-    selectedTrackIndex,
-    minSilenceDuration,
-    silencePaddingSec,
-    duration,
-    audioTracks.length,
-    activeSegments,
-    pushUndoSnapshot,
-    pushToast,
-    setStatusKey,
-    t,
-  ]);
-
-  const handleStripSilence = useCallback(() => {
-    if (duration <= 0) return;
-    const restoredSegments = computeActiveSegmentsWithPadding(
-      silenceIntervals,
-      duration,
-      silencePaddingSec
-    );
-    if (restoredSegments.length > 0) {
-      pushUndoSnapshot(activeSegments);
-      setActiveSegments(restoredSegments);
-      setSelectedClipIndex(0);
-      setInPoint(restoredSegments[0][0]);
-      setOutPoint(restoredSegments[0][1]);
-      setCurrentTime(restoredSegments[0][0]);
-      setStatusKey("status.appliedSilenceRemoval", { count: restoredSegments.length });
+    setLoopSelection((prev) => {
+      const next = !prev;
+      setStatusKey(next ? "status.loopSelectionEnabled" : "status.loopSelectionDisabled");
       setStatusTone("idle");
-    } else {
-      setStatusKey("status.noSilencesDetected");
-      setStatusTone("idle");
-    }
-  }, [silenceIntervals, duration, silencePaddingSec, activeSegments, pushUndoSnapshot, setStatusKey]);
-
-  const handleRestoreDraft = useCallback(() => {
-    if (!pendingDraft) return;
-    pushUndoSnapshot(activeSegments);
-    setActiveSegments(pendingDraft.activeSegments);
-    const idx = Math.min(
-      pendingDraft.selectedClipIndex ?? 0,
-      pendingDraft.activeSegments.length - 1
-    );
-    setSelectedClipIndex(idx);
-    setInPoint(pendingDraft.activeSegments[idx][0]);
-    setOutPoint(pendingDraft.activeSegments[idx][1]);
-    setCurrentTime(pendingDraft.activeSegments[idx][0]);
-    setSilencePaddingSec(pendingDraft.silencePaddingSec);
-    setPendingDraft(null);
-    setStatusKey("status.draftRestored", { count: pendingDraft.activeSegments.length });
-    setStatusTone("idle");
-  }, [pendingDraft, activeSegments, pushUndoSnapshot, setStatusKey]);
-
-  const handleMergeWithNext = useCallback(() => {
-    if (
-      selectedClipIndex === null ||
-      selectedClipIndex < 0 ||
-      selectedClipIndex >= activeSegments.length - 1
-    ) {
-      setStatusKey("status.cannotMergeNext");
-      setStatusTone("idle");
-      return;
-    }
-    const merged = mergeAdjacentSegments(activeSegments, selectedClipIndex);
-    if (!merged) return;
-
-    pushUndoSnapshot(activeSegments);
-    setActiveSegments(merged);
-    const [s, e] = merged[selectedClipIndex];
-    setInPoint(s);
-    setOutPoint(e);
-    setStatusKey("status.mergedNextClip", {
-      index: selectedClipIndex + 1,
-      count: merged.length,
+      return next;
     });
-    setStatusTone("idle");
-  }, [activeSegments, selectedClipIndex, pushUndoSnapshot, setStatusKey]);
+  }, [setStatusKey]);
 
-  const handleSelectSegment = useCallback(
-    (idx: number, start: number, end: number) => {
-      setSelectedClipIndex(idx);
-      setInPoint(start);
-      setOutPoint(end);
-      setCurrentTime(start);
-      setStatusKey("status.clipSelected", {
-        index: idx + 1,
-        start: start.toFixed(2),
-        end: end.toFixed(2),
-      });
-      setStatusTone("idle");
-    },
-    [setStatusKey]
+  const handleToggleMute = useCallback(() => setIsMuted((prev) => !prev), []);
+  const handleTogglePlay = useCallback(() => setIsPlaying((prev) => !prev), []);
+  const handleEnded = useCallback(() => setIsPlaying(false), []);
+  const handlePlayFailed = useCallback(() => setIsPlaying(false), []);
+  const handleZoomIn = useCallback(() => setZoomLevel((z) => Math.min(32, z * 2)), []);
+  const handleZoomOut = useCallback(() => setZoomLevel((z) => Math.max(1, z / 2)), []);
+  const handleResetZoom = useCallback(() => setZoomLevel(1), []);
+  const handleToggleMagneticSnap = useCallback(() => setIsMagneticSnapEnabled((p) => !p), []);
+  const handleTimelineSeek = useCallback((time: number) => playhead.set(time, "seek"), [playhead]);
+  const handleWheelZoom = useCallback(
+    (dir: "in" | "out") =>
+      setZoomLevel((z) => (dir === "in" ? Math.min(32, z * 2) : Math.max(1, z / 2))),
+    []
   );
-
-  const handleDoubleClickTimeline = useCallback(
-    (time: number) => {
-      const idx = activeSegments.findIndex(([s, e]) => time >= s && time <= e);
-      if (idx !== -1) {
-        const [s, e] = activeSegments[idx];
-        handleSelectSegment(idx, s, e);
-      }
-    },
-    [activeSegments, handleSelectSegment]
-  );
-
-  const handleRemoveSegment = useCallback(
-    (indexToRemove: number) => {
-      pushUndoSnapshot(activeSegments);
-      const next = activeSegments.filter((_, idx) => idx !== indexToRemove);
-      setActiveSegments(next);
-      if (next.length === 0) {
-        setSelectedClipIndex(null);
-      } else if (selectedClipIndex !== null) {
-        if (selectedClipIndex === indexToRemove) {
-          const nextIdx = Math.min(indexToRemove, next.length - 1);
-          setSelectedClipIndex(nextIdx);
-          setInPoint(next[nextIdx][0]);
-          setOutPoint(next[nextIdx][1]);
-        } else if (selectedClipIndex > indexToRemove) {
-          setSelectedClipIndex(selectedClipIndex - 1);
+  const handleDurationDetected = useCallback(
+    (detected: number) => {
+      if (media.duration <= 0 && detected > 0) {
+        media.setDuration(detected);
+        clip.setInPoint(0);
+        clip.setOutPoint(detected);
+        const fallbackSegs: [number, number][] = [[0, detected]];
+        if (clip.activeSegments.length === 0) {
+          clip.setActiveSegments(fallbackSegs);
+          clip.setSelectedClipIndex(0);
         }
-      }
-      setStatusKey("status.removedClip", { index: indexToRemove + 1 });
-      setStatusTone("idle");
-    },
-    [activeSegments, selectedClipIndex, pushUndoSnapshot, setStatusKey]
-  );
-
-  const handleRestoreGap = useCallback(
-    (start: number, end: number) => {
-      if (end - start < 0.05) return;
-      pushUndoSnapshot(activeSegments);
-      const { segments: next, insertedIndex } = insertSegmentSorted(activeSegments, start, end);
-      setActiveSegments(next);
-      setSelectedClipIndex(insertedIndex);
-      setInPoint(start);
-      setOutPoint(end);
-      setCurrentTime(start);
-      setStatusKey("status.restoredGap", {
-        start: start.toFixed(2),
-        end: end.toFixed(2),
-        count: next.length,
-      });
-      setStatusTone("idle");
-    },
-    [activeSegments, pushUndoSnapshot, setStatusKey]
-  );
-
-  const canResetClips = duration > 0 && !areSegmentListsEqual(activeSegments, [[0, duration]]);
-
-  const invertedPreviewSegments = useMemo(
-    () => (duration > 0 ? invertActiveSegments(activeSegments, duration, 0.15) : []),
-    [activeSegments, duration]
-  );
-  const canInvertClips =
-    duration > 0 && activeSegments.length > 0 && invertedPreviewSegments.length > 0;
-
-  const handleInvertSegments = useCallback(() => {
-    if (duration <= 0 || !canInvertClips) return;
-    pushUndoSnapshot(activeSegments);
-    setActiveSegments(invertedPreviewSegments);
-    setSelectedClipIndex(0);
-    setInPoint(invertedPreviewSegments[0][0]);
-    setOutPoint(invertedPreviewSegments[0][1]);
-    setCurrentTime(invertedPreviewSegments[0][0]);
-    setStatusKey("status.invertedClips", { count: invertedPreviewSegments.length });
-    setStatusTone("idle");
-  }, [
-    duration,
-    canInvertClips,
-    activeSegments,
-    invertedPreviewSegments,
-    pushUndoSnapshot,
-    setStatusKey,
-  ]);
-
-  const handleResetToFullClip = useCallback(() => {
-    if (duration <= 0 || !canResetClips) return;
-    pushUndoSnapshot(activeSegments);
-    const full: [number, number][] = [[0, duration]];
-    setActiveSegments(full);
-    setSelectedClipIndex(0);
-    setInPoint(0);
-    setOutPoint(duration);
-    setCurrentTime(0);
-    setStatusKey("status.resetToFullClip");
-    setStatusTone("idle");
-  }, [duration, canResetClips, activeSegments, pushUndoSnapshot, setStatusKey]);
-
-  const isAudioOnly = inspectionData?.validation
-    ? !inspectionData.validation.has_video && inspectionData.validation.has_audio
-    : filePath
-    ? isAudioOnlyFileName(filePath)
-    : false;
-  const effectiveExportFormat: ContainerFormat = isAudioOnly ? "auto" : containerFormat;
-
-  const handleExport = useCallback(async () => {
-    if (!filePath) return;
-    const start = inPoint ?? 0;
-    const end = outPoint ?? duration;
-
-    if (start >= end) {
-      setStatusKey("status.invalidRange");
-      setStatusTone("error");
-      pushToast({
-        variant: "warning",
-        title: t("toast.invalidRangeTitle"),
-        description: t("toast.invalidRangeDesc"),
-      });
-      return;
-    }
-
-    const modeKey = cutModeLabelKey(cutMode);
-    setIsExporting(true);
-    setStatusKey("status.exportingRange", { mode: { key: modeKey } });
-    setStatusTone("busy");
-
-    const defaultOutput = buildExportFilePath(
-      filePath,
-      customOutputDir,
-      "_cut",
-      effectiveExportFormat
-    );
-
-    try {
-      if (isTauriRuntime()) {
-        const res = await invokeTauri<CutResult>("lossless_cut_cmd", {
-          sourcePath: filePath,
-          start,
-          end,
-          outputPath: defaultOutput,
-          cutMode,
-          normalizeAudio,
-        });
-
-        setStatusKey("status.exportedCutIn", { ms: res.elapsed_ms.toFixed(0) });
-        setStatusTone("idle");
-        pushToast({
-          variant: "success",
-          title: t("toast.exportedMode", { mode: t(modeKey) }),
-          elapsedMs: res.elapsed_ms,
-          filePath: res.output_path,
-        });
-      } else {
-        setStatusKey("status.tauriRequiredExport");
-        setStatusTone("idle");
-      }
-    } catch (err) {
-      if (String(err).includes("EXPORT_CANCELLED")) {
-        setStatusKey("status.exportCancelled");
-        setStatusTone("idle");
-        pushToast({ variant: "info", title: t("toast.exportCancelled") });
-      } else {
-        setStatusKey("status.exportFailed");
-        setStatusTone("error");
-        pushToast({
-          variant: "error",
-          title: t("status.exportFailed"),
-          description: String(err),
-        });
-      }
-    } finally {
-      setIsExporting(false);
-    }
-  }, [
-    filePath,
-    inPoint,
-    outPoint,
-    duration,
-    customOutputDir,
-    cutMode,
-    effectiveExportFormat,
-    normalizeAudio,
-    pushToast,
-    setStatusKey,
-    t,
-  ]);
-
-  const handleCancelExport = useCallback(async () => {
-    if (isTauriRuntime()) {
-      await invokeTauri("cancel_export_cmd").catch(() => {});
-    }
-  }, []);
-
-  const handleBatchQueueAddFiles = useCallback(async () => {
-    if (isTauriRuntime()) {
-      try {
-        const picked = await invokeTauri<string[]>("select_video_files_cmd");
-        if (picked && picked.length > 0) {
-          handleEnqueueBatchFiles(picked);
-        }
-      } catch (e) {
-        logUiEvent("ERROR", "ui", `Select files error: ${String(e)}`);
-      }
-    } else {
-      browserBatchInputRef.current?.click();
-    }
-  }, [handleEnqueueBatchFiles, logUiEvent]);
-
-  const handleStartBatchQueue = useCallback(
-    async ({ useAutoThreshold, exportNle }: { useAutoThreshold: boolean; exportNle: boolean }) => {
-      if (batchQueueFiles.length === 0) return;
-      if (!isTauriRuntime()) {
-        setStatusKey("status.tauriRequiredBatch");
-        setStatusTone("idle");
-        pushToast({
-          variant: "info",
-          title: t("status.tauriRequiredBatch"),
-        });
-        return;
-      }
-
-      setIsBatchQueueRunning(true);
-      setBatchLiveItems({});
-      setBatchQueueResult(null);
-      setExportProgress({ kind: "queue", completed: 0, total: batchQueueFiles.length });
-      setStatusKey("status.batchExporting", {
-        count: batchQueueFiles.length,
-        mode: { key: cutModeLabelKey(cutMode) },
-      });
-      setStatusTone("busy");
-
-      try {
-        const res = await invokeTauri<BatchQueueResult>("batch_queue_files_cmd", {
-          filePaths: batchQueueFiles,
-          outputDirOverride: customOutputDir,
-          noiseDb: useAutoThreshold ? null : noiseDb,
-          minSilenceDuration,
-          paddingSec: silencePaddingSec,
-          cutMode,
-          containerFormat: containerFormat === "auto" ? null : containerFormat,
-          exportNle,
-          normalizeAudio,
-        });
-        setBatchQueueResult(res);
-        setStatusKey(res.cancelled ? "status.exportCancelled" : "status.batchExported", {
-          count: res.succeeded,
-          ms: res.total_elapsed_ms.toFixed(0),
-        });
-        setStatusTone("idle");
-        pushToast({
-          variant: res.cancelled ? "info" : "success",
-          title: res.cancelled
-            ? t("toast.exportCancelled")
-            : t("toast.exportedClipsCount", { count: res.succeeded }),
-          description: t("batch.summary", {
-            ok: res.succeeded,
-            skipped: res.skipped,
-            failed: res.failed,
-          }),
-          elapsedMs: res.total_elapsed_ms,
-          filePath: res.output_dir,
-        });
-      } catch (err) {
-        setStatusKey("status.batchExportFailed");
-        setStatusTone("error");
-        pushToast({
-          variant: "error",
-          title: t("status.batchExportFailed"),
-          description: String(err),
-        });
-      } finally {
-        setIsBatchQueueRunning(false);
-        setExportProgress(null);
-      }
-    },
-    [
-      batchQueueFiles,
-      customOutputDir,
-      noiseDb,
-      minSilenceDuration,
-      silencePaddingSec,
-      cutMode,
-      containerFormat,
-      normalizeAudio,
-      pushToast,
-      setStatusKey,
-      t,
-    ]
-  );
-
-  const handleBatchExport = useCallback(async () => {
-    if (!filePath || activeSegments.length === 0) return;
-
-    const modeKey = cutModeLabelKey(cutMode);
-    setIsExporting(true);
-    setExportProgress({ kind: "batch", completed: 0, total: activeSegments.length });
-    setStatusKey("status.batchExporting", {
-      count: activeSegments.length,
-      mode: { key: modeKey },
-    });
-    setStatusTone("busy");
-
-    try {
-      if (isTauriRuntime()) {
-        const res = await invokeTauri<BatchExportResult>("batch_export_segments_cmd", {
-          sourcePath: filePath,
-          segments: activeSegments,
-          outputDirOverride: customOutputDir,
-          cutMode,
-          containerFormat: effectiveExportFormat === "auto" ? null : effectiveExportFormat,
-          normalizeAudio,
-        });
-
-        deleteClipDraft(filePath);
-        setPendingDraft(null);
-        setStatusKey("status.batchExported", {
-          count: res.exported_count,
-          ms: res.total_elapsed_ms.toFixed(0),
-        });
-        setStatusTone("idle");
-        pushToast({
-          variant: "success",
-          title: t("toast.exportedClipsCount", { count: res.exported_count }),
-          elapsedMs: res.total_elapsed_ms,
-          filePath: res.output_dir,
-        });
-      } else {
-        setStatusKey("status.tauriRequiredBatch");
-        setStatusTone("idle");
-      }
-    } catch (err) {
-      if (String(err).includes("EXPORT_CANCELLED")) {
-        setStatusKey("status.exportCancelled");
-        setStatusTone("idle");
-        pushToast({ variant: "info", title: t("toast.exportCancelled") });
-      } else {
-        setStatusKey("status.batchExportFailed");
-        setStatusTone("error");
-        pushToast({
-          variant: "error",
-          title: t("status.batchExportFailed"),
-          description: String(err),
-        });
-      }
-    } finally {
-      setIsExporting(false);
-      setExportProgress(null);
-    }
-  }, [
-    filePath,
-    activeSegments,
-    customOutputDir,
-    cutMode,
-    effectiveExportFormat,
-    normalizeAudio,
-    pushToast,
-    setStatusKey,
-    t,
-  ]);
-
-  const handleSeamlessMerge = useCallback(async () => {
-    if (!filePath || activeSegments.length === 0) return;
-
-    const modeKey = cutModeLabelKey(cutMode);
-    setIsExporting(true);
-    setExportProgress({ kind: "merge", completed: 0, total: activeSegments.length });
-    setStatusKey("status.mergingClips", {
-      count: activeSegments.length,
-      mode: { key: modeKey },
-    });
-    setStatusTone("busy");
-
-    const outputPathOverride = buildExportFilePath(
-      filePath,
-      customOutputDir,
-      "_seamless_clean",
-      effectiveExportFormat
-    );
-
-    try {
-      if (isTauriRuntime()) {
-        const res = await invokeTauri<SeamlessMergeResult>("export_seamless_merge_cmd", {
-          sourcePath: filePath,
-          segments: activeSegments,
-          outputPathOverride,
-          cutMode,
-          normalizeAudio,
-        });
-
-        deleteClipDraft(filePath);
-        setPendingDraft(null);
-        setStatusKey("status.mergedClipsIn", {
-          count: res.merged_segments_count,
-          ms: res.total_elapsed_ms.toFixed(0),
-        });
-        setStatusTone("idle");
-        pushToast({
-          variant: "success",
-          title: t("toast.mergedClipsMode", {
-            count: res.merged_segments_count,
-            mode: t(modeKey),
-          }),
-          elapsedMs: res.total_elapsed_ms,
-          filePath: res.output_path,
-        });
-      } else {
-        setStatusKey("status.tauriRequiredMerge");
-        setStatusTone("idle");
-      }
-    } catch (err) {
-      if (String(err).includes("EXPORT_CANCELLED")) {
-        setStatusKey("status.exportCancelled");
-        setStatusTone("idle");
-        pushToast({ variant: "info", title: t("toast.exportCancelled") });
-      } else {
-        setStatusKey("status.mergeExportFailed");
-        setStatusTone("error");
-        pushToast({
-          variant: "error",
-          title: t("status.mergeExportFailed"),
-          description: String(err),
-        });
-      }
-    } finally {
-      setIsExporting(false);
-      setExportProgress(null);
-    }
-  }, [
-    filePath,
-    activeSegments,
-    customOutputDir,
-    cutMode,
-    effectiveExportFormat,
-    normalizeAudio,
-    pushToast,
-    setStatusKey,
-    t,
-  ]);
-
-  const handleExportNleTimeline = useCallback(async () => {
-    if (!filePath) return;
-    const segmentsToExport: [number, number][] =
-      activeSegments.length > 0
-        ? activeSegments
-        : [[inPoint ?? 0, outPoint ?? duration]];
-
-    setIsExporting(true);
-    setStatusKey("status.exportingNle");
-    setStatusTone("busy");
-
-    try {
-      if (isTauriRuntime()) {
-        const res = await invokeTauri<NleExportResult>("export_nle_timeline_cmd", {
-          sourcePath: filePath,
-          segments: segmentsToExport,
-          totalDuration: duration,
-          outputDirOverride: customOutputDir,
-          fps: inspectionData?.validation?.fps ?? null,
-          width: inspectionData?.validation?.width ?? null,
-          height: inspectionData?.validation?.height ?? null,
-          hasVideo: !isAudioOnly,
-        });
-
-        setStatusKey("status.exportedNle", { count: res.events_count });
-        setStatusTone("idle");
-        pushToast({
-          variant: "success",
-          title: t("toast.exportedNleTitle", { count: res.events_count }),
-          description: t("toast.exportedNleDesc"),
-          filePath: res.fcpxml_path,
-        });
-      } else {
-        setStatusKey("status.tauriRequiredNle");
-        setStatusTone("idle");
-      }
-    } catch (err) {
-      setStatusKey("status.nleExportFailed");
-      setStatusTone("error");
-      pushToast({
-        variant: "error",
-        title: t("toast.nleExportFailed"),
-        description: String(err),
-      });
-    } finally {
-      setIsExporting(false);
-    }
-  }, [
-    filePath,
-    activeSegments,
-    inPoint,
-    outPoint,
-    duration,
-    customOutputDir,
-    inspectionData,
-    pushToast,
-    setStatusKey,
-    t,
-  ]);
-
-  const applyImportedSegments = useCallback(
-    (segments: [number, number][]) => {
-      if (segments.length === 0) {
-        pushToast({
-          variant: "warning",
-          title: t("toast.csvImportFailed"),
-        });
-        return;
-      }
-      pushUndoSnapshot(activeSegments);
-      setActiveSegments(segments);
-      setSelectedClipIndex(0);
-      setInPoint(segments[0][0]);
-      setOutPoint(segments[0][1]);
-      setStatusKey("status.csvImported", { count: segments.length });
-      setStatusTone("idle");
-      pushToast({
-        variant: "success",
-        title: t("toast.csvImported", { count: segments.length }),
-      });
-    },
-    [activeSegments, pushUndoSnapshot, pushToast, setStatusKey, t]
-  );
-
-  const handleCopyChapters = useCallback(async () => {
-    const segmentsToUse: [number, number][] =
-      activeSegments.length > 0
-        ? activeSegments
-        : duration > 0
-        ? [[inPoint ?? 0, outPoint ?? duration]]
-        : [];
-    const text = formatYouTubeChapters(segmentsToUse);
-    if (!text) return;
-
-    const ok = await copyTextToClipboard(text);
-    if (ok) {
-      setStatusKey("status.chaptersCopied", { count: segmentsToUse.length });
-      setStatusTone("idle");
-      pushToast({
-        variant: "success",
-        title: t("toast.chaptersCopied", { count: segmentsToUse.length }),
-      });
-    }
-  }, [activeSegments, duration, inPoint, outPoint, pushToast, setStatusKey, t]);
-
-  const handleExportSegmentsCsv = useCallback(async () => {
-    if (!filePath) return;
-    const segmentsToExport: [number, number][] =
-      activeSegments.length > 0
-        ? activeSegments
-        : duration > 0
-        ? [[inPoint ?? 0, outPoint ?? duration]]
-        : [];
-    if (segmentsToExport.length === 0) return;
-
-    try {
-      if (isTauriRuntime()) {
-        const csvPath = await invokeTauri<string>("export_segments_csv_cmd", {
-          sourcePath: filePath,
-          segments: segmentsToExport,
-          outputDirOverride: customOutputDir,
-        });
-        setStatusKey("status.csvExported");
-        setStatusTone("idle");
-        pushToast({
-          variant: "success",
-          title: t("toast.csvExported"),
-          filePath: csvPath,
-        });
-      } else {
-        const csvText = formatSegmentsCsv(segmentsToExport);
-        const blob = new Blob([csvText], { type: "text/csv;charset=utf-8" });
-        const url = URL.createObjectURL(blob);
-        const baseName = filePath.split(/[/\\]/).pop()?.replace(/\.[^.]+$/, "") || "segments";
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = `${baseName}_segments.csv`;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        URL.revokeObjectURL(url);
-        setStatusKey("status.csvExported");
-        setStatusTone("idle");
-        pushToast({
-          variant: "success",
-          title: t("toast.csvExported"),
-        });
-      }
-    } catch (err) {
-      pushToast({
-        variant: "error",
-        title: t("status.nleExportFailed"),
-        description: String(err),
-      });
-    }
-  }, [
-    filePath,
-    activeSegments,
-    duration,
-    inPoint,
-    outPoint,
-    customOutputDir,
-    pushToast,
-    setStatusKey,
-    t,
-  ]);
-
-  const handleImportSegmentsCsv = useCallback(async () => {
-    if (!filePath) return;
-    if (isTauriRuntime()) {
-      try {
-        const imported = await invokeTauri<[number, number][] | null>("import_segments_csv_cmd", {
-          maxDuration: duration,
-        });
-        if (imported) {
-          applyImportedSegments(imported);
-        }
-      } catch (err) {
-        pushToast({
-          variant: "error",
-          title: t("toast.csvImportFailed"),
-          description: String(err),
-        });
-      }
-    } else {
-      browserCsvInputRef.current?.click();
-    }
-  }, [filePath, duration, applyImportedSegments, pushToast, t]);
-
-  const handleExportFrameSnapshot = useCallback(async () => {
-    if (!filePath) return;
-    setStatusKey("status.savingSnapshot", { time: currentTime.toFixed(2) });
-    setStatusTone("busy");
-
-    const outputPathOverride = customOutputDir
-      ? buildExportFilePath(
-          filePath,
-          customOutputDir,
-          `_snapshot_${currentTime.toFixed(2).replace(".", "_")}s`,
-          "auto",
-          "jpg"
-        )
-      : null;
-
-    try {
-      if (isTauriRuntime()) {
-        const res = await invokeTauri<SnapshotResult>("export_frame_snapshot_cmd", {
-          sourcePath: filePath,
-          timestampSec: currentTime,
-          outputPathOverride,
-        });
-
-        setStatusKey("status.snapshotSaved", { ms: res.elapsed_ms.toFixed(0) });
-        setStatusTone("idle");
-        pushToast({
-          variant: "success",
-          title: t("toast.snapshotSaved"),
-          elapsedMs: res.elapsed_ms,
-          filePath: res.output_path,
-        });
-      } else {
-        setStatusKey("status.tauriRequiredSnapshot");
-        setStatusTone("idle");
-      }
-    } catch (err) {
-      setStatusKey("status.snapshotFailed");
-      setStatusTone("error");
-      pushToast({
-        variant: "error",
-        title: t("status.snapshotFailed"),
-        description: String(err),
-      });
-    }
-  }, [filePath, currentTime, customOutputDir, pushToast, setStatusKey, t]);
-
-  const handleExportAudioOnly = useCallback(
-    async (format: string = "m4a") => {
-      if (!filePath) return;
-      setIsExporting(true);
-      setStatusKey("status.extractingAudio", { fmt: format });
-      setStatusTone("busy");
-
-      const exportMergedActive = activeSegments.length > 1;
-      const rangeSuffix =
-        inPoint !== null && outPoint !== null
-          ? `_${inPoint.toFixed(1)}s_${outPoint.toFixed(1)}s`
-          : "";
-      const outputPathOverride = customOutputDir
-        ? buildExportFilePath(
-            filePath,
-            customOutputDir,
-            exportMergedActive ? "_clean_audio" : `${rangeSuffix}_audio`,
-            "auto",
-            format
-          )
-        : null;
-
-      try {
-        if (isTauriRuntime()) {
-          const res = await invokeTauri<AudioExportResult>("export_audio_only_cmd", {
-            sourcePath: filePath,
-            start: exportMergedActive ? null : inPoint,
-            end: exportMergedActive ? null : outPoint,
-            segments: exportMergedActive ? activeSegments : null,
-            outputPathOverride,
-            trackIndex: selectedTrackIndex,
-            formatOverride: format,
-            normalizeAudio,
-          });
-
-          setStatusKey("status.audioExtracted", { ms: res.elapsed_ms.toFixed(0) });
-          setStatusTone("idle");
-          pushToast({
-            variant: "success",
-            title: t("toast.audioExtracted", { fmt: format }),
-            elapsedMs: res.elapsed_ms,
-            filePath: res.output_path,
-          });
-        } else {
-          setStatusKey("status.tauriRequiredAudio");
-          setStatusTone("idle");
-        }
-      } catch (err) {
-        if (String(err).includes("EXPORT_CANCELLED")) {
-          setStatusKey("status.exportCancelled");
-          setStatusTone("idle");
-          pushToast({ variant: "info", title: t("toast.exportCancelled") });
-        } else {
-          setStatusKey("status.audioFailed");
-          setStatusTone("error");
-          pushToast({
-            variant: "error",
-            title: t("status.audioFailed"),
-            description: String(err),
-          });
-        }
-      } finally {
-        setIsExporting(false);
-      }
-    },
-    [
-      filePath,
-      activeSegments,
-      inPoint,
-      outPoint,
-      selectedTrackIndex,
-      customOutputDir,
-      normalizeAudio,
-      pushToast,
-      setStatusKey,
-      t,
-    ]
-  );
-
-  const handleMarkIn = useCallback(() => {
-    if (duration <= 0) return;
-    let nextIn = Math.max(0, Math.min(currentTime, duration));
-    const curOut = outPoint ?? duration;
-    let nextOut = nextIn >= curOut - 0.05 ? Math.min(duration, nextIn + 5.0) : curOut;
-
-    if (selectedClipIndex !== null && selectedClipIndex >= 0 && selectedClipIndex < activeSegments.length) {
-      [nextIn, nextOut] = clampSegmentBounds(
-        activeSegments,
-        selectedClipIndex,
-        nextIn,
-        nextOut,
-        duration
-      );
-    }
-
-    pushUndoSnapshot(activeSegments);
-    setInPoint(nextIn);
-    setOutPoint(nextOut);
-    if (selectedClipIndex !== null) {
-      setActiveSegments((prev) => {
-        if (selectedClipIndex < 0 || selectedClipIndex >= prev.length) return prev;
-        if (nextOut <= nextIn + 0.05) return prev;
-        const next = [...prev];
-        next[selectedClipIndex] = [nextIn, nextOut];
-        return next;
-      });
-    }
-  }, [duration, currentTime, outPoint, activeSegments, selectedClipIndex, pushUndoSnapshot]);
-
-  const handleMarkOut = useCallback(() => {
-    if (duration <= 0) return;
-    let nextOut = Math.max(0, Math.min(currentTime, duration));
-    const curIn = inPoint ?? 0;
-    let nextIn = nextOut <= curIn + 0.05 ? Math.max(0, nextOut - 5.0) : curIn;
-
-    if (selectedClipIndex !== null && selectedClipIndex >= 0 && selectedClipIndex < activeSegments.length) {
-      [nextIn, nextOut] = clampSegmentBounds(
-        activeSegments,
-        selectedClipIndex,
-        nextIn,
-        nextOut,
-        duration
-      );
-    }
-
-    pushUndoSnapshot(activeSegments);
-    setInPoint(nextIn);
-    setOutPoint(nextOut);
-    if (selectedClipIndex !== null) {
-      setActiveSegments((prev) => {
-        if (selectedClipIndex < 0 || selectedClipIndex >= prev.length) return prev;
-        if (nextOut <= nextIn + 0.05) return prev;
-        const next = [...prev];
-        next[selectedClipIndex] = [nextIn, nextOut];
-        return next;
-      });
-    }
-  }, [duration, currentTime, inPoint, activeSegments, selectedClipIndex, pushUndoSnapshot]);
-
-  const handleSelectAdjacentSegment = useCallback(
-    (direction: -1 | 1) => {
-      if (activeSegments.length === 0) return;
-      let nextIdx: number;
-      if (
-        selectedClipIndex !== null &&
-        selectedClipIndex >= 0 &&
-        selectedClipIndex < activeSegments.length
-      ) {
-        nextIdx =
-          (selectedClipIndex + direction + activeSegments.length) %
-          activeSegments.length;
-      } else if (direction > 0) {
-        const found = activeSegments.findIndex(([s]) => s > currentTime + 0.05);
-        nextIdx = found !== -1 ? found : 0;
-      } else {
-        let found = -1;
-        for (let i = activeSegments.length - 1; i >= 0; i--) {
-          if (activeSegments[i][0] < currentTime - 0.05) {
-            found = i;
-            break;
+        if (media.filePath) {
+          const saved = loadClipDraft(media.filePath, detected);
+          if (saved && !areSegmentListsEqual(saved.activeSegments, fallbackSegs)) {
+            clip.setPendingDraft(saved);
           }
         }
-        nextIdx = found !== -1 ? found : activeSegments.length - 1;
       }
-      const [start, end] = activeSegments[nextIdx];
-      handleSelectSegment(nextIdx, start, end);
     },
-    [activeSegments, selectedClipIndex, currentTime, handleSelectSegment]
+    [media.duration, media.setDuration, media.filePath, clip]
   );
 
-  const validationFps = inspectionData?.validation?.fps;
+  useEffect(() => {
+    setTranscriptDoc(null);
+  }, [media.filePath]);
+
+  const validationFps = media.inspectionData?.validation?.fps;
   const frameStepSec =
     typeof validationFps === "number" && Number.isFinite(validationFps) && validationFps > 0
       ? 1 / validationFps
@@ -2195,77 +448,79 @@ export const App: React.FC = () => {
       !isShortcutsOpen &&
       !isExportMenuOpen &&
       !isLanguageMenuOpen &&
-      !isLogsOpen &&
-      !isBatchQueueOpen,
-    togglePlay: () => setIsPlaying((prev) => !prev),
-    markIn: handleMarkIn,
-    markOut: handleMarkOut,
-    triggerExport: handleExport,
+      !isTranscriptOpen &&
+      !logs.isLogsOpen &&
+      !exporter.isBatchQueueOpen,
+    togglePlay: handleTogglePlay,
+    markIn: clip.handleMarkIn,
+    markOut: clip.handleMarkOut,
+    triggerExport: () => {
+      if (!exporter.isExportingRef.current) void exporter.handleExport();
+    },
     onNextHighlight: handleNextHighlight,
-    stepFrameForward: () => setCurrentTime((t) => Math.min(duration, t + frameStepSec)),
-    stepFrameBackward: () => setCurrentTime((t) => Math.max(0, t - frameStepSec)),
+    stepFrameForward: () => playhead.set(Math.min(media.duration, playhead.get() + frameStepSec), "seek"),
+    stepFrameBackward: () => playhead.set(Math.max(0, playhead.get() - frameStepSec), "seek"),
     seekPrevKeyframe: handleSeekPrevKeyframe,
     seekNextKeyframe: handleSeekNextKeyframe,
-    sliceAtPlayhead: handleSliceAtPlayhead,
-    mergeWithNext: handleMergeWithNext,
+    sliceAtPlayhead: clip.handleSliceAtPlayhead,
+    mergeWithNext: clip.handleMergeWithNext,
     toggleSkipSilencePreview: handleToggleSkipSilencePreview,
     toggleLoopSelection: handleToggleLoopSelection,
     toggleMute: handleToggleMute,
     cyclePlaybackSpeed: handleCyclePlaybackRate,
-    rewindShuttle: () => setCurrentTime((t) => Math.max(0, t - 2.0)),
-    zoomIn: () => setZoomLevel((z) => Math.min(32, z * 2)),
-    zoomOut: () => setZoomLevel((z) => Math.max(1, z / 2)),
-    resetZoom: () => setZoomLevel(1),
-    undo: handleUndo,
-    redo: handleRedo,
-    openFile: handleOpenMediaDialog,
-    exportSnapshot: handleExportFrameSnapshot,
+    rewindShuttle: () => playhead.set(Math.max(0, playhead.get() - 2.0), "seek"),
+    zoomIn: handleZoomIn,
+    zoomOut: handleZoomOut,
+    resetZoom: handleResetZoom,
+    undo: clip.handleUndo,
+    redo: clip.handleRedo,
+    openFile: media.handleOpenMediaDialog,
+    exportSnapshot: () => {
+      if (!exporter.isExportingRef.current) void exporter.handleExportFrameSnapshot();
+    },
     toggleInspector: () => {
-      if (filePath) setIsInspectorOpen((prev) => !prev);
+      if (media.filePath) setIsInspectorOpen((prev) => !prev);
     },
     toggleLogs: () => {
-      if (isLogsOpenRef.current) {
-        setIsLogsOpen(false);
+      if (logs.isLogsOpenRef.current) {
+        logs.setIsLogsOpen(false);
       } else {
-        handleOpenLogs();
+        logs.handleOpenLogs();
       }
     },
     deleteCurrentClip: () => {
-      if (selectedClipIndex !== null) {
-        handleRemoveSegment(selectedClipIndex);
+      if (clip.selectedClipIndex !== null) {
+        clip.handleRemoveSegment(clip.selectedClipIndex);
       }
     },
-    selectPrevClip: () => handleSelectAdjacentSegment(-1),
-    selectNextClip: () => handleSelectAdjacentSegment(1),
-    invertSegments: handleInvertSegments,
+    selectPrevClip: () => clip.handleSelectAdjacentSegment(-1),
+    selectNextClip: () => clip.handleSelectAdjacentSegment(1),
+    invertSegments: clip.handleInvertSegments,
   });
 
-  const fileNameOnly = filePath ? filePath.split(/[/\\]/).pop() : null;
-  const mediaBadge = formatMediaBadge(inspectionData);
-  const totalKeptSec = activeSegments.reduce(
-    (acc, [s, e]) => acc + Math.max(0, e - s),
-    0
-  );
-  const savedSec = Math.max(0, duration - totalKeptSec);
-  const selectionDurationSec =
-    inPoint !== null && outPoint !== null ? Math.max(0, outPoint - inPoint) : null;
-  const isMultiClip = activeSegments.length > 1;
-  const canMergeNext =
-    selectedClipIndex !== null &&
-    selectedClipIndex >= 0 &&
-    selectedClipIndex < activeSegments.length - 1;
-  const minTrimBound =
-    selectedClipIndex !== null && selectedClipIndex > 0
-      ? activeSegments[selectedClipIndex - 1]?.[1] ?? 0
-      : 0;
-  const maxTrimBound =
-    selectedClipIndex !== null && selectedClipIndex < activeSegments.length - 1
-      ? activeSegments[selectedClipIndex + 1]?.[0] ?? duration
-      : duration;
-  const activeTrackInfo = audioTracks[selectedTrackIndex] ?? audioTracks[0] ?? null;
+  const fileNameOnly = media.filePath ? media.filePath.split(/[/\\]/).pop() : null;
+  const mediaBadge = (() => {
+    const v = media.inspectionData?.validation;
+    if (!v) return null;
+    const parts: string[] = [];
+    if (v.height) {
+      if (v.height >= 2160) parts.push("4K");
+      else if (v.height >= 1440) parts.push("1440p");
+      else parts.push(`${v.height}p`);
+    }
+    if (v.video_codec) {
+      parts.push(v.video_codec.toUpperCase());
+    } else if (v.has_audio && !v.has_video) {
+      parts.push("AUDIO");
+      if (v.audio_codec) parts.push(v.audio_codec.toUpperCase());
+    }
+    return parts.length > 0 ? parts.join(" · ") : null;
+  })();
+
+  const activeTrackInfo = media.audioTracks[media.selectedTrackIndex] ?? media.audioTracks[0] ?? null;
   const audioPlayerSummary = activeTrackInfo
     ? `${activeTrackInfo.codec.toUpperCase()} · ${activeTrackInfo.channels}ch`
-    : inspectionData?.validation?.audio_codec?.toUpperCase();
+    : media.inspectionData?.validation?.audio_codec?.toUpperCase();
   const hasCustomExportOptions = containerFormat !== "auto" || customOutputDir !== null;
   const statusMessage = (() => {
     if ("raw" in status) return status.raw;
@@ -2293,7 +548,7 @@ export const App: React.FC = () => {
                 const file = e.target.files[0];
                 const blobUrl = URL.createObjectURL(file);
                 const path = (file as unknown as { path?: string }).path || file.name;
-                handleFileSelected(path, blobUrl);
+                void media.handleFileSelected(path, blobUrl);
                 e.target.value = "";
               }
             }}
@@ -2311,7 +566,7 @@ export const App: React.FC = () => {
                 const paths = Array.from(e.target.files).map(
                   (f) => (f as unknown as { path?: string }).path || f.name
                 );
-                handleEnqueueBatchFiles(paths);
+                exporter.handleEnqueueBatchFiles(paths);
                 e.target.value = "";
               }
             }}
@@ -2327,7 +582,7 @@ export const App: React.FC = () => {
               const file = e.target.files?.[0];
               if (file) {
                 const text = await file.text();
-                applyImportedSegments(parseSegmentsCsv(text, duration));
+                applyImportedSegments(parseSegmentsCsv(text, media.duration));
                 e.target.value = "";
               }
             }}
@@ -2335,23 +590,23 @@ export const App: React.FC = () => {
         </>
       )}
 
-      {envStatus && !envStatus.ffmpeg_available && (
+      {media.envStatus && !media.envStatus.ffmpeg_available && (
         <div className="flex items-center justify-between gap-3 px-4 py-1.5 bg-amber-500/10 border-b border-amber-500/25 text-amber-200 text-xs shrink-0">
           <div className="flex items-center gap-2 min-w-0">
             <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-amber-400" />
             <span className="truncate">
               {t("app.ffmpegMissing")}
-              {envStatus.install_hint && (
+              {media.envStatus.install_hint && (
                 <span className="ml-2 text-amber-100/80">
                   {t("app.ffmpegInstallPrefix")}{" "}
                   <code
                     onClick={() => {
-                      void copyTextToClipboard(envStatus.install_hint!).then((ok) => {
+                      void copyTextToClipboard(media.envStatus!.install_hint!).then((ok) => {
                         if (ok) {
-                          pushToast({
+                          logs.pushToast({
                             variant: "info",
                             title: t("toast.installCmdCopied"),
-                            description: envStatus.install_hint!,
+                            description: media.envStatus!.install_hint!,
                           });
                         }
                       });
@@ -2359,7 +614,7 @@ export const App: React.FC = () => {
                     title={t("app.ffmpegCopyTitle")}
                     className="px-1.5 py-0.5 rounded bg-black/40 border border-amber-400/25 text-amber-100 cursor-pointer hover:border-amber-300/50 transition-colors duration-150"
                   >
-                    {envStatus.install_hint}
+                    {media.envStatus.install_hint}
                   </code>
                 </span>
               )}
@@ -2368,11 +623,11 @@ export const App: React.FC = () => {
           <button
             type="button"
             onClick={() => {
-              pushToast({
+              logs.pushToast({
                 variant: "info",
                 title: t("toast.ffmpegBinDir"),
                 description: t("toast.ffmpegBinDirDesc"),
-                filePath: envStatus.internal_bin_dir,
+                filePath: media.envStatus!.internal_bin_dir,
                 durationMs: 8000,
               });
             }}
@@ -2399,12 +654,12 @@ export const App: React.FC = () => {
             type="button"
             onClick={(e) => {
               if (e.detail > 0) e.currentTarget.blur();
-              void handleOpenMediaDialog();
+              void media.handleOpenMediaDialog();
             }}
             className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md hover:bg-[#262932] text-xs text-[#d8dce6] hover:text-white active:scale-[0.98] transition-[transform,background-color,color] duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-400/70 min-w-0 max-w-[230px] cursor-pointer"
             title={
-              filePath
-                ? t("app.switchVideoTitle", { path: filePath })
+              media.filePath
+                ? t("app.switchVideoTitle", { path: media.filePath })
                 : t("app.openVideoShortcut")
             }
           >
@@ -2412,7 +667,7 @@ export const App: React.FC = () => {
             <span className="truncate">{fileNameOnly || t("app.openVideo")}</span>
           </button>
 
-          {filePath && (
+          {media.filePath && (
             <button
               type="button"
               onClick={(e) => {
@@ -2490,33 +745,33 @@ export const App: React.FC = () => {
           <div className="relative inline-flex items-center gap-1">
             <button
               type="button"
-              onClick={isMultiClip ? handleSeamlessMerge : handleExport}
-              disabled={!filePath || isExporting}
+              onClick={clip.isMultiClip ? exporter.handleSeamlessMerge : exporter.handleExport}
+              disabled={!media.filePath || exporter.isExporting}
               className="inline-flex items-center gap-1.5 h-7 px-3 rounded-md bg-amber-500 hover:bg-amber-400 text-[#0f1012] font-semibold text-xs disabled:opacity-40 active:scale-[0.97] transition-[transform,background-color] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/70 whitespace-nowrap cursor-pointer disabled:cursor-not-allowed"
               title={
-                isMultiClip
-                  ? t("app.mergeExportTitle", { count: activeSegments.length })
+                clip.isMultiClip
+                  ? t("app.mergeExportTitle", { count: clip.activeSegments.length })
                   : t("app.exportCutTitle")
               }
             >
-              {isExporting ? (
+              {exporter.isExporting ? (
                 <>
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
                   <span>
-                    {exportProgress && exportProgress.total > 0
+                    {exporter.exportProgress && exporter.exportProgress.total > 0
                       ? `${t("app.exporting")} ${t("app.exportingProgress", {
-                          done: exportProgress.completed,
-                          total: exportProgress.total,
+                          done: exporter.exportProgress.completed,
+                          total: exporter.exportProgress.total,
                         })}`
                       : t("app.exporting")}
                   </span>
                 </>
-              ) : isMultiClip ? (
+              ) : clip.isMultiClip ? (
                 <>
                   <Zap className="w-3.5 h-3.5" />
                   <span>{t("app.mergeExport")}</span>
                   <span className="font-mono text-[10px] px-1 rounded bg-black/15 tabular-nums">
-                    {activeSegments.length}
+                    {clip.activeSegments.length}
                   </span>
                 </>
               ) : (
@@ -2527,10 +782,10 @@ export const App: React.FC = () => {
               )}
             </button>
 
-            {isExporting && isTauri && (
+            {exporter.isExporting && isTauri && (
               <button
                 type="button"
-                onClick={handleCancelExport}
+                onClick={exporter.handleCancelExport}
                 title={t("app.cancelExportTitle")}
                 aria-label={t("app.cancelExportTitle")}
                 className="inline-flex items-center justify-center h-7 w-7 rounded-md bg-red-500/20 hover:bg-red-500/35 border border-red-500/40 text-red-200 active:scale-[0.96] transition-[transform,background-color] duration-150 cursor-pointer"
@@ -2570,22 +825,24 @@ export const App: React.FC = () => {
               isOpen={isExportMenuOpen}
               onClose={() => setIsExportMenuOpen(false)}
               triggerRef={exportMenuTriggerRef}
-              disabled={!filePath}
-              isExporting={isExporting}
-              activeSegmentCount={activeSegments.length}
-              selectionDurationSec={selectionDurationSec}
+              disabled={!media.filePath}
+              isExporting={exporter.isExporting}
+              activeSegmentCount={clip.activeSegments.length}
+              selectionDurationSec={clip.selectionDurationSec}
               containerFormat={containerFormat}
               normalizeAudio={normalizeAudio}
               customOutputDir={customOutputDir}
-              onExportCut={handleExport}
-              onSeamlessMerge={handleSeamlessMerge}
-              onBatchExport={handleBatchExport}
-              onExportNleTimeline={handleExportNleTimeline}
-              onCopyChapters={handleCopyChapters}
-              onExportSegmentsCsv={handleExportSegmentsCsv}
-              onImportSegmentsCsv={handleImportSegmentsCsv}
-              onExportAudioOnly={handleExportAudioOnly}
-              onOpenBatchQueue={() => setIsBatchQueueOpen(true)}
+              onExportCut={exporter.handleExport}
+              onSeamlessMerge={exporter.handleSeamlessMerge}
+              onBatchExport={exporter.handleBatchExport}
+              onExportNleTimeline={exporter.handleExportNleTimeline}
+              onCopyChapters={exporter.handleCopyChapters}
+              onExportSegmentsCsv={exporter.handleExportSegmentsCsv}
+              onImportSegmentsCsv={exporter.handleImportSegmentsCsv}
+              onExportAudioOnly={exporter.handleExportAudioOnly}
+              onOpenBatchQueue={() => exporter.setIsBatchQueueOpen(true)}
+              onOpenTranscript={() => setIsTranscriptOpen(true)}
+              transcriptCueCount={transcriptDoc?.cues.length ?? 0}
               onChangeContainerFormat={(fmt) => {
                 setContainerFormat(fmt);
                 setStatusKey("status.containerUpdated", {
@@ -2603,60 +860,57 @@ export const App: React.FC = () => {
 
       <main
         onDragOver={(e) => {
-          if (!filePath || isTauri || isExportingRef.current) return;
+          if (!media.filePath || isTauri || exporter.isExportingRef.current) return;
           e.preventDefault();
-          if (!isWorkspaceDragOver) setIsWorkspaceDragOver(true);
+          if (!media.isWorkspaceDragOver) media.setIsWorkspaceDragOver(true);
         }}
         onDragLeave={(e) => {
-          if (!filePath || isTauri) return;
+          if (!media.filePath || isTauri) return;
           if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
-          setIsWorkspaceDragOver(false);
+          media.setIsWorkspaceDragOver(false);
         }}
         onDrop={(e) => {
-          if (!filePath || isTauri) return;
+          if (!media.filePath || isTauri) return;
           e.preventDefault();
-          setIsWorkspaceDragOver(false);
+          media.setIsWorkspaceDragOver(false);
           if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-            if (isExportingRef.current) {
+            if (exporter.isExportingRef.current) {
               setStatusKey("status.exportBusySwitchBlocked");
               setStatusTone("idle");
-              pushToast({ variant: "info", title: t("status.exportBusySwitchBlocked") });
+              logs.pushToast({ variant: "info", title: t("status.exportBusySwitchBlocked") });
               return;
             }
             if (e.dataTransfer.files.length > 1) {
               const paths = Array.from(e.dataTransfer.files).map(
                 (f) => (f as unknown as { path?: string }).path || f.name
               );
-              handleEnqueueBatchFiles(paths);
+              exporter.handleEnqueueBatchFiles(paths);
               return;
             }
             const file = e.dataTransfer.files[0];
             const blobUrl = URL.createObjectURL(file);
             const path = (file as unknown as { path?: string }).path || file.name;
-            handleFileSelected(path, blobUrl);
+            void media.handleFileSelected(path, blobUrl);
           }
         }}
         className="relative flex-1 flex flex-col overflow-hidden min-h-0"
       >
-        {filePath && pendingDraft && !isLoading && (
+        {media.filePath && clip.pendingDraft && !media.isLoading && (
           <div className="shrink-0 px-3.5 py-1.5 bg-amber-500/10 border-b border-amber-500/25 flex items-center justify-between gap-3 text-xs">
             <span className="text-amber-200 truncate">
-              {t("app.draftFound", { count: pendingDraft.activeSegments.length })}
+              {t("app.draftFound", { count: clip.pendingDraft.activeSegments.length })}
             </span>
             <div className="flex items-center gap-1.5 shrink-0">
               <button
                 type="button"
-                onClick={handleRestoreDraft}
+                onClick={clip.handleRestoreDraft}
                 className="px-2 py-0.5 rounded bg-amber-500 hover:bg-amber-400 text-[#0f1012] font-semibold text-[11px] cursor-pointer"
               >
                 {t("app.draftRestore")}
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  if (filePath) deleteClipDraft(filePath);
-                  setPendingDraft(null);
-                }}
+                onClick={clip.handleDismissDraft}
                 className="px-2 py-0.5 rounded bg-white/[0.08] hover:bg-white/[0.14] text-[#eceef2] text-[11px] cursor-pointer"
               >
                 {t("app.draftDismiss")}
@@ -2664,7 +918,7 @@ export const App: React.FC = () => {
             </div>
           </div>
         )}
-        {filePath && isWorkspaceDragOver && (
+        {media.filePath && media.isWorkspaceDragOver && (
           <div className="pointer-events-none absolute inset-3 z-40 rounded-xl border-2 border-dashed border-amber-400/75 bg-[#0f1012]/80 backdrop-blur-[2px] flex items-center justify-center">
             <div className="px-4 py-2.5 rounded-lg bg-[#1e2026] border border-amber-400/35 shadow-xl flex items-center gap-2.5 text-xs font-medium text-[#eceef2]">
               <Film className="w-4 h-4 text-amber-400" />
@@ -2672,7 +926,7 @@ export const App: React.FC = () => {
             </div>
           </div>
         )}
-        {filePath && isLoading && (
+        {media.filePath && media.isLoading && (
           <div className="absolute inset-0 z-30 bg-[#0f1012]/70 backdrop-blur-[2px] flex items-center justify-center pointer-events-auto">
             <div className="px-4 py-2.5 rounded-lg bg-[#18191e] border border-white/[0.1] shadow-lg flex items-center gap-2.5 text-xs text-[#eceef2]">
               <span className="h-3.5 w-3.5 rounded-full border-2 border-amber-400 border-t-transparent animate-spin" />
@@ -2680,66 +934,54 @@ export const App: React.FC = () => {
             </div>
           </div>
         )}
-        {!filePath ? (
+        {!media.filePath ? (
           <DropZone
-            onFileSelected={handleFileSelected}
-            onMultiFilesDropped={handleEnqueueBatchFiles}
-            onOpenBatchQueue={() => setIsBatchQueueOpen(true)}
-            recentFiles={recentFiles}
-            onRemoveRecentFile={(path) => setRecentFiles(removeRecentFile(path))}
-            isLoading={isLoading}
-            onDialogError={(msg) => logUiEvent("ERROR", "ui", msg)}
+            onFileSelected={media.handleFileSelected}
+            onMultiFilesDropped={exporter.handleEnqueueBatchFiles}
+            onOpenBatchQueue={() => exporter.setIsBatchQueueOpen(true)}
+            recentFiles={media.recentFiles}
+            onRemoveRecentFile={media.handleRemoveRecentFile}
+            isLoading={media.isLoading}
+            onDialogError={(msg) => logs.logUiEvent("ERROR", "ui", msg)}
           />
         ) : (
           <>
             <div className="flex-1 min-h-0 w-full flex items-center justify-center bg-black">
-              {videoUrl ? (
+              {media.videoUrl ? (
                 <VideoPlayer
-                  src={videoUrl}
+                  src={media.videoUrl}
                   isAudioOnly={isAudioOnly}
                   fileName={fileNameOnly ?? undefined}
                   audioSummary={audioPlayerSummary ?? undefined}
                   isPlaying={isPlaying}
-                  currentTime={currentTime}
-                  duration={duration}
+                  playhead={playhead}
+                  duration={media.duration}
                   playbackRate={playbackRate}
                   frameStepSec={frameStepSec}
                   skipSilencePreview={skipSilencePreview}
                   loopSelection={loopSelection}
                   isMuted={isMuted}
                   volume={volume}
-                  inPoint={inPoint}
-                  outPoint={outPoint}
-                  silenceIntervals={silenceIntervals}
-                  activeSegments={activeSegments}
-                  onTimeUpdate={setCurrentTime}
-                  onDurationDetected={(detected) => {
-                    if (duration <= 0 && detected > 0) {
-                      setDuration(detected);
-                      setInPoint(0);
-                      setOutPoint(detected);
-                      const fallbackSegs: [number, number][] = [[0, detected]];
-                      if (activeSegments.length === 0) {
-                        setActiveSegments(fallbackSegs);
-                        setSelectedClipIndex(0);
-                      }
-                      if (filePath) {
-                        const saved = loadClipDraft(filePath, detected);
-                        if (saved && !areSegmentListsEqual(saved.activeSegments, fallbackSegs)) {
-                          setPendingDraft(saved);
-                        }
-                      }
-                    }
-                  }}
-                  onTogglePlay={() => setIsPlaying((prev) => !prev)}
-                  onEnded={() => setIsPlaying(false)}
+                  inPoint={clip.inPoint}
+                  outPoint={clip.outPoint}
+                  silenceIntervals={media.silenceIntervals}
+                  activeSegments={clip.activeSegments}
+                  onDurationDetected={handleDurationDetected}
+                  onTogglePlay={handleTogglePlay}
+                  onEnded={handleEnded}
                   onCyclePlaybackRate={handleCyclePlaybackRate}
                   onToggleSkipSilencePreview={handleToggleSkipSilencePreview}
                   onToggleLoopSelection={handleToggleLoopSelection}
                   onToggleMute={handleToggleMute}
                   onVolumeChange={setVolume}
-                  onPlayFailed={() => setIsPlaying(false)}
-                  onSnapshot={handleExportFrameSnapshot}
+                  onPlayFailed={handlePlayFailed}
+                  onSnapshot={exporter.handleExportFrameSnapshot}
+                  isTauri={isTauri}
+                  isUsingProxy={media.isUsingProxy}
+                  proxyStatus={media.proxyStatus}
+                  proxyError={media.proxyError}
+                  onGenerateProxyPreview={() => void media.handleGenerateProxyPreview()}
+                  onCancelProxyPreview={() => void media.handleCancelProxyPreview()}
                 />
               ) : (
                 <div className="w-full h-full flex items-center justify-center bg-black text-xs text-[#6e7485]">
@@ -2753,78 +995,75 @@ export const App: React.FC = () => {
               className="bg-[#16171b] border-t border-white/[0.07] flex flex-col shrink-0"
             >
               <Toolbar
-                inPoint={inPoint}
-                outPoint={outPoint}
-                currentTime={currentTime}
-                keyframes={keyframes}
+                inPoint={clip.inPoint}
+                outPoint={clip.outPoint}
+                keyframes={media.keyframes}
                 isMagneticSnapEnabled={isMagneticSnapEnabled}
                 noiseDb={noiseDb}
                 minSilenceDuration={minSilenceDuration}
                 silencePaddingSec={silencePaddingSec}
                 zoomLevel={zoomLevel}
-                isCalibrating={isCalibrating}
-                canMergeNext={canMergeNext}
-                silenceCount={silenceIntervals.length}
-                audioTracks={audioTracks}
-                selectedTrackIndex={selectedTrackIndex}
-                highlightCount={peakHighlights.length}
-                totalKeptSec={totalKeptSec}
-                savedSec={savedSec}
-                undoCount={undoStack.length}
-                redoCount={redoStack.length}
-                canResetClips={canResetClips}
-                canInvertClips={canInvertClips}
-                onUndo={handleUndo}
-                onRedo={handleRedo}
-                onResetToFullClip={handleResetToFullClip}
-                onInvertSegments={handleInvertSegments}
-                onAutoCalibrateNoiseFloor={handleAutoCalibrateNoiseFloor}
-                onSelectTrack={handleSelectTrack}
-                onToggleMagneticSnap={() => setIsMagneticSnapEnabled((prev) => !prev)}
-                onNoiseDbChange={handleNoiseDbChange}
-                onMinSilenceDurationChange={handleMinSilenceDurationChange}
-                onSilencePaddingChange={handleSilencePaddingChange}
-                onZoomIn={() => setZoomLevel((z) => Math.min(32, z * 2))}
-                onZoomOut={() => setZoomLevel((z) => Math.max(1, z / 2))}
-                onResetZoom={() => setZoomLevel(1)}
-                onMarkIn={handleMarkIn}
-                onMarkOut={handleMarkOut}
-                onSliceAtPlayhead={handleSliceAtPlayhead}
-                onMergeWithNext={handleMergeWithNext}
-                onSnapInToKeyframe={handleSnapInToKeyframe}
-                onStripSilence={handleStripSilence}
+                isCalibrating={media.isCalibrating}
+                canMergeNext={clip.canMergeNext}
+                silenceCount={media.silenceIntervals.length}
+                audioTracks={media.audioTracks}
+                selectedTrackIndex={media.selectedTrackIndex}
+                highlightCount={media.peakHighlights.length}
+                totalKeptSec={clip.totalKeptSec}
+                savedSec={clip.savedSec}
+                undoCount={clip.undoStack.length}
+                redoCount={clip.redoStack.length}
+                canResetClips={clip.canResetClips}
+                canInvertClips={clip.canInvertClips}
+                onUndo={clip.handleUndo}
+                onRedo={clip.handleRedo}
+                onResetToFullClip={clip.handleResetToFullClip}
+                onInvertSegments={clip.handleInvertSegments}
+                onAutoCalibrateNoiseFloor={media.handleAutoCalibrateNoiseFloor}
+                onSelectTrack={media.handleSelectTrack}
+                onToggleMagneticSnap={handleToggleMagneticSnap}
+                onNoiseDbChange={media.handleNoiseDbChange}
+                onMinSilenceDurationChange={media.handleMinSilenceDurationChange}
+                onSilencePaddingChange={clip.handleSilencePaddingChange}
+                onZoomIn={handleZoomIn}
+                onZoomOut={handleZoomOut}
+                onResetZoom={handleResetZoom}
+                onMarkIn={clip.handleMarkIn}
+                onMarkOut={clip.handleMarkOut}
+                onSliceAtPlayhead={clip.handleSliceAtPlayhead}
+                onMergeWithNext={clip.handleMergeWithNext}
+                onSnapInToKeyframe={clip.handleSnapInToKeyframe}
+                onStripSilence={clip.handleStripSilence}
                 onNextHighlight={handleNextHighlight}
-                onBuildHighlightReel={handleBuildHighlightReel}
+                onBuildHighlightReel={clip.handleBuildHighlightReel}
               />
 
               <TimelineCanvas
-                duration={duration}
-                currentTime={currentTime}
-                inPoint={inPoint}
-                outPoint={outPoint}
-                minTrimBound={minTrimBound}
-                maxTrimBound={maxTrimBound}
-                keyframes={keyframes}
-                silenceIntervals={silenceIntervals}
-                activeSegments={activeSegments}
-                selectedClipIndex={selectedClipIndex}
-                peakHighlights={peakHighlights}
-                waveformPeaks={waveformPeaks}
+                duration={media.duration}
+                playhead={playhead}
+                inPoint={clip.inPoint}
+                outPoint={clip.outPoint}
+                minTrimBound={clip.minTrimBound}
+                maxTrimBound={clip.maxTrimBound}
+                keyframes={media.keyframes}
+                silenceIntervals={media.silenceIntervals}
+                activeSegments={clip.activeSegments}
+                selectedClipIndex={clip.selectedClipIndex}
+                peakHighlights={media.peakHighlights}
+                waveformPeaks={media.waveformPeaks}
                 noiseDb={noiseDb}
                 isMagneticSnapEnabled={isMagneticSnapEnabled}
                 zoomLevel={zoomLevel}
-                onSeek={(t) => setCurrentTime(t)}
-                onChangeInPoint={handleUpdateInPoint}
-                onChangeOutPoint={handleUpdateOutPoint}
-                onSelectSegment={handleSelectSegment}
-                onRemoveSegment={handleRemoveSegment}
-                onRestoreGap={handleRestoreGap}
-                onTrimDragStart={() => pushUndoSnapshot(activeSegments)}
-                onWheelZoom={(dir) =>
-                  setZoomLevel((z) => (dir === "in" ? Math.min(32, z * 2) : Math.max(1, z / 2)))
-                }
-                onDoubleClickTime={handleDoubleClickTimeline}
-                onDragStart={() => setIsPlaying(false)}
+                onSeek={handleTimelineSeek}
+                onChangeInPoint={clip.handleUpdateInPoint}
+                onChangeOutPoint={clip.handleUpdateOutPoint}
+                onSelectSegment={clip.handleSelectSegment}
+                onRemoveSegment={clip.handleRemoveSegment}
+                onRestoreGap={clip.handleRestoreGap}
+                onTrimDragStart={clip.handleTrimDragStart}
+                onWheelZoom={handleWheelZoom}
+                onDoubleClickTime={clip.handleDoubleClickTimeline}
+                onDragStart={handleEnded}
               />
             </section>
           </>
@@ -2832,14 +1071,14 @@ export const App: React.FC = () => {
       </main>
 
       <footer className="relative h-[26px] px-3.5 bg-[#131418] border-t border-white/[0.07] flex items-center justify-between gap-3 text-[11px] text-[#6e7485] shrink-0">
-        {isExporting && exportProgress && exportProgress.total > 0 && (
+        {exporter.isExporting && exporter.exportProgress && exporter.exportProgress.total > 0 && (
           <div
             aria-hidden="true"
             className="pointer-events-none absolute top-0 left-0 h-[2px] bg-amber-500 transition-[width] duration-200"
             style={{
               width: `${Math.min(
                 100,
-                Math.round((exportProgress.completed / exportProgress.total) * 100)
+                Math.round((exporter.exportProgress.completed / exporter.exportProgress.total) * 100)
               )}%`,
             }}
           />
@@ -2859,13 +1098,13 @@ export const App: React.FC = () => {
         </div>
 
         <div className="flex items-center gap-2.5 shrink-0">
-          {filePath && (
+          {media.filePath && (
             <span className="font-mono text-[10px] text-[#6e7485] tabular-nums">
               {t(
-                activeSegments.length === 1
+                clip.activeSegments.length === 1
                   ? "app.clipCountSingular"
                   : "app.clipCountPlural",
-                { count: activeSegments.length }
+                { count: clip.activeSegments.length }
               )}
             </span>
           )}
@@ -2903,14 +1142,14 @@ export const App: React.FC = () => {
           </div>
           <button
             type="button"
-            onClick={handleOpenLogs}
+            onClick={logs.handleOpenLogs}
             title={t("app.logsTitle")}
             aria-label={t("app.logsTitle")}
             className="relative inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] text-[#a1a6b4] hover:text-[#eceef2] hover:bg-white/[0.06] whitespace-nowrap active:scale-[0.97] transition-[transform,color,background-color] duration-150 cursor-pointer"
           >
             <ScrollText className="w-3 h-3" />
             <span>{t("app.logs")}</span>
-            {hasUnreadErrors && (
+            {logs.hasUnreadErrors && (
               <span
                 aria-hidden="true"
                 className="w-1.5 h-1.5 rounded-full bg-red-400"
@@ -2929,21 +1168,21 @@ export const App: React.FC = () => {
       </footer>
 
       <ToastContainer
-        toasts={toasts}
-        onDismiss={dismissToast}
+        toasts={logs.toasts}
+        onDismiss={logs.dismissToast}
         onOpenPath={isTauri ? handleRevealPath : undefined}
       />
 
       <MediaInspectorModal
         isOpen={isInspectorOpen}
         onClose={() => setIsInspectorOpen(false)}
-        inspection={inspectionData}
-        volumeProfile={volumeProfile}
-        duration={duration}
-        silenceCount={silenceIntervals.length}
-        activeClipCount={activeSegments.length}
-        totalKeptSec={totalKeptSec}
-        savedSec={savedSec}
+        inspection={media.inspectionData}
+        volumeProfile={media.volumeProfile}
+        duration={media.duration}
+        silenceCount={media.silenceIntervals.length}
+        activeClipCount={clip.activeSegments.length}
+        totalKeptSec={clip.totalKeptSec}
+        savedSec={clip.savedSec}
       />
 
       <ShortcutsModal
@@ -2952,54 +1191,71 @@ export const App: React.FC = () => {
       />
 
       <LogsModal
-        isOpen={isLogsOpen}
-        onClose={() => setIsLogsOpen(false)}
-        entries={logEntries}
-        logFilePath={logFilePath}
-        isLoading={isLoadingLogs}
-        onRefresh={loadLogs}
-        onClear={handleClearLogs}
+        isOpen={logs.isLogsOpen}
+        onClose={() => logs.setIsLogsOpen(false)}
+        entries={logs.logEntries}
+        logFilePath={logs.logFilePath}
+        isLoading={logs.isLoadingLogs}
+        onRefresh={logs.loadLogs}
+        onClear={logs.handleClearLogs}
         onOpenLogFolder={isTauri ? handleRevealPath : undefined}
       />
 
       <BatchQueueModal
-        isOpen={isBatchQueueOpen}
-        onClose={() => setIsBatchQueueOpen(false)}
-        files={batchQueueFiles}
-        isRunning={isBatchQueueRunning}
-        progress={exportProgress}
-        liveItems={batchLiveItems}
-        result={batchQueueResult}
+        isOpen={exporter.isBatchQueueOpen}
+        onClose={() => exporter.setIsBatchQueueOpen(false)}
+        files={exporter.batchQueueFiles}
+        isRunning={exporter.isBatchQueueRunning}
+        progress={exporter.exportProgress}
+        liveItems={exporter.batchLiveItems}
+        result={exporter.batchQueueResult}
         cutMode={cutMode}
         containerFormat={containerFormat}
         customOutputDir={customOutputDir}
         noiseDb={noiseDb}
         isTauri={isTauri}
-        onAddFiles={handleBatchQueueAddFiles}
+        onAddFiles={exporter.handleBatchQueueAddFiles}
         onRemoveFile={(idx) =>
-          setBatchQueueFiles((prev) => prev.filter((_, i) => i !== idx))
+          exporter.setBatchQueueFiles((prev) => prev.filter((_, i) => i !== idx))
         }
         onClearFiles={() => {
-          setBatchQueueFiles([]);
-          setBatchLiveItems({});
-          setBatchQueueResult(null);
+          exporter.setBatchQueueFiles([]);
+          exporter.setBatchLiveItems({});
+          exporter.setBatchQueueResult(null);
         }}
         onSelectOutputDir={handleSelectOutputDir}
         onClearOutputDir={handleClearOutputDir}
-        onStart={handleStartBatchQueue}
+        onStart={exporter.handleStartBatchQueue}
         onRetryFailed={() => {
-          if (!batchQueueResult) return;
-          const failedPaths = batchQueueResult.items
+          if (!exporter.batchQueueResult) return;
+          const failedPaths = exporter.batchQueueResult.items
             .filter((item) => item.status === "failed")
             .map((item) => item.input_path);
           if (failedPaths.length > 0) {
-            setBatchQueueFiles(failedPaths);
-            setBatchLiveItems({});
-            setBatchQueueResult(null);
+            exporter.setBatchQueueFiles(failedPaths);
+            exporter.setBatchLiveItems({});
+            exporter.setBatchQueueResult(null);
           }
         }}
-        onCancel={handleCancelExport}
+        onCancel={exporter.handleCancelExport}
         onOpenPath={isTauri ? handleRevealPath : undefined}
+      />
+
+      <TranscriptModal
+        isOpen={isTranscriptOpen}
+        onClose={() => setIsTranscriptOpen(false)}
+        filePath={media.filePath}
+        duration={media.duration}
+        selectedTrackIndex={media.selectedTrackIndex}
+        silencePaddingSec={silencePaddingSec}
+        isTauri={isTauri}
+        transcriptDoc={transcriptDoc}
+        onTranscriptChange={setTranscriptDoc}
+        onJumpToTime={(time) => playhead.set(time, "seek")}
+        onApplySegments={applyImportedSegments}
+        onNotify={(variant, title, description) =>
+          logs.pushToast({ variant, title, description })
+        }
       />
     </div>
   );

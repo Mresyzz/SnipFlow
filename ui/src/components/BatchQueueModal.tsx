@@ -216,7 +216,9 @@ export const BatchQueueModal: React.FC<BatchQueueModalProps> = ({
               const isCurrent =
                 isRunning &&
                 progress?.kind === "queue" &&
-                progress.label === name &&
+                (progress.current_path
+                  ? progress.current_path === file
+                  : progress.label === name) &&
                 progress.completed <= idx;
 
               return (

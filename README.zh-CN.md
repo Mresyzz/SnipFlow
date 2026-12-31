@@ -25,7 +25,7 @@
 
 | 模式 | 速度 | 精度 | 重编码范围 | 适用场景 |
 | :--- | :--- | :--- | :--- | :--- |
-| **智能剪辑** (`smart_copy`) | 快 | 入出点精确到帧 | 仅重编码开头到下一 I-frame 的半截 GOP（旋转画面自动退回无损直切防错位） | 日常剪辑默认推荐 |
+| **智能剪辑** (`smart_copy`) | 快 | 入点精确到帧（H.264 + AAC） | 仅重编码开头到下一 I-frame 的半截 GOP；非 H.264、非 AAC 音频、旋转流或 WebM 自动安全降级为无损直切并提示 | 日常剪辑默认推荐 |
 | **无损直切** (`stream_copy`) | 秒级 (`-c copy`) | 对齐关键帧 | 不重编码 | 录播按关键帧快速裁切 |
 | **逐帧精确** (`exact_frame`) | 适中 | 逐帧精确 | 全程重编码 (`libx264` CRF 18 / `libvpx-vp9`) | VFR 异常源或卡死单帧 |
 
@@ -35,9 +35,11 @@
   - 检测阶段挂载 `85Hz–7800Hz` 语音频段滤波，降低低频底噪误判；导出成品不改原音轨。兼容常见视频容器及纯音频格式（`mp3`、`wav`、`m4a`、`flac`、`ogg`、`aac`），并自动跳过音频内嵌封面图（`attached_pic`）。
   - 支持多档语音前后留白（`±30ms`–`±200ms`）、一键测算阈值、成片效果预览（`S` 跳过静音与已删片段）、选区循环预览（`R`）、相邻片段合并（`G`）、时间轴空隙点击恢复、最近文件列表与剪辑草稿本地自动保存。
   - 支持桌面端一次性拖入多个音视频开启批量队列处理，带逐文件实时状态及运行中随时秒级取消。
-- **高光、章节与专业工程互通**：
+  - 当系统 WebView 无法解码当前编码/容器（如 MKV/HEVC/AC3）时，支持一键按需生成 **FFmpeg 轻量代理预览**（本地 LRU 缓存，所有导出始终基于原片）。
+- **高光、字幕粗剪、章节与专业工程互通**：
   - 结合频段响度峰值（`120Hz–6000Hz`）和关键帧画面突变（`-skip_frame nokey`）标记候选高光并生成集锦片段。
-  - 导出按真实帧率量化对齐的 **FCPXML v1.9**（23.976 / 29.97 / 59.94 及整数帧率，纯音频自动标记 `hasVideo="0"`）与 **CMX 3600 `.edl`**。
+  - 支持导入 `.srt`、`.vtt` 与 Whisper `.json` 字幕（可选桥接本地 `whisper.cpp` CLI 离线转写），按文字删句、一键剔除口癖词并生成**带语义标题的 YouTube/B站 章节**。
+  - 导出按真实帧率量化对齐的 **FCPXML v1.9**（23.976 / 29.97 / 59.94 及整数帧率，纯音频自动标记 `hasVideo="0"`）与 **CMX 3600 `.edl`**（支持 29.97 / 59.94 SMPTE Drop-Frame 时间码）。
   - 支持一键复制 **YouTube/B站 章节时间戳**、导出/导入兼容 LosslessCut 的 **CSV 切点标记**（支持 `Ctrl+Z` 撤销）、一键反选保留/删掉片段（`Shift + I`），支持在精确模式/纯音频导出时启用 `-16 LUFS` 响度均衡与 10ms 消爆音微淡入淡出，并支持单帧截图（`.jpg`）。
 
 ## 安装方式
@@ -66,17 +68,21 @@ cargo install snipflow
 
 ## 命令行用法
 
+Release 包同时附带独立无头二进制 `snipflow-cli` / `snipflow-cli.exe`（Linux 下零 GTK/WebKit 依赖，适合服务器/Docker/CI）：
+
 ```bash
 snipflow                                                          # 启动桌面端
 snipflow video.mp4                                                # 直接在桌面端打开文件（支持系统“打开方式”）
-snipflow --info input.mp4 --json                                  # 检查编码流、时长与关键帧信息
-snipflow --cut input.mp4 00:12.5 01:05.0 out.mp4 --mode smart     # 按秒数或 HH:MM:SS 裁剪指定区间
-snipflow --cli input.mp4 output.mp4 --padding 0.12 --mode smart   # 单文件命令行自动去静音
-snipflow --cli input.mp4 output.mp4 --segments cuts.csv --chapters --mode exact --normalize
-snipflow --batch ./raw --out-dir ./out --db -32 --padding 0.06 --mode smart --nle --chapters
-snipflow --snapshot input.mp4 00:12.5 frame.jpg
-snipflow --audio input.mp4 audio.m4a --normalize
-snipflow --version
+snipflow-cli --info input.mp4 --json                              # 检查编码流、时长与关键帧信息
+snipflow-cli --cut input.mp4 00:12.5 01:05.0 out.mp4 --mode smart --track 0
+snipflow-cli --cli input.mp4 output.mp4 --padding 0.12 --mode smart
+snipflow-cli --cli input.mp4 output.mp4 --transcript talk.srt --remove-fillers --chapters
+snipflow-cli transcribe input.mp4 --whisper-model ggml-base.bin talk.srt --language zh --chapters
+snipflow-cli --cli input.mp4 output.mp4 --segments cuts.csv --chapters --mode exact --normalize
+snipflow-cli --batch ./raw --out-dir ./out --db -32 --padding 0.06 --mode smart --nle --chapters
+snipflow-cli --snapshot input.mp4 00:12.5 frame.jpg
+snipflow-cli --audio input.mp4 audio.m4a --track 1 --normalize
+snipflow-cli --version
 ```
 
 ## 快捷键
@@ -118,13 +124,14 @@ snipflow --version
 npm --prefix ui install
 npm --prefix ui run build
 cargo build --release
+cargo build --release --no-default-features --bin snipflow-cli   # 独立无头 CLI（无 GUI 依赖）
 ```
 
 本地热更新开发：
 
 ```bash
 npm --prefix ui run dev
-cargo run --no-default-features
+cargo run --no-default-features --features gui
 ```
 
 ## 开源协议

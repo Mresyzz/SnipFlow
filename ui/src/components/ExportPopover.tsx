@@ -8,6 +8,7 @@ import {
   Music,
   FolderOpen,
   RotateCcw,
+  FileText,
 } from "lucide-react";
 import { ContainerFormat } from "../types";
 import { useI18n } from "../i18n";
@@ -32,6 +33,8 @@ interface ExportPopoverProps {
   onImportSegmentsCsv: () => void;
   onExportAudioOnly: (format?: string) => void;
   onOpenBatchQueue: () => void;
+  onOpenTranscript: () => void;
+  transcriptCueCount?: number;
   onChangeContainerFormat: (format: ContainerFormat) => void;
   onToggleNormalizeAudio: () => void;
   onSelectOutputDir: () => void;
@@ -58,6 +61,8 @@ export const ExportPopover: React.FC<ExportPopoverProps> = ({
   onImportSegmentsCsv,
   onExportAudioOnly,
   onOpenBatchQueue,
+  onOpenTranscript,
+  transcriptCueCount = 0,
   onChangeContainerFormat,
   onToggleNormalizeAudio,
   onSelectOutputDir,
@@ -189,6 +194,22 @@ export const ExportPopover: React.FC<ExportPopoverProps> = ({
             <span className="truncate">{t("export.batchQueue")}</span>
           </span>
           <span className="text-[10px] text-[#6e7485] shrink-0">{t("export.queueSuffix")}</span>
+        </button>
+
+        <button
+          type="button"
+          role="menuitem"
+          disabled={actionDisabled}
+          onClick={() => runAndClose(onOpenTranscript)}
+          className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md text-left text-[#eceef2] hover:bg-[#262932] disabled:opacity-40 active:scale-[0.99] transition-[transform,background-color] duration-150 cursor-pointer disabled:cursor-not-allowed"
+        >
+          <span className="flex items-center gap-2 min-w-0">
+            <FileText className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+            <span className="truncate">{t("transcript.menuItem")}</span>
+          </span>
+          <span className="font-mono text-[10px] text-[#6e7485] shrink-0">
+            {transcriptCueCount > 0 ? `${transcriptCueCount}` : "SRT/VTT"}
+          </span>
         </button>
 
         <button

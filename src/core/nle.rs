@@ -2,6 +2,25 @@ use std::path::Path;
 use crate::core::ffmpeg::parse_time_spec;
 use crate::error::{Result, SnipFlowError};
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EdlOptions {
+    pub fps: f64,
+    pub has_video: bool,
+    pub has_audio: bool,
+    /// `None` enables SMPTE drop-frame automatically for 29.97/59.94 fps.
+    pub drop_frame: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FcpxmlOptions {
+    pub total_duration: f64,
+    pub width: u32,
+    pub height: u32,
+    pub fps: f64,
+    pub has_video: bool,
+    pub has_audio: bool,
+}
+
 pub fn seconds_to_smpte(sec: f64, fps: u32) -> String {
     let safe_fps = fps.max(1);
     let total_frames = (sec.max(0.0) * (safe_fps as f64)).round() as u64;
@@ -12,6 +31,54 @@ pub fn seconds_to_smpte(sec: f64, fps: u32) -> String {
     let hh = total_seconds / 3600;
 
     format!("{hh:02}:{mm:02}:{ss:02}:{ff:02}")
+}
+
+fn drop_frame_nominal_fps(fps: f64) -> Option<(u64, u64)> {
+    if !fps.is_finite() || fps <= 0.0 {
+        return None;
+    }
+    if (fps - 29.97).abs() < 0.02 {
+        Some((30, 2))
+    } else if (fps - 59.94).abs() < 0.02 {
+        Some((60, 4))
+    } else {
+        None
+    }
+}
+
+/// Convert seconds to SMPTE drop-frame timecode (`HH:MM:SS;FF`) for 29.97/59.94 fps.
+/// Falls back to colon-separated non-drop timecode for other frame rates.
+pub fn seconds_to_smpte_drop_frame(sec: f64, fps: f64) -> String {
+    let Some((nominal_fps, drop_frames)) = drop_frame_nominal_fps(fps) else {
+        let safe_fps = if fps.is_finite() && fps > 0.0 {
+            fps.round().clamp(1.0, 240.0) as u32
+        } else {
+            30
+        };
+        return seconds_to_smpte(sec, safe_fps);
+    };
+
+    let exact_fps = (nominal_fps as f64) * 1000.0 / 1001.0;
+    let frame_number = (sec.max(0.0) * exact_fps).round() as u64;
+
+    let frames_per_min = nominal_fps * 60 - drop_frames;
+    let frames_per_10min = nominal_fps * 600 - drop_frames * 9;
+
+    let d = frame_number / frames_per_10min;
+    let m = frame_number % frames_per_10min;
+    let adjusted = if m >= drop_frames {
+        frame_number + drop_frames * 9 * d + drop_frames * ((m - drop_frames) / frames_per_min)
+    } else {
+        frame_number + drop_frames * 9 * d
+    };
+
+    let ff = adjusted % nominal_fps;
+    let total_seconds = adjusted / nominal_fps;
+    let ss = total_seconds % 60;
+    let mm = (total_seconds / 60) % 60;
+    let hh = total_seconds / 3600;
+
+    format!("{hh:02}:{mm:02}:{ss:02};{ff:02}")
 }
 
 fn escape_xml_attr(input: &str) -> String {
@@ -45,24 +112,79 @@ fn percent_encode_uri_path(path_slash: &str) -> String {
     encoded
 }
 
-pub fn generate_cmx3600_edl_string_with_mode(
+fn strip_windows_verbatim_prefix(path_str: &str) -> String {
+    if let Some(rest) = path_str.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = path_str.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        path_str.to_string()
+    }
+}
+
+fn resolve_fcpxml_file_uri(video_path: &Path) -> String {
+    let abs_path = if video_path.is_absolute() {
+        video_path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(video_path))
+            .unwrap_or_else(|_| video_path.to_path_buf())
+    };
+    let raw_lossy = abs_path.to_string_lossy();
+    let cleaned = strip_windows_verbatim_prefix(&raw_lossy).replace('\\', "/");
+    let encoded_path = percent_encode_uri_path(&cleaned);
+    if encoded_path.starts_with('/') {
+        format!("file://{encoded_path}")
+    } else {
+        format!("file:///{encoded_path}")
+    }
+}
+
+pub fn generate_cmx3600_edl_with_options(
     clip_name: &str,
     segments: &[(f64, f64)],
-    fps: u32,
-    has_video: bool,
+    options: EdlOptions,
 ) -> String {
-    let safe_fps = fps.max(1);
-    let track_col = if has_video { "AA/V" } else { "AA  " };
+    let safe_fps = if options.fps.is_finite() && options.fps > 0.0 {
+        options.fps
+    } else {
+        30.0
+    };
+    let ndf_fps = safe_fps.round().clamp(1.0, 240.0) as u32;
+    let is_df_rate = drop_frame_nominal_fps(safe_fps).is_some();
+    let use_drop_frame = options.drop_frame.unwrap_or(is_df_rate) && is_df_rate;
+    let track_col = match (options.has_video, options.has_audio) {
+        (true, true) => "AA/V",
+        (true, false) => "V   ",
+        (false, true) => "AA  ",
+        (false, false) => "V   ",
+    };
+
     let mut lines = Vec::new();
     lines.push(format!("TITLE: SnipFlow_{}", clip_name.replace(' ', "_")));
-    lines.push("FCM: NON-DROP FRAME".to_string());
+    lines.push(
+        if use_drop_frame {
+            "FCM: DROP FRAME"
+        } else {
+            "FCM: NON-DROP FRAME"
+        }
+        .to_string(),
+    );
     lines.push(String::new());
+
+    let fmt_tc = |sec: f64| {
+        if use_drop_frame {
+            seconds_to_smpte_drop_frame(sec, safe_fps)
+        } else {
+            seconds_to_smpte(sec, ndf_fps)
+        }
+    };
 
     let mut record_timeline_pos = 0.0_f64;
     let mut event_idx = 0usize;
 
     for &(src_in, src_out) in segments {
-        if src_out <= src_in {
+        if !src_in.is_finite() || !src_out.is_finite() || src_out <= src_in {
             continue;
         }
         event_idx += 1;
@@ -70,11 +192,11 @@ pub fn generate_cmx3600_edl_string_with_mode(
         let rec_in = record_timeline_pos;
         let rec_out = record_timeline_pos + seg_dur;
 
-        let event_num = format!("{:03}", event_idx.min(999));
-        let tc_src_in = seconds_to_smpte(src_in, safe_fps);
-        let tc_src_out = seconds_to_smpte(src_out, safe_fps);
-        let tc_rec_in = seconds_to_smpte(rec_in, safe_fps);
-        let tc_rec_out = seconds_to_smpte(rec_out, safe_fps);
+        let event_num = format!("{event_idx:03}");
+        let tc_src_in = fmt_tc(src_in);
+        let tc_src_out = fmt_tc(src_out);
+        let tc_rec_in = fmt_tc(rec_in);
+        let tc_rec_out = fmt_tc(rec_out);
 
         lines.push(format!(
             "{event_num}  AX       {track_col}  C        {tc_src_in} {tc_src_out} {tc_rec_in} {tc_rec_out}"
@@ -88,6 +210,24 @@ pub fn generate_cmx3600_edl_string_with_mode(
     lines.join("\n")
 }
 
+pub fn generate_cmx3600_edl_string_with_mode(
+    clip_name: &str,
+    segments: &[(f64, f64)],
+    fps: u32,
+    has_video: bool,
+) -> String {
+    generate_cmx3600_edl_with_options(
+        clip_name,
+        segments,
+        EdlOptions {
+            fps: fps.max(1) as f64,
+            has_video,
+            has_audio: true,
+            drop_frame: Some(false),
+        },
+    )
+}
+
 pub fn generate_cmx3600_edl_string(
     clip_name: &str,
     segments: &[(f64, f64)],
@@ -96,11 +236,10 @@ pub fn generate_cmx3600_edl_string(
     generate_cmx3600_edl_string_with_mode(clip_name, segments, fps, true)
 }
 
-pub fn export_cmx3600_edl_with_mode(
+pub fn export_cmx3600_edl_with_options(
     video_path: &Path,
     segments: &[(f64, f64)],
-    fps: u32,
-    has_video: bool,
+    options: EdlOptions,
     output_edl_path: &Path,
 ) -> Result<()> {
     if segments.is_empty() {
@@ -118,9 +257,29 @@ pub fn export_cmx3600_edl_with_mode(
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "source.mp4".to_string());
 
-    let content = generate_cmx3600_edl_string_with_mode(&clip_name, segments, fps, has_video);
+    let content = generate_cmx3600_edl_with_options(&clip_name, segments, options);
     std::fs::write(output_edl_path, content)?;
     Ok(())
+}
+
+pub fn export_cmx3600_edl_with_mode(
+    video_path: &Path,
+    segments: &[(f64, f64)],
+    fps: u32,
+    has_video: bool,
+    output_edl_path: &Path,
+) -> Result<()> {
+    export_cmx3600_edl_with_options(
+        video_path,
+        segments,
+        EdlOptions {
+            fps: fps.max(1) as f64,
+            has_video,
+            has_audio: true,
+            drop_frame: Some(false),
+        },
+        output_edl_path,
+    )
 }
 
 pub fn export_cmx3600_edl(
@@ -132,20 +291,38 @@ pub fn export_cmx3600_edl(
     export_cmx3600_edl_with_mode(video_path, segments, fps, true, output_edl_path)
 }
 
-fn format_fcpxml_frame_duration(fps: f64) -> (u64, u64, u32) {
+fn format_fcpxml_frame_duration(fps: f64) -> (u64, u64, Option<&'static str>) {
     if (fps - 23.976).abs() < 0.012 {
-        (1001, 24000, 24)
+        (1001, 24000, Some("2398"))
+    } else if (fps - 24.0).abs() < 0.012 {
+        (1, 24, Some("24"))
+    } else if (fps - 25.0).abs() < 0.012 {
+        (1, 25, Some("25"))
     } else if (fps - 29.97).abs() < 0.012 {
-        (1001, 30000, 30)
+        (1001, 30000, Some("2997"))
+    } else if (fps - 30.0).abs() < 0.012 {
+        (1, 30, Some("30"))
+    } else if (fps - 50.0).abs() < 0.012 {
+        (1, 50, Some("50"))
     } else if (fps - 59.94).abs() < 0.012 {
-        (1001, 60000, 60)
+        (1001, 60000, Some("5994"))
+    } else if (fps - 60.0).abs() < 0.012 {
+        (1, 60, Some("60"))
     } else {
         let safe_fps = if fps.is_finite() && fps > 0.0 {
             fps.round().clamp(1.0, 240.0) as u32
         } else {
             30
         };
-        (1, safe_fps as u64, safe_fps)
+        (1, safe_fps as u64, None)
+    }
+}
+
+fn format_fcpxml_format_name(width: u32, height: u32, fps_tag: Option<&str>) -> String {
+    let is_standard_16_9 = matches!((width, height), (1280, 720) | (1920, 1080) | (3840, 2160));
+    match (is_standard_16_9, fps_tag) {
+        (true, Some(tag)) => format!("FFVideoFormat{height}p{tag}"),
+        _ => "FFVideoFormatRateUndefined".to_string(),
     }
 }
 
@@ -166,39 +343,30 @@ fn format_fcpxml_frames_time(frames: u64, frame_num: u64, frame_den: u64) -> Str
     }
 }
 
-pub fn generate_fcpxml_string_full(
+pub fn generate_fcpxml_with_options(
     video_path: &Path,
     segments: &[(f64, f64)],
-    total_duration: f64,
-    width: u32,
-    height: u32,
-    fps: f64,
-    has_video: bool,
+    options: FcpxmlOptions,
 ) -> String {
     let clip_name = video_path
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "source.mp4".to_string());
 
-    let raw_path = video_path.to_string_lossy().replace('\\', "/");
-    let encoded_path = percent_encode_uri_path(&raw_path);
-    let file_uri = if encoded_path.starts_with('/') {
-        format!("file://{encoded_path}")
-    } else {
-        format!("file:///{encoded_path}")
-    };
-
+    let file_uri = resolve_fcpxml_file_uri(video_path);
     let escaped_clip_name = escape_xml_attr(&clip_name);
     let escaped_file_uri = escape_xml_attr(&file_uri);
 
-    let safe_width = width.max(1);
-    let safe_height = height.max(1);
-    let (frame_num, frame_den, fps_label) = format_fcpxml_frame_duration(fps);
+    let safe_width = options.width.max(1);
+    let safe_height = options.height.max(1);
+    let (frame_num, frame_den, fps_tag) = format_fcpxml_frame_duration(options.fps);
     let frame_duration = format!("{frame_num}/{frame_den}s");
-    let format_name = format!("FFVideoFormat{safe_height}p{fps_label}");
-    let has_video_attr = if has_video { "1" } else { "0" };
+    let format_name = format_fcpxml_format_name(safe_width, safe_height, fps_tag);
+    let has_video_attr = if options.has_video { "1" } else { "0" };
+    let has_audio_attr = if options.has_audio { "1" } else { "0" };
 
-    let total_frames = quantize_fcpxml_frames(total_duration.max(1.0), frame_num, frame_den).max(1);
+    let total_frames =
+        quantize_fcpxml_frames(options.total_duration.max(1.0), frame_num, frame_den).max(1);
     let asset_duration = format_fcpxml_frames_time(total_frames, frame_num, frame_den);
 
     let mut spine_items = Vec::new();
@@ -229,7 +397,7 @@ pub fn generate_fcpxml_string_full(
 <fcpxml version="1.9">
   <resources>
     <format id="r1" name="{format_name}" frameDuration="{frame_duration}" width="{safe_width}" height="{safe_height}" />
-    <asset id="r2" name="{escaped_clip_name}" src="{escaped_file_uri}" start="0s" duration="{asset_duration}" hasVideo="{has_video_attr}" hasAudio="1" format="r1" />
+    <asset id="r2" name="{escaped_clip_name}" src="{escaped_file_uri}" start="0s" duration="{asset_duration}" hasVideo="{has_video_attr}" hasAudio="{has_audio_attr}" format="r1" />
   </resources>
   <library>
     <event name="SnipFlow Rough Cut">
@@ -245,6 +413,30 @@ pub fn generate_fcpxml_string_full(
 </fcpxml>
 "#,
         spine_items.join("\n")
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn generate_fcpxml_string_full(
+    video_path: &Path,
+    segments: &[(f64, f64)],
+    total_duration: f64,
+    width: u32,
+    height: u32,
+    fps: f64,
+    has_video: bool,
+) -> String {
+    generate_fcpxml_with_options(
+        video_path,
+        segments,
+        FcpxmlOptions {
+            total_duration,
+            width,
+            height,
+            fps,
+            has_video,
+            has_audio: true,
+        },
     )
 }
 
@@ -267,14 +459,10 @@ pub fn generate_fcpxml_string(
     generate_fcpxml_string_with_meta(video_path, segments, total_duration, 1920, 1080, 30.0)
 }
 
-pub fn export_fcpxml_full(
+pub fn export_fcpxml_with_options(
     video_path: &Path,
     segments: &[(f64, f64)],
-    total_duration: f64,
-    width: u32,
-    height: u32,
-    fps: f64,
-    has_video: bool,
+    options: FcpxmlOptions,
     output_xml_path: &Path,
 ) -> Result<()> {
     if segments.is_empty() {
@@ -287,17 +475,35 @@ pub fn export_fcpxml_full(
         }
     }
 
-    let xml = generate_fcpxml_string_full(
-        video_path,
-        segments,
-        total_duration,
-        width,
-        height,
-        fps,
-        has_video,
-    );
+    let xml = generate_fcpxml_with_options(video_path, segments, options);
     std::fs::write(output_xml_path, xml)?;
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn export_fcpxml_full(
+    video_path: &Path,
+    segments: &[(f64, f64)],
+    total_duration: f64,
+    width: u32,
+    height: u32,
+    fps: f64,
+    has_video: bool,
+    output_xml_path: &Path,
+) -> Result<()> {
+    export_fcpxml_with_options(
+        video_path,
+        segments,
+        FcpxmlOptions {
+            total_duration,
+            width,
+            height,
+            fps,
+            has_video,
+            has_audio: true,
+        },
+        output_xml_path,
+    )
 }
 
 pub fn export_fcpxml_with_meta(

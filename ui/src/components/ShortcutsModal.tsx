@@ -1,6 +1,10 @@
 import React, { useEffect, useState } from "react";
 import { X, Keyboard } from "lucide-react";
 import { TranslationKey, useI18n } from "../i18n";
+import { isTauriRuntime } from "../utils/tauri";
+
+const BUILD_APP_VERSION =
+  typeof __APP_VERSION__ === "string" && __APP_VERSION__.length > 0 ? __APP_VERSION__ : "dev";
 
 interface ShortcutsModalProps {
   isOpen: boolean;
@@ -62,6 +66,21 @@ const SHORTCUT_GROUPS: ShortcutGroup[] = [
 export const ShortcutsModal: React.FC<ShortcutsModalProps> = ({ isOpen, onClose }) => {
   const { t } = useI18n();
   const [mounted, setMounted] = useState(false);
+  const [appVersion, setAppVersion] = useState<string>(BUILD_APP_VERSION);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let active = true;
+    void import("@tauri-apps/api/app")
+      .then(({ getVersion }) => getVersion())
+      .then((ver) => {
+        if (active && ver) setAppVersion(ver);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (!isOpen) {
@@ -143,7 +162,7 @@ export const ShortcutsModal: React.FC<ShortcutsModalProps> = ({ isOpen, onClose 
         </div>
 
         <div className="px-4 py-2.5 border-t border-white/[0.07] bg-[#16171b] flex items-center justify-between text-[11px] text-[#6e7485]">
-          <span className="font-mono">SnipFlow v0.8.0</span>
+          <span className="font-mono">SnipFlow v{appVersion}</span>
           <span>{t("shortcuts.footerHint")}</span>
         </div>
       </div>

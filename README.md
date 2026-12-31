@@ -25,7 +25,7 @@
 
 | Mode | Speed | Accuracy | Re-encoding | Best For |
 | :--- | :--- | :--- | :--- | :--- |
-| **Smart Cut** (`smart_copy`) | Fast | Frame-accurate In/Out | Only partial leading GOP up to next I-frame (falls back to stream copy on rotated streams) | Default daily workflow |
+| **Smart Cut** (`smart_copy`) | Fast | Frame-accurate In (H.264 + AAC) | Only partial leading GOP up to next I-frame; auto-falls back to lossless stream copy with notice on non-H.264, non-AAC, rotated, or WebM streams | Default daily workflow |
 | **Lossless** (`stream_copy`) | Instant (`-c copy`) | Keyframe-snapped | None | Long recordings cut on I-frames |
 | **Exact** (`exact_frame`) | Moderate | Frame-accurate | Full re-encode (`libx264` CRF 18 / `libvpx-vp9`) | VFR sources or tight cuts |
 
@@ -35,9 +35,11 @@
   - Runs `silencedetect` and `volumedetect` through an `85Hz–7800Hz` voice bandpass without altering exported audio. Supports video containers and audio formats (`mp3`, `wav`, `m4a`, `flac`, `ogg`, `aac`), including audio files with embedded cover art.
   - Configurable speech padding (`±30ms` to `±200ms`), auto threshold calibration, rough-cut preview (`S` skips both silent and deleted gaps), selection loop (`R`), adjacent clip merge (`G`), click-gap restore, recent file list, and per-file draft auto-save.
   - Multi-file batch silence removal queue directly in the desktop UI with live per-item status and immediate subprocess cancellation.
-- **Highlights, Chapters & NLE Interchange**:
+  - Optional on-demand **FFmpeg lightweight proxy preview** when the system WebView cannot decode a codec/container (e.g. MKV/HEVC/AC3), with local LRU cache; all exports always run against the original source file.
+- **Highlights, Transcripts, Chapters & NLE Interchange**:
   - Combines EBU R128 loudness peaks (`120Hz–6000Hz`) and keyframe scene cuts (`-skip_frame nokey`) to jump or build highlight reels.
-  - Exports frame-accurate **FCPXML v1.9** (23.976 / 29.97 / 59.94 / integer fps, plus `hasVideo="0"` for audio-only media) and **CMX 3600 `.edl`**.
+  - Imports `.srt`, `.vtt`, and Whisper `.json` transcripts (with optional local `whisper.cpp` CLI bridging) to cut by sentence, drop filler-only cues, and generate **titled YouTube chapters**.
+  - Exports frame-accurate **FCPXML v1.9** (23.976 / 29.97 / 59.94 / integer fps, plus `hasVideo="0"` for audio-only media) and **CMX 3600 `.edl`** (with SMPTE drop-frame timecode for 29.97 / 59.94).
   - Copies formatted **YouTube chapters** to the clipboard, exports/imports LosslessCut-compatible **CSV cut segments**, inverts active/deleted clips (`Shift + I`), optionally normalizes loudness (`-16 LUFS` in Exact/Audio export), and saves frame snapshots (`.jpg`).
 
 ## Install
@@ -66,17 +68,21 @@ cargo install snipflow
 
 ## CLI Usage
 
+Release packages also include a standalone headless binary (`snipflow-cli` / `snipflow-cli.exe`, zero GTK/WebKit dependencies on Linux):
+
 ```bash
 snipflow                                                          # Launch GUI
 snipflow video.mp4                                                # Open file in GUI (also works via "Open With")
-snipflow --info input.mp4 --json                                  # Inspect streams, codecs, and keyframes
-snipflow --cut input.mp4 00:12.5 01:05.0 out.mp4 --mode smart     # Trim range using seconds or HH:MM:SS
-snipflow --cli input.mp4 output.mp4 --padding 0.12 --mode smart   # Strip silences from one file
-snipflow --cli input.mp4 output.mp4 --segments cuts.csv --chapters --mode exact --normalize
-snipflow --batch ./raw --out-dir ./out --db -32 --padding 0.06 --mode smart --nle --chapters
-snipflow --snapshot input.mp4 00:12.5 frame.jpg
-snipflow --audio input.mp4 audio.m4a --normalize
-snipflow --version
+snipflow-cli --info input.mp4 --json                              # Inspect streams, codecs, and keyframes
+snipflow-cli --cut input.mp4 00:12.5 01:05.0 out.mp4 --mode smart --track 0
+snipflow-cli --cli input.mp4 output.mp4 --padding 0.12 --mode smart
+snipflow-cli --cli input.mp4 output.mp4 --transcript talk.srt --remove-fillers --chapters
+snipflow-cli transcribe input.mp4 --whisper-model ggml-base.bin talk.srt --language en --chapters
+snipflow-cli --cli input.mp4 output.mp4 --segments cuts.csv --chapters --mode exact --normalize
+snipflow-cli --batch ./raw --out-dir ./out --db -32 --padding 0.06 --mode smart --nle --chapters
+snipflow-cli --snapshot input.mp4 00:12.5 frame.jpg
+snipflow-cli --audio input.mp4 audio.m4a --track 1 --normalize
+snipflow-cli --version
 ```
 
 ## Shortcuts
@@ -118,13 +124,14 @@ Requires Rust, Node.js 18+, and `ffmpeg` / `ffprobe` in `PATH` (plus WebKitGTK /
 npm --prefix ui install
 npm --prefix ui run build
 cargo build --release
+cargo build --release --no-default-features --bin snipflow-cli   # Headless CLI (no GUI deps)
 ```
 
 Dev hot-reload:
 
 ```bash
 npm --prefix ui run dev
-cargo run --no-default-features
+cargo run --no-default-features --features gui
 ```
 
 ## License

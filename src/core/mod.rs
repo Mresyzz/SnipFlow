@@ -4,5 +4,7 @@ pub mod highlight;
 pub mod keyframe;
 pub mod logger;
 pub mod nle;
+pub mod proxy;
 pub mod silence;
+pub mod transcript;
 pub mod waveform;

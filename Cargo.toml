@@ -1,6 +1,6 @@
 [package]
 name = "snipflow"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2021"
 authors = ["Mresyzz <dev@snipflow.org>"]
 description = "A desktop and CLI video trimmer with lossless cutting and silence removal, built with Rust, Tauri, and FFmpeg."
@@ -27,8 +27,9 @@ include = [
 ]
 
 [features]
-default = ["custom-protocol"]
-custom-protocol = ["tauri/custom-protocol"]
+default = ["gui", "custom-protocol"]
+gui = ["dep:tauri", "dep:rfd", "dep:tokio"]
+custom-protocol = ["gui", "tauri/custom-protocol"]
 
 [lib]
 name = "snipflow"
@@ -38,15 +39,19 @@ path = "src/lib.rs"
 name = "snipflow"
 path = "src/main.rs"
 
+[[bin]]
+name = "snipflow-cli"
+path = "src/bin/snipflow_cli.rs"
+
 [dependencies]
 thiserror = "1.0"
 regex = "1.10"
 log = "0.4"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros"] }
-tauri = { version = "2.0", features = ["protocol-asset"] }
-rfd = "0.15"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros"], optional = true }
+tauri = { version = "2.0", features = ["protocol-asset"], optional = true }
+rfd = { version = "0.15", optional = true }
 
 [build-dependencies]
 tauri-build = { version = "2.0", features = [] }
