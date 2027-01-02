@@ -229,6 +229,9 @@ export function useExportActions({
     const modeKey = cutModeLabelKey(cutMode);
     isExportingRef.current = true;
     setIsExporting(true);
+    if (cutMode === "exact_frame") {
+      setExportProgress({ kind: "cut", completed: 0, total: 100 });
+    }
     setStatusKey("status.exportingRange", { mode: { key: modeKey } });
     setStatusTone("busy");
 
@@ -283,6 +286,7 @@ export function useExportActions({
     } finally {
       isExportingRef.current = false;
       setIsExporting(false);
+      setExportProgress(null);
     }
   }, [
     filePath,

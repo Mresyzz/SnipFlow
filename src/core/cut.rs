@@ -4,9 +4,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 use crate::core::ffmpeg::{
-    find_binary, prepare_ffmpeg_input_path, prepare_ffmpeg_output_path, probe_media_summary,
-    run_command, run_command_cancellable, sanitize_extension, MediaContainerValidation,
-    FFMPEG_PROTOCOL_WHITELIST,
+    find_binary, parse_ffmpeg_progress_out_time_sec, prepare_ffmpeg_input_path,
+    prepare_ffmpeg_output_path, probe_media_summary, run_command, run_command_cancellable,
+    run_command_cancellable_with_stdout_lines, sanitize_extension, AudioStreamInfo,
+    MediaContainerValidation, FFMPEG_PROTOCOL_WHITELIST,
 };
 use crate::core::keyframe::get_keyframes;
 use crate::error::{Result, SnipFlowError};
@@ -148,7 +149,7 @@ fn export_single_segment_with_mode(
             end,
             output_path,
             false,
-            CutMediaMeta::default().with_audio_track(meta.audio_track_index),
+            meta,
             cancel_flag,
         ),
         CutMode::SmartCopy => execute_hybrid_smart_cut_with_meta(
@@ -319,6 +320,50 @@ fn supports_subtitle_copy(path: &Path) -> bool {
     matches!(output_ext_lower(path).as_str(), "mkv" | "mov")
 }
 
+fn is_text_subtitle_codec(codec: &str) -> bool {
+    matches!(
+        codec,
+        "subrip" | "srt" | "ass" | "ssa" | "webvtt" | "mov_text" | "tx3g" | "text" | "utf8"
+    )
+}
+
+fn is_mkv_copyable_subtitle_codec(codec: &str) -> bool {
+    !codec.is_empty() && !matches!(codec, "mov_text" | "tx3g" | "eia_608" | "cea_708" | "unknown")
+}
+
+pub fn resolve_subtitle_codec_for_output(
+    output_ext: &str,
+    subtitle_codecs: &[String],
+) -> Option<&'static str> {
+    if subtitle_codecs.is_empty() {
+        return None;
+    }
+    let ext = output_ext.trim().trim_start_matches('.').to_ascii_lowercase();
+    let normalized: Vec<String> = subtitle_codecs
+        .iter()
+        .map(|c| c.trim().to_ascii_lowercase())
+        .collect();
+    match ext.as_str() {
+        "mkv" => {
+            if normalized.iter().all(|c| is_mkv_copyable_subtitle_codec(c)) {
+                Some("copy")
+            } else if normalized.iter().all(|c| is_text_subtitle_codec(c)) {
+                Some("srt")
+            } else {
+                None
+            }
+        }
+        "mov" => {
+            if normalized.iter().all(|c| is_text_subtitle_codec(c)) {
+                Some("mov_text")
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 #[derive(Default, Clone, Copy)]
 struct CutMediaMeta<'a> {
     video_codec: Option<&'a str>,
@@ -334,11 +379,14 @@ struct CutMediaMeta<'a> {
     audio_sample_rate: Option<u32>,
     audio_channels: Option<u32>,
     audio_bit_rate: Option<u64>,
+    subtitle_codecs: &'a [String],
     video_time_base: Option<u32>,
     rotation: Option<i32>,
     normalize_audio: bool,
     encoder_threads: Option<usize>,
     audio_track_index: Option<usize>,
+    audio_track_count: usize,
+    audio_tracks: &'a [AudioStreamInfo],
 }
 
 impl<'a> CutMediaMeta<'a> {
@@ -358,11 +406,14 @@ impl<'a> CutMediaMeta<'a> {
                 audio_sample_rate: v.audio_sample_rate,
                 audio_channels: v.audio_channels,
                 audio_bit_rate: v.audio_bit_rate,
+                subtitle_codecs: v.subtitle_codecs.as_slice(),
                 video_time_base: v.video_time_base,
                 rotation: v.rotation,
                 normalize_audio: false,
                 encoder_threads: None,
                 audio_track_index: None,
+                audio_track_count: 0,
+                audio_tracks: &[],
             },
             None => Self::default(),
         }
@@ -381,6 +432,91 @@ impl<'a> CutMediaMeta<'a> {
     fn with_audio_track(mut self, audio_track_index: Option<usize>) -> Self {
         self.audio_track_index = audio_track_index;
         self
+    }
+
+    fn with_selected_audio_track(
+        mut self,
+        track_index: Option<usize>,
+        audio_tracks: &'a [AudioStreamInfo],
+    ) -> Self {
+        self.audio_tracks = audio_tracks;
+        self.audio_track_count = audio_tracks.len();
+        if let Some(idx) = track_index {
+            let effective_idx = if !audio_tracks.is_empty() && idx >= audio_tracks.len() {
+                0
+            } else {
+                idx
+            };
+            self.audio_track_index = Some(effective_idx);
+            if let Some(track) = audio_tracks
+                .iter()
+                .find(|t| t.track_index == effective_idx)
+                .or_else(|| audio_tracks.get(effective_idx))
+            {
+                self.audio_codec = Some(track.codec.as_str());
+                self.audio_channels = (track.channels > 0).then_some(track.channels);
+                self.audio_sample_rate = track.sample_rate;
+                self.audio_bit_rate = track.bit_rate;
+            }
+        } else {
+            self.audio_track_index = None;
+        }
+        self
+    }
+}
+
+fn push_aac_audio_encoder_args(
+    cmd: &mut Command,
+    meta: CutMediaMeta<'_>,
+    selected_track_indices: &[usize],
+) {
+    if selected_track_indices.len() == 1
+        || meta.audio_track_index.is_some()
+        || meta.audio_track_count <= 1
+    {
+        let aac_bitrate = resolve_aac_bitrate_arg(meta.audio_bit_rate, meta.audio_channels);
+        cmd.args(["-c:a", "aac", "-b:a", &aac_bitrate]);
+        if let Some(sr) = meta
+            .audio_sample_rate
+            .or(meta.normalize_audio.then_some(48000))
+        {
+            cmd.args(["-ar", &sr.to_string()]);
+        }
+        if let Some(ch) = meta.audio_channels.filter(|&c| (1..=8).contains(&c)) {
+            cmd.args(["-ac", &ch.to_string()]);
+        }
+    } else if selected_track_indices.len() > 1 && !meta.audio_tracks.is_empty() {
+        cmd.args(["-c:a", "aac"]);
+        for (a_pos, &track_idx) in selected_track_indices.iter().enumerate() {
+            if let Some(track) = meta
+                .audio_tracks
+                .iter()
+                .find(|t| t.track_index == track_idx)
+                .or_else(|| meta.audio_tracks.get(track_idx))
+            {
+                let bitrate = resolve_aac_bitrate_arg(track.bit_rate, Some(track.channels));
+                cmd.args([format!("-b:a:{a_pos}"), bitrate]);
+                if let Some(sr) = track
+                    .sample_rate
+                    .or(meta.normalize_audio.then_some(48000))
+                {
+                    cmd.args([format!("-ar:a:{a_pos}"), sr.to_string()]);
+                }
+                if (1..=8).contains(&track.channels) {
+                    cmd.args([format!("-ac:a:{a_pos}"), track.channels.to_string()]);
+                }
+            } else {
+                cmd.args([format!("-b:a:{a_pos}"), "128k".to_string()]);
+                if meta.normalize_audio {
+                    cmd.args([format!("-ar:a:{a_pos}"), "48000".to_string()]);
+                }
+            }
+        }
+    } else {
+        cmd.args(["-c:a", "aac", "-b:a", "128k"]);
+        if meta.normalize_audio {
+            cmd.args(["-ar", "48000"]);
+        }
     }
 }
 
@@ -544,6 +680,29 @@ fn execute_single_cut_with_meta(
     meta: CutMediaMeta<'_>,
     cancel_flag: Option<&AtomicBool>,
 ) -> Result<()> {
+    execute_single_cut_with_meta_progress(
+        video_path,
+        start,
+        end,
+        output_path,
+        exact_reencode,
+        meta,
+        cancel_flag,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_single_cut_with_meta_progress(
+    video_path: &Path,
+    start: f64,
+    end: f64,
+    output_path: &Path,
+    exact_reencode: bool,
+    meta: CutMediaMeta<'_>,
+    cancel_flag: Option<&AtomicBool>,
+    on_progress: Option<&(dyn Fn(usize, usize) + Sync)>,
+) -> Result<()> {
     let safe_input = prepare_ffmpeg_input_path(video_path)?;
     let safe_output = prepare_ffmpeg_output_path(output_path)?;
     let ffmpeg_path = find_binary("ffmpeg")?;
@@ -551,12 +710,18 @@ fn execute_single_cut_with_meta(
     cmd.args(["-hide_banner", "-loglevel", "error"]);
 
     let start_str = format!("{:.6}", start);
+    let total_target_sec = (end - start).max(0.0);
     let duration_str = format!("{:.6}", end - start);
     let ext = output_ext_lower(&safe_output);
     let is_audio_out = is_audio_only_ext(&ext);
     let is_mp4_family = is_mp4_family_container(&safe_output);
     let is_webm = is_webm_container(&safe_output);
     let copy_subs = supports_subtitle_copy(&safe_output);
+    let progress_cb = if exact_reencode && !is_audio_out && meta.video_codec.is_some() {
+        on_progress
+    } else {
+        None
+    };
 
     if !exact_reencode {
         // Stream copy with PTS regeneration and container-safe track mapping
@@ -571,15 +736,40 @@ fn execute_single_cut_with_meta(
         cmd.args(["-t", &duration_str]);
         if is_audio_out {
             let audio_map = format!("0:a:{}?", meta.audio_track_index.unwrap_or(0));
-            cmd.args(["-map", &audio_map, "-vn"]);
+            cmd.args(["-map", &audio_map, "-vn", "-c", "copy"]);
         } else {
-            cmd.args(["-map", "0:v:0?", "-map", "0:a?"]);
-            if copy_subs {
-                cmd.args(["-map", "0:s?"]);
+            cmd.args(["-map", "0:v:0?"]);
+            if let Some(track_idx) = meta.audio_track_index {
+                cmd.args(["-map", &format!("0:a:{track_idx}?")]);
+            } else {
+                cmd.args(["-map", "0:a?"]);
+            }
+            let resolved_sub_codec: Option<&'static str> = if !copy_subs {
+                None
+            } else if !meta.subtitle_codecs.is_empty() {
+                resolve_subtitle_codec_for_output(&ext, meta.subtitle_codecs)
+            } else if output_ext_lower(video_path) == ext {
+                Some("copy")
+            } else {
+                probe_media_summary(video_path)
+                    .ok()
+                    .and_then(|(v, _)| resolve_subtitle_codec_for_output(&ext, &v.subtitle_codecs))
+            };
+            match resolved_sub_codec {
+                Some("copy") => {
+                    cmd.args(["-map", "0:s?", "-c", "copy"]);
+                }
+                Some(sub_codec) => {
+                    cmd.args([
+                        "-map", "0:s?", "-c:v", "copy", "-c:a", "copy", "-c:s", sub_codec,
+                    ]);
+                }
+                None => {
+                    cmd.args(["-c", "copy"]);
+                }
             }
         }
         cmd.args([
-            "-c", "copy",
             "-avoid_negative_ts", "make_zero",
             "-max_interleave_delta", "0",
         ]);
@@ -612,7 +802,12 @@ fn execute_single_cut_with_meta(
             "-i",
         ]);
         cmd.arg(&safe_input);
-        cmd.args(["-t", &duration_str, "-map", "0:v:0?", "-map", "0:a?"]);
+        cmd.args(["-t", &duration_str, "-map", "0:v:0?"]);
+        if let Some(track_idx) = meta.audio_track_index {
+            cmd.args(["-map", &format!("0:a:{track_idx}?")]);
+        } else {
+            cmd.args(["-map", "0:a?"]);
+        }
 
         if is_webm {
             if let Some(threads) = meta.encoder_threads {
@@ -634,8 +829,8 @@ fn execute_single_cut_with_meta(
                 "-avoid_negative_ts", "make_zero",
             ]);
         } else {
-            if copy_subs {
-                cmd.args(["-map", "0:s?", "-c:s", "copy"]);
+            if let Some(sub_codec) = resolve_subtitle_codec_for_output(&ext, meta.subtitle_codecs) {
+                cmd.args(["-map", "0:s?", "-c:s", sub_codec]);
             }
             if let Some(threads) = meta.encoder_threads {
                 cmd.args(["-threads", &threads.to_string()]);
@@ -673,28 +868,61 @@ fn execute_single_cut_with_meta(
                 if meta.normalize_audio {
                     cmd.args(["-af", LOUDNORM_FILTER]);
                 }
-                let aac_bitrate = resolve_aac_bitrate_arg(meta.audio_bit_rate, meta.audio_channels);
-                cmd.args(["-c:a", "aac", "-b:a", &aac_bitrate]);
-                if let Some(sr) = meta.audio_sample_rate {
-                    cmd.args(["-ar", &sr.to_string()]);
-                }
-                if let Some(ch) = meta.audio_channels.filter(|&c| (1..=8).contains(&c)) {
-                    cmd.args(["-ac", &ch.to_string()]);
-                }
+                let selected_indices: Vec<usize> = if let Some(idx) = meta.audio_track_index {
+                    vec![idx]
+                } else if !meta.audio_tracks.is_empty() {
+                    (0..meta.audio_tracks.len()).collect()
+                } else {
+                    vec![0]
+                };
+                push_aac_audio_encoder_args(&mut cmd, meta, &selected_indices);
             }
             cmd.args(["-avoid_negative_ts", "make_zero"]);
             if is_mp4_family {
                 cmd.args(["-movflags", "+faststart"]);
             }
         }
+        if progress_cb.is_some() {
+            cmd.args(["-progress", "pipe:1", "-nostats"]);
+        }
         cmd.arg(&safe_output);
     }
 
-    let res = run_command_cancellable(&mut cmd, "ffmpeg media cut", cancel_flag);
+    let res = if let Some(cb) = progress_cb {
+        let last_pct = AtomicUsize::new(0);
+        run_command_cancellable_with_stdout_lines(
+            &mut cmd,
+            "ffmpeg media cut",
+            cancel_flag,
+            |line| {
+                if total_target_sec <= 0.0 {
+                    return;
+                }
+                if let Some(out_sec) = parse_ffmpeg_progress_out_time_sec(line) {
+                    let pct = ((out_sec / total_target_sec).clamp(0.0, 1.0) * 99.0)
+                        .round()
+                        .clamp(0.0, 99.0) as usize;
+                    let prev = last_pct.load(Ordering::Relaxed);
+                    if pct > prev
+                        && last_pct
+                            .compare_exchange(prev, pct, Ordering::Relaxed, Ordering::Relaxed)
+                            .is_ok()
+                    {
+                        cb(pct, 100);
+                    }
+                }
+            },
+        )
+    } else {
+        run_command_cancellable(&mut cmd, "ffmpeg media cut", cancel_flag)
+    };
     if matches!(res, Err(SnipFlowError::Cancelled)) {
         let _ = std::fs::remove_file(&safe_output);
     }
     res?;
+    if let Some(cb) = progress_cb {
+        cb(100, 100);
+    }
     Ok(())
 }
 
@@ -865,14 +1093,18 @@ fn execute_hybrid_smart_cut_with_meta(
     Ok(())
 }
 
-pub fn cut_media(
+pub fn cut_media_with_progress<F>(
     video_path: &Path,
     start: f64,
     end: f64,
     output_path: &Path,
     options: CutOptions,
     cancel_flag: Option<&AtomicBool>,
-) -> Result<()> {
+    on_progress: F,
+) -> Result<()>
+where
+    F: Fn(usize, usize) + Sync,
+{
     if !video_path.exists() {
         return Err(SnipFlowError::FileNotFound(video_path.to_path_buf()));
     }
@@ -894,10 +1126,13 @@ pub fn cut_media(
     }
 
     if is_audio_only_ext(&output_ext_lower(output_path)) && options.normalize_audio {
-        let validation = probe_media_summary(video_path).ok().map(|(v, _)| v);
+        let (validation, audio_tracks) = match probe_media_summary(video_path) {
+            Ok((v, tracks)) => (Some(v), tracks),
+            Err(_) => (None, Vec::new()),
+        };
         let meta = CutMediaMeta::from_validation(validation.as_ref())
             .with_normalize(true)
-            .with_audio_track(options.audio_track_index);
+            .with_selected_audio_track(options.audio_track_index, &audio_tracks);
         return execute_single_cut_with_meta(
             video_path,
             start,
@@ -921,9 +1156,12 @@ pub fn cut_media(
         ),
         CutMode::SmartCopy => {
             let keyframes = get_keyframes(video_path).unwrap_or_default();
-            let validation = probe_media_summary(video_path).ok().map(|(v, _)| v);
+            let (validation, audio_tracks) = match probe_media_summary(video_path) {
+                Ok((v, tracks)) => (Some(v), tracks),
+                Err(_) => (None, Vec::new()),
+            };
             let meta = CutMediaMeta::from_validation(validation.as_ref())
-                .with_audio_track(options.audio_track_index);
+                .with_selected_audio_track(options.audio_track_index, &audio_tracks);
             execute_hybrid_smart_cut_with_meta(
                 video_path,
                 start,
@@ -935,11 +1173,14 @@ pub fn cut_media(
             )
         }
         CutMode::ExactFrame => {
-            let validation = probe_media_summary(video_path).ok().map(|(v, _)| v);
+            let (validation, audio_tracks) = match probe_media_summary(video_path) {
+                Ok((v, tracks)) => (Some(v), tracks),
+                Err(_) => (None, Vec::new()),
+            };
             let meta = CutMediaMeta::from_validation(validation.as_ref())
                 .with_normalize(options.normalize_audio)
-                .with_audio_track(options.audio_track_index);
-            execute_single_cut_with_meta(
+                .with_selected_audio_track(options.audio_track_index, &audio_tracks);
+            execute_single_cut_with_meta_progress(
                 video_path,
                 start,
                 end,
@@ -947,9 +1188,29 @@ pub fn cut_media(
                 true,
                 meta,
                 cancel_flag,
+                Some(&on_progress),
             )
         }
     }
+}
+
+pub fn cut_media(
+    video_path: &Path,
+    start: f64,
+    end: f64,
+    output_path: &Path,
+    options: CutOptions,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<()> {
+    cut_media_with_progress(
+        video_path,
+        start,
+        end,
+        output_path,
+        options,
+        cancel_flag,
+        |_, _| {},
+    )
 }
 
 pub fn lossless_cut_with_options(
@@ -1147,7 +1408,195 @@ pub fn build_exact_merge_filter_script(
     Some(parts.join(";"))
 }
 
-fn execute_exact_merge_filtergraph(
+#[derive(Debug, Clone, PartialEq)]
+pub struct SubtitleConcatPlan {
+    pub leading_offset_sec: f64,
+    pub entries: Vec<(usize, f64)>,
+}
+
+pub fn build_subtitle_concat_plan(segment_durations: &[(f64, bool)]) -> Option<SubtitleConcatPlan> {
+    let mut leading_offset_sec = 0.0_f64;
+    let mut entries: Vec<(usize, f64)> = Vec::new();
+
+    for (idx, &(dur, has_packets)) in segment_durations.iter().enumerate() {
+        if !dur.is_finite() || dur <= 0.0 {
+            continue;
+        }
+        if has_packets {
+            entries.push((idx, dur));
+        } else if let Some(last) = entries.last_mut() {
+            last.1 += dur;
+        } else {
+            leading_offset_sec += dur;
+        }
+    }
+
+    if entries.is_empty() {
+        None
+    } else {
+        Some(SubtitleConcatPlan {
+            leading_offset_sec,
+            entries,
+        })
+    }
+}
+
+fn subtitle_file_has_packets(path: &Path, ext_str: &str) -> bool {
+    let Ok(ffprobe_path) = find_binary("ffprobe") else {
+        return false;
+    };
+    let mut cmd = Command::new(ffprobe_path);
+    let entries = if ext_str == "mov" {
+        "packet=pts_time,size"
+    } else {
+        "packet=pts_time"
+    };
+    cmd.args([
+        "-v",
+        "error",
+        "-protocol_whitelist",
+        FFMPEG_PROTOCOL_WHITELIST,
+        "-select_streams",
+        "s",
+        "-show_entries",
+        entries,
+        "-of",
+        "csv=p=0",
+    ]);
+    cmd.arg(path);
+    run_command(&mut cmd, "ffprobe check subtitle packets")
+        .map(|out| {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            if ext_str == "mov" {
+                stdout.lines().any(|line| {
+                    line.split(',')
+                        .nth(1)
+                        .and_then(|sz| sz.trim().parse::<usize>().ok())
+                        .is_some_and(|sz| sz > 2)
+                })
+            } else {
+                stdout.lines().any(|l| !l.trim().is_empty())
+            }
+        })
+        .unwrap_or(false)
+}
+
+fn move_or_copy_file(src: &Path, dst: &Path) -> Result<()> {
+    if std::fs::rename(src, dst).is_ok() {
+        return Ok(());
+    }
+    std::fs::copy(src, dst)?;
+    let _ = std::fs::remove_file(src);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn remux_exact_subtitles(
+    video_path: &Path,
+    valid_segments: &[(f64, f64)],
+    av_merged_path: &Path,
+    final_output_path: &Path,
+    ext_str: &str,
+    extract_sub_codec: &str,
+    sub_tmp_dir: &Path,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<()> {
+    let safe_input = prepare_ffmpeg_input_path(video_path)?;
+    let ffmpeg_path = find_binary("ffmpeg")?;
+    let mux_sub_codec = if ext_str == "mov" { "mov_text" } else { "copy" };
+
+    let mut seg_flags: Vec<(f64, bool)> = Vec::with_capacity(valid_segments.len());
+    for (idx, &(s, e)) in valid_segments.iter().enumerate() {
+        if is_cancelled(cancel_flag) {
+            return Err(SnipFlowError::Cancelled);
+        }
+        let dur = e - s;
+        let sub_name = format!("sub_{idx:03}.{ext_str}");
+        let sub_path = sub_tmp_dir.join(&sub_name);
+
+        let mut cmd = Command::new(&ffmpeg_path);
+        cmd.args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-protocol_whitelist",
+            FFMPEG_PROTOCOL_WHITELIST,
+            "-discard:v",
+            "all",
+            "-discard:a",
+            "all",
+            "-i",
+        ]);
+        cmd.arg(&safe_input);
+        cmd.args([
+            "-ss",
+            &format!("{s:.6}"),
+            "-t",
+            &format!("{dur:.6}"),
+            "-vn",
+            "-an",
+            "-map",
+            "0:s?",
+            "-c:s",
+            extract_sub_codec,
+        ]);
+        cmd.arg(&sub_path);
+
+        run_command_cancellable(&mut cmd, "ffmpeg extract exact subtitle segment", cancel_flag)?;
+        let has_packets = sub_path.is_file() && subtitle_file_has_packets(&sub_path, ext_str);
+        seg_flags.push((dur, has_packets));
+    }
+
+    let Some(plan) = build_subtitle_concat_plan(&seg_flags) else {
+        return move_or_copy_file(av_merged_path, final_output_path);
+    };
+
+    let mut concat_lines = Vec::with_capacity(plan.entries.len() * 2);
+    for (idx, dur) in plan.entries {
+        let sub_name = format!("sub_{idx:03}.{ext_str}");
+        concat_lines.push(format_concat_entry(&sub_name)?);
+        concat_lines.push(format!("duration {dur:.6}"));
+    }
+    let concat_list_path = sub_tmp_dir.join("sub_concat.txt");
+    std::fs::write(&concat_list_path, format!("{}\n", concat_lines.join("\n")))?;
+
+    let mut cmd = Command::new(&ffmpeg_path);
+    cmd.current_dir(sub_tmp_dir);
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-protocol_whitelist",
+        FFMPEG_PROTOCOL_WHITELIST,
+        "-i",
+    ]);
+    cmd.arg(av_merged_path);
+    if plan.leading_offset_sec > 1e-4 {
+        cmd.args(["-itsoffset", &format!("{:.6}", plan.leading_offset_sec)]);
+    }
+    cmd.args(["-f", "concat", "-safe", "0", "-i"]);
+    cmd.arg(&concat_list_path);
+    cmd.args([
+        "-map", "0:v?", "-map", "0:a?", "-map", "1:s?",
+        "-c:v", "copy", "-c:a", "copy", "-c:s", mux_sub_codec,
+    ]);
+    if ext_str == "mov" {
+        cmd.args(["-movflags", "+faststart"]);
+    }
+    cmd.arg(final_output_path);
+
+    let res = run_command_cancellable(&mut cmd, "ffmpeg remux exact subtitles", cancel_flag);
+    if matches!(res, Err(SnipFlowError::Cancelled)) {
+        let _ = std::fs::remove_file(final_output_path);
+    }
+    res?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_exact_merge_filtergraph<F>(
     video_path: &Path,
     segments: &[(f64, f64)],
     output_path: &Path,
@@ -1155,10 +1604,21 @@ fn execute_exact_merge_filtergraph(
     has_video: bool,
     audio_track_indices: &[usize],
     cancel_flag: Option<&AtomicBool>,
-) -> Result<()> {
+    on_progress: &F,
+) -> Result<()>
+where
+    F: Fn(usize, usize) + Sync,
+{
+    let valid_segments: Vec<(f64, f64)> = segments
+        .iter()
+        .copied()
+        .filter(|&(s, e)| s.is_finite() && e.is_finite() && s >= 0.0 && e > s)
+        .collect();
+    let total_target_sec: f64 = valid_segments.iter().map(|&(s, e)| e - s).sum();
+
     let non_square_sar = meta.sample_aspect_ratio.and_then(parse_non_square_sar);
     let Some(script) = build_exact_merge_filter_script(
-        segments,
+        &valid_segments,
         has_video,
         audio_track_indices,
         meta.normalize_audio,
@@ -1177,6 +1637,19 @@ fn execute_exact_merge_filtergraph(
 
     let is_mp4_family = is_mp4_family_container(&safe_output);
     let is_webm = is_webm_container(&safe_output);
+    let ext_str = sanitize_temp_ext(&safe_output, Some(video_path));
+    let exact_sub_codec = resolve_subtitle_codec_for_output(&ext_str, meta.subtitle_codecs);
+    let preserve_subs = exact_sub_codec.is_some();
+    let sub_tmp_guard = if preserve_subs {
+        Some(TempDirGuard::create("snipflow_exact_sub")?)
+    } else {
+        None
+    };
+    let av_output_path = match sub_tmp_guard.as_ref() {
+        Some(guard) => guard.path().join(format!("av_merged.{ext_str}")),
+        None => safe_output.clone(),
+    };
+
     let ffmpeg_path = find_binary("ffmpeg")?;
 
     let build_cmd = |filter_flag: &str, filter_arg: &std::ffi::OsStr| -> Command {
@@ -1248,23 +1721,8 @@ fn execute_exact_merge_filtergraph(
                 }
             }
 
-            if audio_track_indices.len() == 1 {
-                let aac_bitrate = resolve_aac_bitrate_arg(meta.audio_bit_rate, meta.audio_channels);
-                cmd.args(["-c:a", "aac", "-b:a", &aac_bitrate]);
-                if let Some(sr) = meta
-                    .audio_sample_rate
-                    .or(meta.normalize_audio.then_some(48000))
-                {
-                    cmd.args(["-ar", &sr.to_string()]);
-                }
-                if let Some(ch) = meta.audio_channels.filter(|&c| (1..=8).contains(&c)) {
-                    cmd.args(["-ac", &ch.to_string()]);
-                }
-            } else if audio_track_indices.len() > 1 {
-                cmd.args(["-c:a", "aac", "-b:a", "128k"]);
-                if meta.normalize_audio {
-                    cmd.args(["-ar", "48000"]);
-                }
+            if !audio_track_indices.is_empty() {
+                push_aac_audio_encoder_args(&mut cmd, meta, audio_track_indices);
             }
 
             cmd.args(["-avoid_negative_ts", "make_zero"]);
@@ -1273,23 +1731,51 @@ fn execute_exact_merge_filtergraph(
             }
         }
 
-        cmd.arg(&safe_output);
+        cmd.args(["-progress", "pipe:1", "-nostats"]);
+        cmd.arg(&av_output_path);
         cmd
+    };
+
+    let last_pct = AtomicUsize::new(0);
+    let max_encode_pct = if preserve_subs { 95 } else { 99 };
+    let handle_progress_line = |line: &str| {
+        if total_target_sec <= 0.0 {
+            return;
+        }
+        if let Some(out_sec) = parse_ffmpeg_progress_out_time_sec(line) {
+            let pct = ((out_sec / total_target_sec).clamp(0.0, 1.0) * (max_encode_pct as f64))
+                .round()
+                .clamp(0.0, max_encode_pct as f64) as usize;
+            let prev = last_pct.load(Ordering::Relaxed);
+            if pct > prev
+                && last_pct
+                    .compare_exchange(prev, pct, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+            {
+                on_progress(pct, 100);
+            }
+        }
     };
 
     let res = if script.len() <= 12_000 {
         let mut cmd = build_cmd("-filter_complex", std::ffi::OsStr::new(&script));
-        run_command_cancellable(&mut cmd, "ffmpeg exact merge", cancel_flag)
+        run_command_cancellable_with_stdout_lines(
+            &mut cmd,
+            "ffmpeg exact merge",
+            cancel_flag,
+            &handle_progress_line,
+        )
     } else {
         let tmp_guard = TempDirGuard::create("snipflow_exact_fg")?;
         let script_path = tmp_guard.path().join("exact_filter.txt");
         std::fs::write(&script_path, &script)?;
 
         let mut cmd = build_cmd("-/filter_complex", script_path.as_os_str());
-        let first_res = run_command_cancellable(
+        let first_res = run_command_cancellable_with_stdout_lines(
             &mut cmd,
             "ffmpeg exact merge (filter script)",
             cancel_flag,
+            &handle_progress_line,
         );
         let merged_res = match first_res {
             Err(err) if !matches!(err, SnipFlowError::Cancelled) && {
@@ -1298,10 +1784,11 @@ fn execute_exact_merge_filtergraph(
             } => {
                 let mut fallback_cmd =
                     build_cmd("-filter_complex_script", script_path.as_os_str());
-                run_command_cancellable(
+                run_command_cancellable_with_stdout_lines(
                     &mut fallback_cmd,
                     "ffmpeg exact merge (legacy filter script)",
                     cancel_flag,
+                    &handle_progress_line,
                 )
             }
             other => other,
@@ -1311,14 +1798,45 @@ fn execute_exact_merge_filtergraph(
     };
 
     if matches!(res, Err(SnipFlowError::Cancelled)) {
-        let _ = std::fs::remove_file(&safe_output);
+        let _ = std::fs::remove_file(&av_output_path);
+        if preserve_subs {
+            let _ = std::fs::remove_file(&safe_output);
+        }
     }
     res?;
+
+    if let (Some(guard), Some(sub_codec)) = (sub_tmp_guard, exact_sub_codec) {
+        match remux_exact_subtitles(
+            video_path,
+            &valid_segments,
+            &av_output_path,
+            &safe_output,
+            &ext_str,
+            sub_codec,
+            guard.path(),
+            cancel_flag,
+        ) {
+            Ok(()) => {}
+            Err(SnipFlowError::Cancelled) => {
+                drop(guard);
+                return Err(SnipFlowError::Cancelled);
+            }
+            Err(err) => {
+                log::warn!(
+                    target: "cut",
+                    "Exact subtitle remux failed ({err}); falling back to video+audio output"
+                );
+                move_or_copy_file(&av_output_path, &safe_output)?;
+            }
+        }
+        drop(guard);
+    }
 
     if !safe_output.is_file() {
         return Err(SnipFlowError::FileNotFound(safe_output));
     }
 
+    on_progress(100, 100);
     Ok(())
 }
 
@@ -1349,6 +1867,19 @@ where
 
     if segments.len() == 1 {
         let (s, e) = segments[0];
+        if options.mode == CutMode::ExactFrame && !is_audio_only_ext(&output_ext_lower(output_path))
+        {
+            cut_media_with_progress(
+                video_path,
+                s,
+                e,
+                output_path,
+                options,
+                cancel_flag,
+                &on_progress,
+            )?;
+            return Ok(());
+        }
         cut_media(video_path, s, e, output_path, options, cancel_flag)?;
         if is_cancelled(cancel_flag) {
             return Err(SnipFlowError::Cancelled);
@@ -1358,9 +1889,15 @@ where
     }
 
     let ext_str = sanitize_temp_ext(output_path, Some(video_path));
+    let needs_cross_container_sub_probe = options.mode == CutMode::StreamCopy
+        && supports_subtitle_copy(output_path)
+        && output_ext_lower(video_path) != ext_str;
 
     let (validation, audio_tracks) =
-        if options.mode != CutMode::StreamCopy || is_audio_only_ext(&ext_str) {
+        if options.mode != CutMode::StreamCopy
+            || is_audio_only_ext(&ext_str)
+            || needs_cross_container_sub_probe
+        {
             match probe_media_summary(video_path) {
                 Ok((v, tracks)) => (Some(v), tracks),
                 Err(_) => (None, Vec::new()),
@@ -1388,7 +1925,6 @@ where
     }
 
     if options.mode == CutMode::ExactFrame {
-        let valid_total = segments.iter().filter(|&&(s, e)| e > s).count().max(1);
         let has_video = validation.as_ref().is_none_or(|v| v.has_video);
         let audio_track_indices: Vec<usize> = if validation.as_ref().is_some_and(|v| !v.has_audio) {
             Vec::new()
@@ -1405,7 +1941,7 @@ where
         };
         let meta = CutMediaMeta::from_validation(validation.as_ref())
             .with_normalize(options.normalize_audio)
-            .with_audio_track(options.audio_track_index);
+            .with_selected_audio_track(options.audio_track_index, &audio_tracks);
         execute_exact_merge_filtergraph(
             video_path,
             segments,
@@ -1414,8 +1950,8 @@ where
             has_video,
             &audio_track_indices,
             cancel_flag,
+            &on_progress,
         )?;
-        on_progress(valid_total, valid_total);
         return Ok(());
     }
 
@@ -1426,7 +1962,7 @@ where
     };
     let chunk_meta = CutMediaMeta::from_validation(validation.as_ref())
         .with_normalize(false)
-        .with_audio_track(options.audio_track_index);
+        .with_selected_audio_track(options.audio_track_index, &audio_tracks);
 
     if is_cancelled(cancel_flag) {
         return Err(SnipFlowError::Cancelled);
@@ -1674,14 +2210,17 @@ where
     } else {
         Vec::new()
     };
-    let validation = if effective_mode != CutMode::StreamCopy {
-        probe_media_summary(video_path).ok().map(|(v, _)| v)
+    let (validation, audio_tracks) = if effective_mode != CutMode::StreamCopy {
+        match probe_media_summary(video_path) {
+            Ok((v, tracks)) => (Some(v), tracks),
+            Err(_) => (None, Vec::new()),
+        }
     } else {
-        None
+        (None, Vec::new())
     };
     let meta = CutMediaMeta::from_validation(validation.as_ref())
         .with_normalize(options.normalize_audio)
-        .with_audio_track(options.audio_track_index);
+        .with_selected_audio_track(options.audio_track_index, &audio_tracks);
 
     if is_cancelled(cancel_flag) {
         return Err(SnipFlowError::Cancelled);

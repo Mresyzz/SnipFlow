@@ -7,7 +7,7 @@ pub use crate::core::cut::{
     batch_export_media, batch_export_segments_with_mode, batch_export_segments_with_options,
     batch_export_segments_with_progress, build_audio_concat_filter_script,
     build_audio_concat_filter_script_with_options, build_exact_merge_filter_script,
-    compute_parallel_worker_plan, cut_media,
+    build_subtitle_concat_plan, compute_parallel_worker_plan, cut_media, cut_media_with_progress,
     extract_audio_stream, extract_audio_stream_cancellable, extract_audio_stream_with_options,
     extract_frame_snapshot, extract_merged_audio_segments,
     extract_merged_audio_segments_with_options, find_aligned_start_keyframe,
@@ -15,16 +15,18 @@ pub use crate::core::cut::{
     invert_silence_with_padding_and_filter, is_audio_only_ext, is_smart_cut_pix_fmt_supported,
     lossless_cut, lossless_cut_with_mode, lossless_cut_with_mode_cancellable,
     lossless_cut_with_options, merge_media, parse_non_square_sar, resolve_effective_cut_mode,
+    resolve_subtitle_codec_for_output,
     seamless_merge, seamless_merge_with_mode, seamless_merge_with_options,
-    seamless_merge_with_progress, unique_output_path, CutMode, CutOptions,
+    seamless_merge_with_progress, unique_output_path, CutMode, CutOptions, SubtitleConcatPlan,
 };
 pub use crate::core::ffmpeg::{
     extract_stream_rotation, find_binary, get_audio_streams, get_duration, get_internal_bin_dir,
     is_attached_pic_stream, is_supported_media_ext, is_supported_media_file,
-    is_supported_snapshot_ext, parse_duration_tag_str, parse_frame_rate, parse_time_base_den,
-    parse_time_spec, prepare_ffmpeg_input_path, prepare_ffmpeg_output_path, probe_media_summary,
-    run_command_cancellable, sanitize_extension, summarize_command_stderr, validate_media_file,
-    AudioStreamInfo, MediaContainerValidation, FFMPEG_PROTOCOL_WHITELIST,
+    is_supported_snapshot_ext, parse_duration_tag_str, parse_ffmpeg_progress_out_time_sec,
+    parse_frame_rate, parse_time_base_den, parse_time_spec, prepare_ffmpeg_input_path,
+    prepare_ffmpeg_output_path, probe_media_summary, run_command_cancellable,
+    run_command_cancellable_with_stdout_lines, sanitize_extension, summarize_command_stderr,
+    validate_media_file, AudioStreamInfo, MediaContainerValidation, FFMPEG_PROTOCOL_WHITELIST,
 };
 pub use crate::core::highlight::{
     build_highlight_segments, detect_peak_highlights, detect_peak_highlights_cancellable,

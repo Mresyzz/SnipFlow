@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use serde::Serialize;
 use tauri::{command, AppHandle, Emitter};
 use snipflow::{
-    batch_export_media, cut_media, detect_silence_track_with_duration,
+    batch_export_media, cut_media, cut_media_with_progress, detect_silence_track_with_duration,
     export_cmx3600_edl_with_options, export_fcpxml_with_options, export_segments_csv,
     extract_audio_stream_with_options, extract_frame_snapshot,
     extract_merged_audio_segments_with_options, invert_silence_with_padding_and_filter,
@@ -245,6 +245,7 @@ pub struct NleExportResult {
 
 #[command]
 pub async fn lossless_cut_cmd(
+    app: AppHandle,
     source_path: String,
     start: f64,
     end: f64,
@@ -281,19 +282,30 @@ pub async fn lossless_cut_cmd(
             (requested_mode, None)
         };
 
+        let is_exact_video = effective_mode == CutMode::ExactFrame
+            && !is_audio_only_ext(&resolve_container_ext(&dst, None));
         let t0 = std::time::Instant::now();
-        if let Err(e) = cut_media(
-            &src,
-            start,
-            end,
-            &dst,
-            CutOptions {
-                mode: effective_mode,
-                normalize_audio: norm_audio,
-                audio_track_index: track_index,
-            },
-            Some(_guard.token()),
-        ) {
+        let opts = CutOptions {
+            mode: effective_mode,
+            normalize_audio: norm_audio,
+            audio_track_index: track_index,
+        };
+        let cut_res = if is_exact_video {
+            emit_progress(&app, "cut", 0, 100, None, None);
+            let app_clone = app.clone();
+            cut_media_with_progress(
+                &src,
+                start,
+                end,
+                &dst,
+                opts,
+                Some(_guard.token()),
+                move |done, total| emit_progress(&app_clone, "cut", done, total, None, None),
+            )
+        } else {
+            cut_media(&src, start, end, &dst, opts, Some(_guard.token()))
+        };
+        if let Err(e) = cut_res {
             log::error!(target: "cut", "Cut failed ({effective_mode:?}) for {source_path}: {e}");
             return Err(format_cut_error(&e));
         }
@@ -478,7 +490,13 @@ pub async fn export_seamless_merge_cmd(
         };
 
         let valid_total = segments.iter().filter(|&&(s, e)| e > s).count().max(1);
-        emit_progress(&app, "merge", 0, valid_total, None, None);
+        let is_audio_out = is_audio_only_ext(&resolve_container_ext(&dst, None));
+        let initial_total = if effective_mode == CutMode::ExactFrame && !is_audio_out {
+            100
+        } else {
+            valid_total
+        };
+        emit_progress(&app, "merge", 0, initial_total, None, None);
 
         let t0 = std::time::Instant::now();
         let app_clone = app.clone();

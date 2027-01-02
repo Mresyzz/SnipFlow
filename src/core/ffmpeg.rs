@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -182,6 +182,10 @@ pub struct AudioStreamInfo {
     pub track_index: usize,
     pub codec: String,
     pub channels: u32,
+    #[serde(default)]
+    pub sample_rate: Option<u32>,
+    #[serde(default)]
+    pub bit_rate: Option<u64>,
     pub title: Option<String>,
     #[serde(default)]
     pub language: Option<String>,
@@ -641,6 +645,150 @@ pub fn run_command_cancellable(
     )
 }
 
+pub fn parse_ffmpeg_progress_out_time_sec(line: &str) -> Option<f64> {
+    let trimmed = line.trim();
+    let (key, val) = trimmed.split_once('=')?;
+    let key = key.trim();
+    let val = val.trim();
+    if val.is_empty() || val.eq_ignore_ascii_case("n/a") {
+        return None;
+    }
+
+    match key {
+        "out_time_us" | "out_time_ms" => {
+            let us = val.parse::<i64>().ok()?;
+            if us >= 0 {
+                Some((us as f64) / 1_000_000.0)
+            } else {
+                None
+            }
+        }
+        "out_time" => {
+            if val.starts_with('-') {
+                return None;
+            }
+            if val == "00:00:00.000000" || val == "00:00:00" {
+                return Some(0.0);
+            }
+            parse_duration_tag_str(val)
+        }
+        _ => None,
+    }
+}
+
+pub fn run_command_cancellable_with_stdout_lines<F>(
+    command: &mut Command,
+    desc: &str,
+    cancel_flag: Option<&AtomicBool>,
+    on_line: F,
+) -> Result<Output>
+where
+    F: Fn(&str) + Sync,
+{
+    if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+        return Err(SnipFlowError::Cancelled);
+    }
+
+    apply_platform_flags(command);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let program = command.get_program().to_string_lossy().to_string();
+    log::debug!(target: "ffmpeg", "Running streaming {desc} via {program}");
+
+    let t0 = std::time::Instant::now();
+    let mut child = match command.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            log::error!(target: "ffmpeg", "{desc} spawn failed: {err}");
+            return Err(err.into());
+        }
+    };
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let mut cancelled = false;
+    let mut wait_result: Option<std::io::Result<std::process::ExitStatus>> = None;
+    let mut stderr = Vec::new();
+
+    std::thread::scope(|scope| {
+        let out_handle = scope.spawn(|| {
+            if let Some(r) = stdout_pipe {
+                let mut reader = BufReader::new(r);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) => break,
+                        Ok(_) => {
+                            let clean = line.trim_end_matches(['\r', '\n']);
+                            if !clean.is_empty() {
+                                on_line(clean);
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+        });
+        let err_handle = scope.spawn(|| -> Vec<u8> {
+            stderr_pipe
+                .map(|r| read_stream_capped(r, MAX_CAPTURED_STDERR_BYTES, true))
+                .unwrap_or_default()
+        });
+
+        let status_res = loop {
+            if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                cancelled = true;
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            match child.try_wait() {
+                Ok(Some(s)) => break Some(Ok(s)),
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(40)),
+                Err(err) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Some(Err(err));
+                }
+            }
+        };
+
+        wait_result = status_res;
+        let _ = out_handle.join();
+        stderr = err_handle.join().unwrap_or_default();
+    });
+
+    if cancelled {
+        log::info!(target: "ffmpeg", "{desc} cancelled");
+        return Err(SnipFlowError::Cancelled);
+    }
+
+    let status = match wait_result {
+        Some(Ok(s)) => s,
+        Some(Err(err)) => {
+            log::error!(target: "ffmpeg", "{desc} wait failed: {err}");
+            return Err(err.into());
+        }
+        None => {
+            return Err(SnipFlowError::Cancelled);
+        }
+    };
+
+    finish_command_output(
+        desc,
+        t0.elapsed().as_secs_f64() * 1000.0,
+        Output {
+            status,
+            stdout: Vec::new(),
+            stderr,
+        },
+    )
+}
+
 pub fn get_duration(video_path: &Path) -> Result<f64> {
     let validation = validate_media_file(video_path)?;
     if validation.duration > 0.0 {
@@ -678,6 +826,8 @@ struct FFprobeStream {
     index: usize,
     codec_name: Option<String>,
     channels: Option<u32>,
+    sample_rate: Option<String>,
+    bit_rate: Option<String>,
     tags: Option<serde_json::Value>,
 }
 
@@ -694,7 +844,7 @@ pub fn get_audio_streams(video_path: &Path) -> Result<Vec<AudioStreamInfo>> {
         "-v", "error",
         "-protocol_whitelist", FFMPEG_PROTOCOL_WHITELIST,
         "-select_streams", "a",
-        "-show_entries", "stream=index,codec_name,channels:stream_tags=title,language",
+        "-show_entries", "stream=index,codec_name,channels,sample_rate,bit_rate:stream_tags=title,language",
         "-of", "json",
     ]);
     cmd.arg(&safe_path);
@@ -710,12 +860,24 @@ pub fn get_audio_streams(video_path: &Path) -> Result<Vec<AudioStreamInfo>> {
         for (track_idx, s) in streams.into_iter().enumerate() {
             let title = extract_stream_tag(s.tags.as_ref(), "title");
             let language = extract_language_tag(s.tags.as_ref());
+            let sample_rate = s
+                .sample_rate
+                .as_deref()
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .filter(|&r| r > 0);
+            let bit_rate = s
+                .bit_rate
+                .as_deref()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|&b| b > 0);
 
             tracks.push(AudioStreamInfo {
                 stream_index: s.index,
                 track_index: track_idx,
                 codec: s.codec_name.unwrap_or_else(|| "unknown".to_string()),
                 channels: s.channels.unwrap_or(2),
+                sample_rate,
+                bit_rate,
                 title,
                 language,
             });
@@ -732,6 +894,10 @@ pub struct MediaContainerValidation {
     pub duration: f64,
     pub has_video: bool,
     pub has_audio: bool,
+    #[serde(default)]
+    pub has_subtitles: bool,
+    #[serde(default)]
+    pub subtitle_codecs: Vec<String>,
     pub video_codec: Option<String>,
     #[serde(default)]
     pub video_profile: Option<String>,
@@ -855,6 +1021,8 @@ fn invalid_validation(msg: impl Into<String>) -> MediaContainerValidation {
         duration: 0.0,
         has_video: false,
         has_audio: false,
+        has_subtitles: false,
+        subtitle_codecs: Vec::new(),
         video_codec: None,
         video_profile: None,
         video_level: None,
@@ -968,6 +1136,8 @@ pub fn probe_media_summary(video_path: &Path) -> Result<(MediaContainerValidatio
 
     let mut has_video = false;
     let mut has_audio = false;
+    let mut has_subtitles = false;
+    let mut subtitle_codecs = Vec::new();
     let mut video_codec = None;
     let mut video_profile = None;
     let mut video_level = None;
@@ -1040,21 +1210,23 @@ pub fn probe_media_summary(video_path: &Path) -> Result<(MediaContainerValidatio
                     let codec = s.codec_name.clone().unwrap_or_else(|| "unknown".to_string());
                     let title = extract_stream_tag(s.tags.as_ref(), "title");
                     let language = extract_language_tag(s.tags.as_ref());
+                    let sample_rate = s
+                        .sample_rate
+                        .as_deref()
+                        .and_then(|v| v.trim().parse::<u32>().ok())
+                        .filter(|&r| r > 0);
+                    let bit_rate = s
+                        .bit_rate
+                        .as_deref()
+                        .and_then(|v| v.trim().parse::<u64>().ok())
+                        .filter(|&b| b > 0);
 
                     if !has_audio {
                         has_audio = true;
                         audio_codec = Some(codec.clone());
-                        audio_sample_rate = s
-                            .sample_rate
-                            .as_deref()
-                            .and_then(|v| v.trim().parse::<u32>().ok())
-                            .filter(|&r| r > 0);
+                        audio_sample_rate = sample_rate;
                         audio_channels = s.channels.filter(|&c| c > 0);
-                        audio_bit_rate = s
-                            .bit_rate
-                            .as_deref()
-                            .and_then(|v| v.trim().parse::<u64>().ok())
-                            .filter(|&b| b > 0);
+                        audio_bit_rate = bit_rate;
                     }
 
                     audio_tracks.push(AudioStreamInfo {
@@ -1062,9 +1234,21 @@ pub fn probe_media_summary(video_path: &Path) -> Result<(MediaContainerValidatio
                         track_index: audio_tracks.len(),
                         codec,
                         channels: s.channels.unwrap_or(2),
+                        sample_rate,
+                        bit_rate,
                         title,
                         language,
                     });
+                }
+                Some("subtitle") => {
+                    has_subtitles = true;
+                    let codec = s
+                        .codec_name
+                        .as_deref()
+                        .map(|c| c.trim().to_ascii_lowercase())
+                        .filter(|c| !c.is_empty())
+                        .unwrap_or_else(|| "unknown".to_string());
+                    subtitle_codecs.push(codec);
                 }
                 _ => {}
             }
@@ -1077,6 +1261,8 @@ pub fn probe_media_summary(video_path: &Path) -> Result<(MediaContainerValidatio
         duration,
         has_video,
         has_audio,
+        has_subtitles,
+        subtitle_codecs,
         video_codec,
         video_profile,
         video_level,

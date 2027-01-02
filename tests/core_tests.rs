@@ -1,7 +1,7 @@
 use snipflow::{
     batch_export_segments_with_progress, build_audio_concat_filter_script,
     build_audio_concat_filter_script_with_options, build_exact_merge_filter_script,
-    build_highlight_segments,
+    build_highlight_segments, build_subtitle_concat_plan,
     check_keyframe_alignment, clear_logs, compute_adaptive_waveform_bins,
     compute_parallel_worker_plan, compute_waveform_peaks_from_pcm_s16le,
     export_cmx3600_edl_with_mode, export_fcpxml_full, export_segments_csv,
@@ -14,11 +14,13 @@ use snipflow::{
     invert_silence_with_padding, invert_silence_with_padding_and_filter, is_attached_pic_stream,
     is_smart_cut_pix_fmt_supported, is_supported_media_ext, is_supported_media_file,
     is_supported_snapshot_ext, lossless_cut_with_mode, merge_and_dedup_peaks,
-    parse_duration_tag_str, parse_ebur128_peaks, parse_frame_rate, parse_keyframe_frames_compact,
+    parse_duration_tag_str, parse_ebur128_peaks, parse_ffmpeg_progress_out_time_sec,
+    parse_frame_rate, parse_keyframe_frames_compact,
     parse_keyframe_packets_compact, parse_non_square_sar, parse_segments_csv_str,
     parse_showinfo_scene_peaks, parse_silencedetect_logs, parse_time_base_den, parse_time_spec,
     parse_volumedetect_output, prepare_ffmpeg_input_path, prepare_ffmpeg_output_path, record_log,
-    resolve_effective_cut_mode, resolve_log_file_path, run_command_cancellable, sanitize_extension,
+    resolve_effective_cut_mode, resolve_log_file_path, resolve_subtitle_codec_for_output,
+    run_command_cancellable, sanitize_extension,
     seamless_merge_with_progress, seconds_to_smpte, seconds_to_smpte_drop_frame,
     summarize_command_stderr, unique_output_path, AudioStreamInfo, CutMode, EdlOptions,
     FcpxmlOptions, MediaContainerValidation, SnipFlowError,
@@ -419,6 +421,8 @@ fn test_audio_stream_info_language_serde_compat() {
         track_index: 1,
         codec: "opus".to_string(),
         channels: 2,
+        sample_rate: Some(48000),
+        bit_rate: Some(128000),
         title: Some("Commentary".to_string()),
         language: Some("chi".to_string()),
     };
@@ -980,6 +984,8 @@ fn test_resolve_effective_cut_mode_fallbacks() {
         duration: 10.0,
         has_video: true,
         has_audio: true,
+        has_subtitles: false,
+        subtitle_codecs: Vec::new(),
         video_codec: Some("h264".to_string()),
         video_profile: Some("High".to_string()),
         video_level: Some(40),
@@ -1249,6 +1255,8 @@ fn test_proxy_strategy_and_cache_lru() {
         duration: 10.0,
         has_video: true,
         has_audio: true,
+        has_subtitles: false,
+        subtitle_codecs: Vec::new(),
         video_codec: Some("h264".to_string()),
         video_profile: None,
         video_level: None,
@@ -1300,6 +1308,8 @@ fn test_proxy_strategy_and_cache_lru() {
         duration: 10.0,
         has_video: false,
         has_audio: true,
+        has_subtitles: false,
+        subtitle_codecs: Vec::new(),
         video_codec: None,
         video_profile: None,
         video_level: None,
@@ -1492,4 +1502,122 @@ fn test_build_exact_merge_filter_script_variants() {
             .expect("video only script");
     assert!(video_only.contains("concat=n=2:v=1:a=0[vout]"));
     assert!(!video_only.contains("loudnorm"));
+}
+
+#[test]
+fn test_build_subtitle_concat_plan() {
+    assert_eq!(build_subtitle_concat_plan(&[]), None);
+    assert_eq!(
+        build_subtitle_concat_plan(&[(1.0, false), (2.0, false)]),
+        None
+    );
+
+    let plan = build_subtitle_concat_plan(&[
+        (1.0, false),
+        (1.6, true),
+        (0.5, false),
+        (1.3, true),
+        (0.4, false),
+    ])
+    .expect("subtitle concat plan");
+    assert!((plan.leading_offset_sec - 1.0).abs() < 1e-6);
+    assert_eq!(plan.entries.len(), 2);
+    assert_eq!(plan.entries[0].0, 1);
+    assert!((plan.entries[0].1 - 2.1).abs() < 1e-6);
+    assert_eq!(plan.entries[1].0, 3);
+    assert!((plan.entries[1].1 - 1.7).abs() < 1e-6);
+
+    let dense = build_subtitle_concat_plan(&[(1.3, true), (1.6, true)]).expect("dense plan");
+    assert!((dense.leading_offset_sec - 0.0).abs() < 1e-6);
+    assert_eq!(dense.entries, vec![(0, 1.3), (1, 1.6)]);
+}
+
+#[test]
+fn test_parse_ffmpeg_progress_out_time_sec() {
+    assert_eq!(
+        parse_ffmpeg_progress_out_time_sec("out_time_us=1500000"),
+        Some(1.5)
+    );
+    assert_eq!(
+        parse_ffmpeg_progress_out_time_sec("out_time_ms=2500000"),
+        Some(2.5)
+    );
+    assert_eq!(
+        parse_ffmpeg_progress_out_time_sec("out_time=00:01:02.500000"),
+        Some(62.5)
+    );
+    assert_eq!(
+        parse_ffmpeg_progress_out_time_sec("out_time=00:00:00.000000"),
+        Some(0.0)
+    );
+    assert_eq!(parse_ffmpeg_progress_out_time_sec("out_time_us=N/A"), None);
+    assert_eq!(parse_ffmpeg_progress_out_time_sec("out_time_us=-500"), None);
+    assert_eq!(parse_ffmpeg_progress_out_time_sec("out_time=-00:00:01.000000"), None);
+    assert_eq!(parse_ffmpeg_progress_out_time_sec("frame=42"), None);
+}
+
+#[test]
+fn test_audio_stream_info_and_validation_new_fields_serde_compat() {
+    let legacy_track =
+        r#"{"stream_index":1,"track_index":0,"codec":"aac","channels":2,"title":null}"#;
+    let track: AudioStreamInfo =
+        serde_json::from_str(legacy_track).expect("legacy AudioStreamInfo parses");
+    assert_eq!(track.sample_rate, None);
+    assert_eq!(track.bit_rate, None);
+
+    let legacy_val = r#"{
+        "is_valid": true,
+        "format_name": "matroska,webm",
+        "duration": 10.0,
+        "has_video": true,
+        "has_audio": true,
+        "video_codec": "h264",
+        "audio_codec": "aac",
+        "width": 1280,
+        "height": 720,
+        "error_message": null
+    }"#;
+    let val: MediaContainerValidation =
+        serde_json::from_str(legacy_val).expect("legacy MediaContainerValidation parses");
+    assert!(!val.has_subtitles);
+    assert!(val.subtitle_codecs.is_empty());
+}
+
+#[test]
+fn test_resolve_subtitle_codec_for_output_matrix() {
+    let subs = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+
+    assert_eq!(resolve_subtitle_codec_for_output("mkv", &[]), None);
+    assert_eq!(resolve_subtitle_codec_for_output("mov", &[]), None);
+
+    assert_eq!(
+        resolve_subtitle_codec_for_output("mkv", &subs(&["subrip", "ass", "hdmv_pgs_subtitle"])),
+        Some("copy")
+    );
+    assert_eq!(
+        resolve_subtitle_codec_for_output("mkv", &subs(&["mov_text"])),
+        Some("srt")
+    );
+    assert_eq!(
+        resolve_subtitle_codec_for_output("mkv", &subs(&["mov_text", "unknown"])),
+        None
+    );
+
+    assert_eq!(
+        resolve_subtitle_codec_for_output("mov", &subs(&["subrip", "ass", "webvtt", "mov_text"])),
+        Some("mov_text")
+    );
+    assert_eq!(
+        resolve_subtitle_codec_for_output("mov", &subs(&["subrip", "hdmv_pgs_subtitle"])),
+        None
+    );
+
+    assert_eq!(
+        resolve_subtitle_codec_for_output("mp4", &subs(&["subrip"])),
+        None
+    );
+    assert_eq!(
+        resolve_subtitle_codec_for_output("webm", &subs(&["webvtt"])),
+        None
+    );
 }

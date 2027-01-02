@@ -1,6 +1,7 @@
 use snipflow::{
-    analyze_audio_track_single_pass, detect_peak_highlights_cancellable, extract_frame_snapshot,
-    extract_merged_audio_segments_with_options, find_binary,
+    analyze_audio_track_single_pass, cut_media, cut_media_with_progress,
+    detect_peak_highlights_cancellable,
+    extract_frame_snapshot, extract_merged_audio_segments_with_options, find_binary,
     generate_proxy_preview_in_dir_cancellable, get_keyframes, lossless_cut_with_options,
     merge_media, probe_media_summary, resolve_effective_cut_mode, seamless_merge_with_options,
     CutMode, CutOptions, ProxyStrategy, SnipFlowError,
@@ -1029,4 +1030,515 @@ fn test_e2e_proxy_preview_remux_and_transcode_cache() {
         let name = entry.file_name().to_string_lossy().to_string();
         assert!(!name.contains(".tmp."), "leftover temp file found: {name}");
     }
+}
+
+#[test]
+fn test_e2e_exact_merge_preserves_subtitles_mkv_and_mov() {
+    let Some((ffmpeg, ffprobe)) = require_ffmpeg_and_ffprobe() else {
+        return;
+    };
+    let tmp = E2eTempDir::new("exact_subtitles");
+    let srt_path = tmp.path().join("subs.srt");
+    std::fs::write(
+        &srt_path,
+        "1\r\n00:00:00,200 --> 00:00:00,450\r\nEarly Drop\r\n\r\n2\r\n00:00:00,600 --> 00:00:01,500\r\nFirst Line\r\n\r\n3\r\n00:00:03,200 --> 00:00:04,300\r\nSecond Line\r\n",
+    )
+    .expect("write srt");
+    let srt_str = srt_path.to_string_lossy().to_string();
+
+    // Long-GOP MKV (single keyframe at t=0) with leading empty segment [1.8, 2.8]
+    let src_mkv = tmp.path().join("src.mkv");
+    let src_mkv_str = src_mkv.to_string_lossy().to_string();
+    run_ffmpeg(
+        &ffmpeg,
+        &[
+            "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "lavfi", "-i", "testsrc2=duration=5:size=320x240:rate=30",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=5",
+            "-i", &srt_str,
+            "-map", "0:v", "-map", "1:a", "-map", "2:s",
+            "-c:v", "libx264", "-g", "300", "-c:a", "aac", "-c:s", "srt",
+            &src_mkv_str,
+        ],
+    );
+    let (v_mkv, _) = probe_media_summary(&src_mkv).expect("probe src mkv");
+    assert!(v_mkv.has_subtitles, "expected has_subtitles=true on src.mkv");
+    assert_eq!(v_mkv.subtitle_codecs, vec!["subrip".to_string()]);
+
+    let out_mkv = tmp.path().join("merged.mkv");
+    merge_media(
+        &src_mkv,
+        &[(1.8, 2.8), (3.0, 4.6), (0.5, 1.8)],
+        &out_mkv,
+        CutOptions {
+            mode: CutMode::ExactFrame,
+            normalize_audio: false,
+            audio_track_index: None,
+        },
+        None,
+        |_, _| {},
+    )
+    .expect("exact merge MKV with subtitles should succeed");
+    verify_full_decode_ok(&ffmpeg, &out_mkv);
+    verify_video_timestamps_continuous(&ffprobe, &out_mkv, 30.0, 114..=119);
+
+    let sub_pts_out = Command::new(&ffprobe)
+        .args([
+            "-v", "error", "-select_streams", "s:0",
+            "-show_entries", "packet=pts_time", "-of", "csv=p=0",
+        ])
+        .arg(&out_mkv)
+        .output()
+        .expect("probe mkv subtitle pts");
+    assert!(sub_pts_out.status.success(), "ffprobe mkv sub failed");
+    let sub_pts: Vec<f64> = String::from_utf8_lossy(&sub_pts_out.stdout)
+        .lines()
+        .filter_map(|l| l.trim().trim_end_matches(',').parse::<f64>().ok())
+        .collect();
+    assert_eq!(sub_pts.len(), 2, "expected 2 subtitle packets in merged.mkv, got {sub_pts:?}");
+    assert!((sub_pts[0] - 1.20).abs() < 0.05, "unexpected 1st sub pts: {}", sub_pts[0]);
+    assert!((sub_pts[1] - 2.70).abs() < 0.05, "unexpected 2nd sub pts: {}", sub_pts[1]);
+
+    let mkv_srt_out = Command::new(&ffmpeg)
+        .args(["-hide_banner", "-loglevel", "error", "-i"])
+        .arg(&out_mkv)
+        .args(["-map", "0:s:0", "-f", "srt", "pipe:1"])
+        .output()
+        .expect("extract mkv srt");
+    assert!(mkv_srt_out.status.success(), "extract mkv subtitles failed");
+    let mkv_srt = String::from_utf8_lossy(&mkv_srt_out.stdout);
+    assert!(!mkv_srt.contains("Early Drop"), "must not duplicate early cue in MKV: {mkv_srt}");
+    assert!(mkv_srt.contains("Second Line"), "missing Second Line in MKV srt: {mkv_srt}");
+    assert!(mkv_srt.contains("First Line"), "missing First Line in MKV srt: {mkv_srt}");
+
+    // Long-GOP MOV with mov_text subtitles and leading empty segment [1.8, 2.8]
+    let src_mov = tmp.path().join("src.mov");
+    let src_mov_str = src_mov.to_string_lossy().to_string();
+    run_ffmpeg(
+        &ffmpeg,
+        &[
+            "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "lavfi", "-i", "testsrc2=duration=5:size=320x240:rate=30",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=5",
+            "-i", &srt_str,
+            "-map", "0:v", "-map", "1:a", "-map", "2:s",
+            "-c:v", "libx264", "-g", "300", "-c:a", "aac", "-c:s", "mov_text",
+            &src_mov_str,
+        ],
+    );
+    let out_mov = tmp.path().join("merged.mov");
+    merge_media(
+        &src_mov,
+        &[(1.8, 2.8), (3.0, 4.6), (0.5, 1.8)],
+        &out_mov,
+        CutOptions {
+            mode: CutMode::ExactFrame,
+            normalize_audio: false,
+            audio_track_index: None,
+        },
+        None,
+        |_, _| {},
+    )
+    .expect("exact merge MOV with mov_text should succeed");
+    verify_full_decode_ok(&ffmpeg, &out_mov);
+    verify_video_timestamps_continuous(&ffprobe, &out_mov, 30.0, 114..=119);
+
+    let mov_srt_out = Command::new(&ffmpeg)
+        .args(["-hide_banner", "-loglevel", "error", "-i"])
+        .arg(&out_mov)
+        .args(["-map", "0:s:0", "-f", "srt", "pipe:1"])
+        .output()
+        .expect("extract mov srt");
+    assert!(mov_srt_out.status.success(), "extract mov subtitles failed");
+    let mov_srt = String::from_utf8_lossy(&mov_srt_out.stdout);
+    assert!(!mov_srt.contains("Early Drop"), "must not duplicate early cue in MOV: {mov_srt}");
+    assert!(mov_srt.contains("Second Line"), "missing Second Line in MOV srt: {mov_srt}");
+    assert!(mov_srt.contains("First Line"), "missing First Line in MOV srt: {mov_srt}");
+    assert!(mov_srt.contains("00:00:01,2"), "unexpected Second Line time in MOV srt: {mov_srt}");
+    assert!(mov_srt.contains("00:00:02,7"), "unexpected First Line time in MOV srt: {mov_srt}");
+}
+
+#[test]
+fn test_e2e_exact_selected_track_preserves_audio_quality() {
+    let Some((ffmpeg, ffprobe)) = require_ffmpeg_and_ffprobe() else {
+        return;
+    };
+    let tmp = E2eTempDir::new("exact_track_quality");
+    let src = tmp.path().join("hetero_dual.mkv");
+    let src_str = src.to_string_lossy().to_string();
+
+    // Track 0: mono 22050Hz 440Hz, Track 1: stereo 48000Hz 880Hz
+    run_ffmpeg(
+        &ffmpeg,
+        &[
+            "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "lavfi", "-i", "testsrc2=duration=5:size=320x240:rate=30",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=22050:duration=5",
+            "-f", "lavfi", "-i", "sine=frequency=880:sample_rate=48000:duration=5",
+            "-map", "0:v", "-map", "1:a", "-map", "2:a",
+            "-c:v", "libx264", "-g", "30",
+            "-c:a:0", "aac", "-ac:a:0", "1", "-ar:a:0", "22050", "-b:a:0", "64k",
+            "-c:a:1", "aac", "-ac:a:1", "2", "-ar:a:1", "48000", "-b:a:1", "192k",
+            "-af:a:1", "pan=stereo|c0=c0|c1=c0",
+            &src_str,
+        ],
+    );
+
+    let (_, tracks) = probe_media_summary(&src).expect("probe hetero_dual.mkv");
+    assert_eq!(tracks.len(), 2);
+    assert_eq!(tracks[0].channels, 1);
+    assert_eq!(tracks[0].sample_rate, Some(22050));
+    assert_eq!(tracks[1].channels, 2);
+    assert_eq!(tracks[1].sample_rate, Some(48000));
+
+    let opts = CutOptions {
+        mode: CutMode::ExactFrame,
+        normalize_audio: false,
+        audio_track_index: Some(1),
+    };
+
+    let merged_out = tmp.path().join("track1_merged.mp4");
+    merge_media(&src, &[(0.5, 1.8), (3.0, 4.6)], &merged_out, opts, None, |_, _| {})
+        .expect("exact merge selecting track 1 should succeed");
+    verify_full_decode_ok(&ffmpeg, &merged_out);
+    verify_video_timestamps_continuous(&ffprobe, &merged_out, 30.0, 85..=89);
+    let (_, merged_tracks) = probe_media_summary(&merged_out).expect("probe track1_merged");
+    assert_eq!(merged_tracks.len(), 1);
+    assert_eq!(merged_tracks[0].channels, 2, "track 1 must stay stereo on exact merge");
+    assert_eq!(merged_tracks[0].sample_rate, Some(48000), "track 1 must stay 48kHz on exact merge");
+
+    let single_out = tmp.path().join("track1_single.mp4");
+    cut_media(&src, 0.5, 2.5, &single_out, opts, None)
+        .expect("exact single cut selecting track 1 should succeed");
+    verify_full_decode_ok(&ffmpeg, &single_out);
+    let (_, single_tracks) = probe_media_summary(&single_out).expect("probe track1_single");
+    assert_eq!(single_tracks.len(), 1);
+    assert_eq!(single_tracks[0].channels, 2, "track 1 must stay stereo on exact cut");
+    assert_eq!(single_tracks[0].sample_rate, Some(48000), "track 1 must stay 48kHz on exact cut");
+}
+
+#[test]
+fn test_e2e_exact_merge_reports_incremental_progress() {
+    let Some((ffmpeg, ffprobe)) = require_ffmpeg_and_ffprobe() else {
+        return;
+    };
+    let tmp = E2eTempDir::new("exact_progress");
+    let src = tmp.path().join("long_av.mp4");
+    let src_str = src.to_string_lossy().to_string();
+
+    run_ffmpeg(
+        &ffmpeg,
+        &[
+            "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "lavfi", "-i", "testsrc2=duration=10:size=640x360:rate=30",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=10",
+            "-c:v", "libx264", "-preset", "ultrafast", "-g", "30",
+            "-c:a", "aac", "-ar", "48000", "-ac", "2",
+            &src_str,
+        ],
+    );
+
+    let out = tmp.path().join("long_merged.mp4");
+    let events = std::sync::Mutex::new(Vec::<(usize, usize)>::new());
+    merge_media(
+        &src,
+        &[(0.5, 4.5), (5.5, 9.5)],
+        &out,
+        CutOptions {
+            mode: CutMode::ExactFrame,
+            normalize_audio: true,
+            audio_track_index: None,
+        },
+        None,
+        |done, total| {
+            events.lock().unwrap().push((done, total));
+        },
+    )
+    .expect("exact merge progress test should succeed");
+
+    verify_full_decode_ok(&ffmpeg, &out);
+    verify_video_timestamps_continuous(&ffprobe, &out, 30.0, 238..=242);
+
+    let recorded = events.into_inner().unwrap();
+    assert!(
+        recorded.len() >= 2,
+        "expected incremental progress callbacks, got {recorded:?}"
+    );
+    assert!(
+        recorded.iter().all(|&(_, total)| total == 100),
+        "expected total=100 for all exact merge progress events, got {recorded:?}"
+    );
+    assert!(
+        recorded.iter().any(|&(done, _)| done > 0 && done < 100),
+        "expected at least one intermediate progress event (0 < done < 100), got {recorded:?}"
+    );
+    for w in recorded.windows(2) {
+        assert!(
+            w[1].0 >= w[0].0,
+            "progress must be monotonic, got {recorded:?}"
+        );
+    }
+    assert_eq!(recorded.last().copied(), Some((100, 100)));
+}
+
+#[test]
+fn test_e2e_cross_container_subtitles_and_multitrack_modes() {
+    let Some((ffmpeg, ffprobe)) = require_ffmpeg_and_ffprobe() else {
+        return;
+    };
+    let tmp = E2eTempDir::new("cross_sub_multitrack");
+    let srt_path = tmp.path().join("subs.srt");
+    std::fs::write(
+        &srt_path,
+        "1\r\n00:00:00,600 --> 00:00:01,400\r\nCross One\r\n\r\n2\r\n00:00:02,600 --> 00:00:03,400\r\nCross Two\r\n",
+    )
+    .expect("write srt");
+    let srt_str = srt_path.to_string_lossy().to_string();
+
+    // MOV (mov_text) -> MKV (subrip) in both ExactFrame merge and StreamCopy cut
+    let src_mov = tmp.path().join("src_sub.mov");
+    run_ffmpeg(
+        &ffmpeg,
+        &[
+            "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "lavfi", "-i", "testsrc2=duration=4:size=320x240:rate=30",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=4",
+            "-i", &srt_str,
+            "-map", "0:v", "-map", "1:a", "-map", "2:s",
+            "-c:v", "libx264", "-g", "30", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-c:s", "mov_text",
+            &src_mov.to_string_lossy(),
+        ],
+    );
+    let out_exact_mkv = tmp.path().join("out_exact.mkv");
+    merge_media(
+        &src_mov,
+        &[(0.4, 1.8), (2.2, 3.6)],
+        &out_exact_mkv,
+        CutOptions {
+            mode: CutMode::ExactFrame,
+            normalize_audio: false,
+            audio_track_index: None,
+        },
+        None,
+        |_, _| {},
+    )
+    .expect("MOV -> MKV exact merge should convert mov_text to srt");
+    verify_full_decode_ok(&ffmpeg, &out_exact_mkv);
+    let (v_exact_mkv, _) = probe_media_summary(&out_exact_mkv).expect("probe out_exact.mkv");
+    assert_eq!(v_exact_mkv.subtitle_codecs, vec!["subrip".to_string()]);
+
+    let out_copy_mkv = tmp.path().join("out_copy.mkv");
+    cut_media(
+        &src_mov,
+        0.0,
+        2.0,
+        &out_copy_mkv,
+        CutOptions {
+            mode: CutMode::StreamCopy,
+            normalize_audio: false,
+            audio_track_index: None,
+        },
+        None,
+    )
+    .expect("MOV -> MKV stream copy cut should convert mov_text to srt");
+    verify_full_decode_ok(&ffmpeg, &out_copy_mkv);
+    let (v_copy_mkv, _) = probe_media_summary(&out_copy_mkv).expect("probe out_copy.mkv");
+    assert_eq!(v_copy_mkv.subtitle_codecs, vec!["subrip".to_string()]);
+
+    // MKV (srt) -> MOV (mov_text) in both ExactFrame merge and StreamCopy cut
+    let src_mkv = tmp.path().join("src_sub.mkv");
+    run_ffmpeg(
+        &ffmpeg,
+        &[
+            "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "lavfi", "-i", "testsrc2=duration=4:size=320x240:rate=30",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=4",
+            "-i", &srt_str,
+            "-map", "0:v", "-map", "1:a", "-map", "2:s",
+            "-c:v", "libx264", "-g", "30", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-c:s", "srt",
+            &src_mkv.to_string_lossy(),
+        ],
+    );
+    let out_exact_mov = tmp.path().join("out_exact.mov");
+    merge_media(
+        &src_mkv,
+        &[(0.4, 1.8), (2.2, 3.6)],
+        &out_exact_mov,
+        CutOptions {
+            mode: CutMode::ExactFrame,
+            normalize_audio: false,
+            audio_track_index: None,
+        },
+        None,
+        |_, _| {},
+    )
+    .expect("MKV -> MOV exact merge should convert srt to mov_text");
+    verify_full_decode_ok(&ffmpeg, &out_exact_mov);
+    let (v_exact_mov, _) = probe_media_summary(&out_exact_mov).expect("probe out_exact.mov");
+    assert_eq!(v_exact_mov.subtitle_codecs, vec!["mov_text".to_string()]);
+
+    let out_copy_mov = tmp.path().join("out_copy.mov");
+    cut_media(
+        &src_mkv,
+        0.0,
+        2.0,
+        &out_copy_mov,
+        CutOptions {
+            mode: CutMode::StreamCopy,
+            normalize_audio: false,
+            audio_track_index: None,
+        },
+        None,
+    )
+    .expect("MKV -> MOV stream copy cut should convert srt to mov_text");
+    verify_full_decode_ok(&ffmpeg, &out_copy_mov);
+    let (v_copy_mov, _) = probe_media_summary(&out_copy_mov).expect("probe out_copy.mov");
+    assert_eq!(v_copy_mov.subtitle_codecs, vec!["mov_text".to_string()]);
+
+    // Heterogeneous dual-track video (track 0: mono 22050Hz 64k, track 1: stereo 48000Hz 192k)
+    let hetero = tmp.path().join("hetero.mkv");
+    run_ffmpeg(
+        &ffmpeg,
+        &[
+            "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "lavfi", "-i", "testsrc2=duration=5:size=320x240:rate=30",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=22050:duration=5",
+            "-f", "lavfi", "-i", "sine=frequency=880:sample_rate=48000:duration=5",
+            "-map", "0:v", "-map", "1:a", "-map", "2:a",
+            "-c:v", "libx264", "-g", "30", "-pix_fmt", "yuv420p",
+            "-c:a:0", "aac", "-ac:a:0", "1", "-ar:a:0", "22050", "-b:a:0", "64k",
+            "-c:a:1", "aac", "-ac:a:1", "2", "-ar:a:1", "48000", "-b:a:1", "192k",
+            "-af:a:1", "pan=stereo|c0=c0|c1=c0",
+            &hetero.to_string_lossy(),
+        ],
+    );
+
+    // StreamCopy selecting track 1
+    let sc_out = tmp.path().join("stream_copy_t1.mkv");
+    cut_media(
+        &hetero,
+        0.0,
+        3.0,
+        &sc_out,
+        CutOptions {
+            mode: CutMode::StreamCopy,
+            normalize_audio: false,
+            audio_track_index: Some(1),
+        },
+        None,
+    )
+    .expect("StreamCopy selecting track 1 should succeed");
+    let (_, sc_tracks) = probe_media_summary(&sc_out).expect("probe stream_copy_t1.mkv");
+    assert_eq!(sc_tracks.len(), 1);
+    assert_eq!(sc_tracks[0].channels, 2);
+    assert_eq!(sc_tracks[0].sample_rate, Some(48000));
+
+    // SmartCopy selecting track 1 from non-keyframe start [0.5, 3.0]
+    let smart_out = tmp.path().join("smart_copy_t1.mp4");
+    cut_media(
+        &hetero,
+        0.5,
+        3.0,
+        &smart_out,
+        CutOptions {
+            mode: CutMode::SmartCopy,
+            normalize_audio: false,
+            audio_track_index: Some(1),
+        },
+        None,
+    )
+    .expect("SmartCopy selecting track 1 should succeed");
+    verify_full_decode_ok(&ffmpeg, &smart_out);
+    let (_, smart_tracks) = probe_media_summary(&smart_out).expect("probe smart_copy_t1.mp4");
+    assert_eq!(smart_tracks.len(), 1);
+    assert_eq!(smart_tracks[0].channels, 2);
+    assert_eq!(smart_tracks[0].sample_rate, Some(48000));
+
+    // ExactFrame merge keeping all audio tracks preserves per-track channels & sample rates
+    let all_out = tmp.path().join("exact_all_tracks.mp4");
+    merge_media(
+        &hetero,
+        &[(0.5, 1.8), (3.0, 4.6)],
+        &all_out,
+        CutOptions {
+            mode: CutMode::ExactFrame,
+            normalize_audio: false,
+            audio_track_index: None,
+        },
+        None,
+        |_, _| {},
+    )
+    .expect("ExactFrame merge preserving all tracks should succeed");
+    verify_full_decode_ok(&ffmpeg, &all_out);
+    verify_video_timestamps_continuous(&ffprobe, &all_out, 30.0, 85..=89);
+    let (_, all_tracks) = probe_media_summary(&all_out).expect("probe exact_all_tracks.mp4");
+    assert_eq!(all_tracks.len(), 2);
+    assert_eq!(all_tracks[0].channels, 1);
+    assert_eq!(all_tracks[0].sample_rate, Some(22050));
+    assert_eq!(all_tracks[1].channels, 2);
+    assert_eq!(all_tracks[1].sample_rate, Some(48000));
+}
+
+#[test]
+fn test_e2e_exact_single_cut_reports_incremental_progress() {
+    let Some((ffmpeg, _)) = require_ffmpeg_and_ffprobe() else {
+        return;
+    };
+    let tmp = E2eTempDir::new("exact_single_progress");
+    let src = tmp.path().join("single_8s.mp4");
+    run_ffmpeg(
+        &ffmpeg,
+        &[
+            "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "lavfi", "-i", "testsrc2=duration=8:size=640x360:rate=30",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=8",
+            "-c:v", "libx264", "-preset", "ultrafast", "-g", "30",
+            "-c:a", "aac", "-ar", "48000", "-ac", "2",
+            &src.to_string_lossy(),
+        ],
+    );
+
+    let out = tmp.path().join("single_cut_out.mp4");
+    let events = std::sync::Mutex::new(Vec::<(usize, usize)>::new());
+    cut_media_with_progress(
+        &src,
+        0.5,
+        7.5,
+        &out,
+        CutOptions {
+            mode: CutMode::ExactFrame,
+            normalize_audio: true,
+            audio_track_index: None,
+        },
+        None,
+        |done, total| {
+            events.lock().unwrap().push((done, total));
+        },
+    )
+    .expect("exact single cut progress should succeed");
+
+    verify_full_decode_ok(&ffmpeg, &out);
+
+    let recorded = events.into_inner().unwrap();
+    assert!(
+        recorded.len() >= 2,
+        "expected incremental progress callbacks, got {recorded:?}"
+    );
+    assert!(
+        recorded.iter().all(|&(_, total)| total == 100),
+        "expected total=100 for all exact single cut progress events, got {recorded:?}"
+    );
+    assert!(
+        recorded.iter().any(|&(done, _)| done > 0 && done < 100),
+        "expected at least one intermediate progress event (0 < done < 100), got {recorded:?}"
+    );
+    for w in recorded.windows(2) {
+        assert!(
+            w[1].0 >= w[0].0,
+            "progress must be monotonic, got {recorded:?}"
+        );
+    }
+    assert_eq!(recorded.last().copied(), Some((100, 100)));
 }
