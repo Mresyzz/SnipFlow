@@ -49,6 +49,39 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libgtk-3-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev ffmpeg
 
+      - name: Install Portable FFmpeg (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $FfmpegVersion = "9.1"
+          $FfmpegUrl = "https://github.com/GyanD/codexffmpeg/releases/download/$FfmpegVersion/ffmpeg-$FfmpegVersion-essentials_build.zip"
+          $ExpectedSha256 = "b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd"
+          $FfmpegZip = "$env:TEMP\ffmpeg-$FfmpegVersion-win64.zip"
+          Write-Host "Downloading pinned FFmpeg $FfmpegVersion for Windows CI..."
+          Invoke-WebRequest -Uri $FfmpegUrl -OutFile $FfmpegZip
+          $ActualSha256 = (Get-FileHash -Path $FfmpegZip -Algorithm SHA256).Hash.ToLower()
+          if ($ActualSha256 -ne $ExpectedSha256) {
+              throw "FFmpeg SHA256 mismatch! expected=$ExpectedSha256 actual=$ActualSha256"
+          }
+          $ExtractDir = "$env:TEMP\ffmpeg-ci-extracted"
+          if (Test-Path $ExtractDir) { Remove-Item -Recurse -Force $ExtractDir }
+          Expand-Archive -Path $FfmpegZip -DestinationPath $ExtractDir -Force
+          $BinFolder = Get-ChildItem -Path $ExtractDir -Recurse -Directory -Filter "bin" | Select-Object -First 1
+          if (-not $BinFolder) {
+              throw "FFmpeg archive missing bin directory"
+          }
+          "$($BinFolder.FullName)" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          Write-Host "[OK] Installed FFmpeg $FfmpegVersion to PATH ($($BinFolder.FullName))"
+
+      - name: Install FFmpeg (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install ffmpeg
+          fi
+
       - name: Install Rust Toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -75,7 +108,13 @@ jobs:
             cargo check --no-default-features --bin snipflow-cli --target ${{ matrix.target }}
           fi
 
+      - name: Show FFmpeg Version
+        shell: bash
+        run: |
+          ffmpeg -version | head -n 1
+          ffprobe -version | head -n 1
+
       - name: Run Core & Integration Tests
         env:
-          SNIPFLOW_REQUIRE_FFMPEG_TESTS: ${{ runner.os == 'Linux' && '1' || '0' }}
+          SNIPFLOW_REQUIRE_FFMPEG_TESTS: '1'
         run: cargo test --all-targets --target ${{ matrix.target }}

@@ -406,10 +406,11 @@ pub fn parse_non_square_sar(sar: &str) -> Option<(u32, u32)> {
     (num > 0 && den > 0 && num != den).then_some((num, den))
 }
 
-fn resolve_aac_bitrate_arg(audio_bit_rate: Option<u64>) -> String {
+fn resolve_aac_bitrate_arg(audio_bit_rate: Option<u64>, audio_channels: Option<u32>) -> String {
+    let max_kbps = if audio_channels == Some(1) { 128 } else { 320 };
     match audio_bit_rate {
         Some(bps) if bps > 0 => {
-            let kbps = (bps / 1000).clamp(64, 320);
+            let kbps = (bps / 1000).clamp(64, max_kbps);
             format!("{kbps}k")
         }
         _ => "128k".to_string(),
@@ -672,7 +673,7 @@ fn execute_single_cut_with_meta(
                 if meta.normalize_audio {
                     cmd.args(["-af", LOUDNORM_FILTER]);
                 }
-                let aac_bitrate = resolve_aac_bitrate_arg(meta.audio_bit_rate);
+                let aac_bitrate = resolve_aac_bitrate_arg(meta.audio_bit_rate, meta.audio_channels);
                 cmd.args(["-c:a", "aac", "-b:a", &aac_bitrate]);
                 if let Some(sr) = meta.audio_sample_rate {
                     cmd.args(["-ar", &sr.to_string()]);
@@ -1063,6 +1064,264 @@ pub fn invert_silence_with_padding(
     invert_silence_with_padding_and_filter(silence_intervals, total_duration, padding_sec, 0.0)
 }
 
+pub fn build_exact_merge_filter_script(
+    segments: &[(f64, f64)],
+    has_video: bool,
+    audio_track_indices: &[usize],
+    normalize_audio: bool,
+    non_square_sar: Option<(u32, u32)>,
+) -> Option<String> {
+    let valid: Vec<(f64, f64)> = segments
+        .iter()
+        .copied()
+        .filter(|&(s, e)| s.is_finite() && e.is_finite() && s >= 0.0 && e > s)
+        .collect();
+    if valid.is_empty() || (!has_video && audio_track_indices.is_empty()) {
+        return None;
+    }
+
+    let mut parts = Vec::with_capacity(
+        valid.len() * (usize::from(has_video) + audio_track_indices.len())
+            + 2
+            + audio_track_indices.len(),
+    );
+    let mut concat_inputs = String::new();
+
+    for (idx, &(s, e)) in valid.iter().enumerate() {
+        if has_video {
+            parts.push(format!(
+                "[0:v:0]trim=start={s:.6}:end={e:.6},setpts=PTS-STARTPTS[v{idx}]"
+            ));
+            concat_inputs.push_str(&format!("[v{idx}]"));
+        }
+        let dur = e - s;
+        for (a_pos, &track_idx) in audio_track_indices.iter().enumerate() {
+            if dur >= 0.08 {
+                let fade_out_start = (dur - 0.010).max(0.0);
+                parts.push(format!(
+                    "[0:a:{track_idx}]atrim=start={s:.6}:end={e:.6},asetpts=PTS-STARTPTS,afade=t=in:st=0:d=0.010,afade=t=out:st={fade_out_start:.6}:d=0.010[a{idx}_{a_pos}]"
+                ));
+            } else {
+                parts.push(format!(
+                    "[0:a:{track_idx}]atrim=start={s:.6}:end={e:.6},asetpts=PTS-STARTPTS[a{idx}_{a_pos}]"
+                ));
+            }
+            concat_inputs.push_str(&format!("[a{idx}_{a_pos}]"));
+        }
+    }
+
+    let mut concat_outputs = String::new();
+    if has_video {
+        if non_square_sar.is_some() {
+            concat_outputs.push_str("[vcat]");
+        } else {
+            concat_outputs.push_str("[vout]");
+        }
+    }
+    for a_pos in 0..audio_track_indices.len() {
+        if normalize_audio {
+            concat_outputs.push_str(&format!("[acat{a_pos}]"));
+        } else {
+            concat_outputs.push_str(&format!("[aout{a_pos}]"));
+        }
+    }
+
+    parts.push(format!(
+        "{concat_inputs}concat=n={}:v={}:a={}{concat_outputs}",
+        valid.len(),
+        usize::from(has_video),
+        audio_track_indices.len(),
+    ));
+
+    if has_video {
+        if let Some((num, den)) = non_square_sar {
+            parts.push(format!("[vcat]setsar={num}/{den}[vout]"));
+        }
+    }
+    if normalize_audio {
+        for a_pos in 0..audio_track_indices.len() {
+            parts.push(format!("[acat{a_pos}]{LOUDNORM_FILTER}[aout{a_pos}]"));
+        }
+    }
+
+    Some(parts.join(";"))
+}
+
+fn execute_exact_merge_filtergraph(
+    video_path: &Path,
+    segments: &[(f64, f64)],
+    output_path: &Path,
+    meta: CutMediaMeta<'_>,
+    has_video: bool,
+    audio_track_indices: &[usize],
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<()> {
+    let non_square_sar = meta.sample_aspect_ratio.and_then(parse_non_square_sar);
+    let Some(script) = build_exact_merge_filter_script(
+        segments,
+        has_video,
+        audio_track_indices,
+        meta.normalize_audio,
+        non_square_sar,
+    ) else {
+        return Err(SnipFlowError::InvalidTimeRange { start: 0.0, end: 0.0 });
+    };
+
+    let safe_input = prepare_ffmpeg_input_path(video_path)?;
+    let safe_output = prepare_ffmpeg_output_path(output_path)?;
+    if let Some(parent) = safe_output.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+
+    let is_mp4_family = is_mp4_family_container(&safe_output);
+    let is_webm = is_webm_container(&safe_output);
+    let ffmpeg_path = find_binary("ffmpeg")?;
+
+    let build_cmd = |filter_flag: &str, filter_arg: &std::ffi::OsStr| -> Command {
+        let mut cmd = Command::new(&ffmpeg_path);
+        cmd.args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-protocol_whitelist",
+            FFMPEG_PROTOCOL_WHITELIST,
+            "-i",
+        ]);
+        cmd.arg(&safe_input);
+        cmd.arg(filter_flag).arg(filter_arg);
+
+        if has_video {
+            cmd.args(["-map", "[vout]"]);
+        }
+        for a_pos in 0..audio_track_indices.len() {
+            cmd.args(["-map", &format!("[aout{a_pos}]")]);
+        }
+
+        if is_webm {
+            if has_video {
+                cmd.args([
+                    "-c:v", "libvpx-vp9",
+                    "-crf", "30",
+                    "-b:v", "0",
+                    "-deadline", "realtime",
+                    "-cpu-used", "4",
+                    "-pix_fmt", "yuv420p",
+                ]);
+            }
+            if !audio_track_indices.is_empty() {
+                cmd.args(["-c:a", "libopus"]);
+                if meta.normalize_audio {
+                    cmd.args(["-ar", "48000"]);
+                }
+            }
+            cmd.args(["-avoid_negative_ts", "make_zero"]);
+        } else {
+            if has_video {
+                let (preset, x264_profile) = resolve_x264_preset_and_profile(meta.video_profile);
+                cmd.args(["-c:v", "libx264", "-preset", preset]);
+                if let Some(profile) = x264_profile {
+                    cmd.args(["-profile:v", profile]);
+                }
+                if let Some(level_str) = meta.video_level.and_then(format_x264_level) {
+                    cmd.args(["-level:v", &level_str]);
+                }
+                if let Some(cp) = meta.color_primaries {
+                    cmd.args(["-color_primaries", cp]);
+                }
+                if let Some(ct) = meta.color_transfer {
+                    cmd.args(["-color_trc", ct]);
+                }
+                if let Some(cs) = meta.color_space {
+                    cmd.args(["-colorspace", cs]);
+                }
+                if let Some(cr) = meta.color_range {
+                    cmd.args(["-color_range", cr]);
+                }
+                cmd.args(["-crf", "18", "-pix_fmt", "yuv420p"]);
+                if is_mp4_family {
+                    if let Some(tb) = meta.video_time_base {
+                        cmd.args(["-video_track_timescale", &tb.to_string()]);
+                    }
+                }
+            }
+
+            if audio_track_indices.len() == 1 {
+                let aac_bitrate = resolve_aac_bitrate_arg(meta.audio_bit_rate, meta.audio_channels);
+                cmd.args(["-c:a", "aac", "-b:a", &aac_bitrate]);
+                if let Some(sr) = meta
+                    .audio_sample_rate
+                    .or(meta.normalize_audio.then_some(48000))
+                {
+                    cmd.args(["-ar", &sr.to_string()]);
+                }
+                if let Some(ch) = meta.audio_channels.filter(|&c| (1..=8).contains(&c)) {
+                    cmd.args(["-ac", &ch.to_string()]);
+                }
+            } else if audio_track_indices.len() > 1 {
+                cmd.args(["-c:a", "aac", "-b:a", "128k"]);
+                if meta.normalize_audio {
+                    cmd.args(["-ar", "48000"]);
+                }
+            }
+
+            cmd.args(["-avoid_negative_ts", "make_zero"]);
+            if is_mp4_family {
+                cmd.args(["-movflags", "+faststart"]);
+            }
+        }
+
+        cmd.arg(&safe_output);
+        cmd
+    };
+
+    let res = if script.len() <= 12_000 {
+        let mut cmd = build_cmd("-filter_complex", std::ffi::OsStr::new(&script));
+        run_command_cancellable(&mut cmd, "ffmpeg exact merge", cancel_flag)
+    } else {
+        let tmp_guard = TempDirGuard::create("snipflow_exact_fg")?;
+        let script_path = tmp_guard.path().join("exact_filter.txt");
+        std::fs::write(&script_path, &script)?;
+
+        let mut cmd = build_cmd("-/filter_complex", script_path.as_os_str());
+        let first_res = run_command_cancellable(
+            &mut cmd,
+            "ffmpeg exact merge (filter script)",
+            cancel_flag,
+        );
+        let merged_res = match first_res {
+            Err(err) if !matches!(err, SnipFlowError::Cancelled) && {
+                let msg = err.to_string();
+                msg.contains("Unrecognized option") || msg.contains("Option not found")
+            } => {
+                let mut fallback_cmd =
+                    build_cmd("-filter_complex_script", script_path.as_os_str());
+                run_command_cancellable(
+                    &mut fallback_cmd,
+                    "ffmpeg exact merge (legacy filter script)",
+                    cancel_flag,
+                )
+            }
+            other => other,
+        };
+        drop(tmp_guard);
+        merged_res
+    };
+
+    if matches!(res, Err(SnipFlowError::Cancelled)) {
+        let _ = std::fs::remove_file(&safe_output);
+    }
+    res?;
+
+    if !safe_output.is_file() {
+        return Err(SnipFlowError::FileNotFound(safe_output));
+    }
+
+    Ok(())
+}
+
 pub fn merge_media<F>(
     video_path: &Path,
     segments: &[(f64, f64)],
@@ -1100,11 +1359,15 @@ where
 
     let ext_str = sanitize_temp_ext(output_path, Some(video_path));
 
-    let validation = if options.mode != CutMode::StreamCopy || is_audio_only_ext(&ext_str) {
-        probe_media_summary(video_path).ok().map(|(v, _)| v)
-    } else {
-        None
-    };
+    let (validation, audio_tracks) =
+        if options.mode != CutMode::StreamCopy || is_audio_only_ext(&ext_str) {
+            match probe_media_summary(video_path) {
+                Ok((v, tracks)) => (Some(v), tracks),
+                Err(_) => (None, Vec::new()),
+            }
+        } else {
+            (None, Vec::new())
+        };
 
     if is_audio_only_ext(&ext_str)
         && (options.normalize_audio
@@ -1124,18 +1387,46 @@ where
         return Ok(());
     }
 
+    if options.mode == CutMode::ExactFrame {
+        let valid_total = segments.iter().filter(|&&(s, e)| e > s).count().max(1);
+        let has_video = validation.as_ref().is_none_or(|v| v.has_video);
+        let audio_track_indices: Vec<usize> = if validation.as_ref().is_some_and(|v| !v.has_audio) {
+            Vec::new()
+        } else if let Some(idx) = options.audio_track_index {
+            vec![if !audio_tracks.is_empty() && idx < audio_tracks.len() {
+                idx
+            } else {
+                0
+            }]
+        } else if !audio_tracks.is_empty() {
+            (0..audio_tracks.len()).collect()
+        } else {
+            vec![0]
+        };
+        let meta = CutMediaMeta::from_validation(validation.as_ref())
+            .with_normalize(options.normalize_audio)
+            .with_audio_track(options.audio_track_index);
+        execute_exact_merge_filtergraph(
+            video_path,
+            segments,
+            output_path,
+            meta,
+            has_video,
+            &audio_track_indices,
+            cancel_flag,
+        )?;
+        on_progress(valid_total, valid_total);
+        return Ok(());
+    }
+
     let cached_keyframes = if options.mode == CutMode::SmartCopy {
         get_keyframes(video_path).unwrap_or_default()
     } else {
         Vec::new()
     };
-    // Never normalize loudness per-fragment; apply a single unified pass over the concatenated audio track below.
     let chunk_meta = CutMediaMeta::from_validation(validation.as_ref())
         .with_normalize(false)
         .with_audio_track(options.audio_track_index);
-    let post_concat_normalize = options.normalize_audio
-        && options.mode == CutMode::ExactFrame
-        && validation.as_ref().is_none_or(|v| v.has_audio);
 
     if is_cancelled(cancel_flag) {
         return Err(SnipFlowError::Cancelled);
@@ -1198,7 +1489,6 @@ where
     }
 
     let is_mp4_family = is_mp4_family_container(&abs_output_path);
-    let is_webm = is_webm_container(&abs_output_path);
     let copy_subs = supports_subtitle_copy(&abs_output_path);
     let ffmpeg_path = find_binary("ffmpeg")?;
     let mut cmd = Command::new(ffmpeg_path);
@@ -1217,20 +1507,7 @@ where
     if copy_subs {
         cmd.args(["-map", "0:s?"]);
     }
-    if post_concat_normalize {
-        cmd.args(["-c:v", "copy"]);
-        if copy_subs {
-            cmd.args(["-c:s", "copy"]);
-        }
-        cmd.args(["-af", LOUDNORM_FILTER]);
-        if is_webm {
-            cmd.args(["-c:a", "libopus"]);
-        } else {
-            cmd.args(["-c:a", "aac", "-b:a", "192k"]);
-        }
-    } else {
-        cmd.args(["-c", "copy"]);
-    }
+    cmd.args(["-c", "copy"]);
     if is_mp4_family {
         cmd.args(["-movflags", "+faststart"]);
     }

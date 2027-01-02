@@ -1,6 +1,7 @@
 use snipflow::{
     batch_export_segments_with_progress, build_audio_concat_filter_script,
-    build_audio_concat_filter_script_with_options, build_highlight_segments,
+    build_audio_concat_filter_script_with_options, build_exact_merge_filter_script,
+    build_highlight_segments,
     check_keyframe_alignment, clear_logs, compute_adaptive_waveform_bins,
     compute_parallel_worker_plan, compute_waveform_peaks_from_pcm_s16le,
     export_cmx3600_edl_with_mode, export_fcpxml_full, export_segments_csv,
@@ -1443,4 +1444,52 @@ fn test_cli_transcript_and_transcribe_parser() {
 
     assert!(parse_transcribe_args(&s(&["talk.mp4"])).is_err());
     assert!(parse_cli_trim_args(&s(&["talk.mp4", "--remove-fillers=true"])).is_err());
+}
+
+#[test]
+fn test_build_exact_merge_filter_script_variants() {
+    assert_eq!(
+        build_exact_merge_filter_script(&[], true, &[0], false, None),
+        None
+    );
+    assert_eq!(
+        build_exact_merge_filter_script(&[(0.0, 1.0)], false, &[], false, None),
+        None
+    );
+
+    let plain =
+        build_exact_merge_filter_script(&[(0.5, 1.8), (3.0, 4.6)], true, &[0], false, None)
+            .expect("plain script");
+    assert!(plain.contains("[0:v:0]trim=start=0.500000:end=1.800000,setpts=PTS-STARTPTS[v0]"));
+    assert!(plain.contains("afade=t=in:st=0:d=0.010,afade=t=out:st=1.290000:d=0.010[a0_0]"));
+    assert!(plain.contains("[v0][a0_0][v1][a1_0]concat=n=2:v=1:a=1[vout][aout0]"));
+    assert!(!plain.contains("loudnorm"));
+    assert!(!plain.contains("setsar"));
+
+    let norm_sar = build_exact_merge_filter_script(
+        &[(0.5, 1.8), (3.0, 4.6)],
+        true,
+        &[0],
+        true,
+        Some((4, 3)),
+    )
+    .expect("norm + sar script");
+    assert!(norm_sar.contains("concat=n=2:v=1:a=1[vcat][acat0]"));
+    assert!(norm_sar.contains("[vcat]setsar=4/3[vout]"));
+    assert!(norm_sar.contains("[acat0]loudnorm=I=-16:TP=-1.5:LRA=11[aout0]"));
+
+    let dual =
+        build_exact_merge_filter_script(&[(0.0, 0.05), (1.0, 2.0)], true, &[0, 1], true, None)
+            .expect("dual audio script");
+    assert!(dual.contains("[0:a:0]atrim=start=0.000000:end=0.050000,asetpts=PTS-STARTPTS[a0_0]"));
+    assert!(dual.contains("[0:a:1]atrim=start=0.000000:end=0.050000,asetpts=PTS-STARTPTS[a0_1]"));
+    assert!(dual.contains("concat=n=2:v=1:a=2[vout][acat0][acat1]"));
+    assert!(dual.contains("[acat0]loudnorm=I=-16:TP=-1.5:LRA=11[aout0]"));
+    assert!(dual.contains("[acat1]loudnorm=I=-16:TP=-1.5:LRA=11[aout1]"));
+
+    let video_only =
+        build_exact_merge_filter_script(&[(0.5, 1.5), (2.0, 3.0)], true, &[], true, None)
+            .expect("video only script");
+    assert!(video_only.contains("concat=n=2:v=1:a=0[vout]"));
+    assert!(!video_only.contains("loudnorm"));
 }

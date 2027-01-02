@@ -6,7 +6,8 @@ pub use crate::cli::{dispatch_cli, run_headless_cli, CliOutcome};
 pub use crate::core::cut::{
     batch_export_media, batch_export_segments_with_mode, batch_export_segments_with_options,
     batch_export_segments_with_progress, build_audio_concat_filter_script,
-    build_audio_concat_filter_script_with_options, compute_parallel_worker_plan, cut_media,
+    build_audio_concat_filter_script_with_options, build_exact_merge_filter_script,
+    compute_parallel_worker_plan, cut_media,
     extract_audio_stream, extract_audio_stream_cancellable, extract_audio_stream_with_options,
     extract_frame_snapshot, extract_merged_audio_segments,
     extract_merged_audio_segments_with_options, find_aligned_start_keyframe,

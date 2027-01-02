@@ -117,6 +117,149 @@ fn verify_full_decode_ok(ffmpeg: &Path, path: &Path) {
     );
 }
 
+fn verify_video_timestamps_continuous(
+    ffprobe: &Path,
+    path: &Path,
+    expected_fps: f64,
+    expected_frames_range: std::ops::RangeInclusive<usize>,
+) {
+    let dts_out = Command::new(ffprobe)
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "packet=dts",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(path)
+        .output()
+        .expect("spawn ffprobe packet dts");
+    assert!(
+        dts_out.status.success(),
+        "ffprobe packet dts failed for {}:\n{}",
+        path.display(),
+        String::from_utf8_lossy(&dts_out.stderr)
+    );
+    let dts_vals: Vec<i64> = String::from_utf8_lossy(&dts_out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim().trim_end_matches(',');
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("n/a") {
+                None
+            } else {
+                Some(
+                    trimmed
+                        .parse::<i64>()
+                        .unwrap_or_else(|e| panic!("invalid dts '{trimmed}': {e}")),
+                )
+            }
+        })
+        .collect();
+    assert!(
+        !dts_vals.is_empty(),
+        "expected non-empty video packet DTS list for {}",
+        path.display()
+    );
+    for w in dts_vals.windows(2) {
+        assert!(
+            w[1] > w[0],
+            "non-monotonic video packet DTS in {}: {} -> {}",
+            path.display(),
+            w[0],
+            w[1]
+        );
+    }
+
+    let pts_out = Command::new(ffprobe)
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "frame=pts_time",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(path)
+        .output()
+        .expect("spawn ffprobe frame pts_time");
+    assert!(
+        pts_out.status.success(),
+        "ffprobe frame pts_time failed for {}:\n{}",
+        path.display(),
+        String::from_utf8_lossy(&pts_out.stderr)
+    );
+    let pts_vals: Vec<f64> = String::from_utf8_lossy(&pts_out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim().trim_end_matches(',');
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("n/a") {
+                None
+            } else {
+                Some(
+                    trimmed
+                        .parse::<f64>()
+                        .unwrap_or_else(|e| panic!("invalid pts_time '{trimmed}': {e}")),
+                )
+            }
+        })
+        .collect();
+    assert!(
+        expected_frames_range.contains(&pts_vals.len()),
+        "unexpected decoded frame count in {}: got {}, expected {:?}",
+        path.display(),
+        pts_vals.len(),
+        expected_frames_range
+    );
+
+    let frame_period = 1.0 / expected_fps;
+    let min_gap = frame_period * 0.75;
+    let max_gap = frame_period * 1.25;
+    for (idx, w) in pts_vals.windows(2).enumerate() {
+        let gap = w[1] - w[0];
+        assert!(
+            gap > 0.0 && gap >= min_gap && gap <= max_gap,
+            "irregular frame interval in {} at frame {idx}->{}: {:.4}s (expected [{:.4}s, {:.4}s])",
+            path.display(),
+            idx + 1,
+            gap,
+            min_gap,
+            max_gap
+        );
+    }
+}
+
+fn count_audio_streams(ffprobe: &Path, path: &Path) -> usize {
+    let out = Command::new(ffprobe)
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "a",
+            "-show_entries",
+            "stream=index",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(path)
+        .output()
+        .expect("spawn ffprobe audio stream count");
+    assert!(
+        out.status.success(),
+        "ffprobe audio stream count failed for {}:\n{}",
+        path.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .count()
+}
+
 fn measure_integrated_lufs(ffmpeg: &Path, path: &Path) -> f64 {
     let out = Command::new(ffmpeg)
         .args(["-hide_banner", "-nostats", "-i"])
@@ -347,6 +490,25 @@ fn test_e2e_exact_merge_unified_loudnorm_and_no_audio() {
         ],
     );
 
+    let merged_plain = tmp.path().join("merged_plain.mp4");
+    seamless_merge_with_options(
+        &src,
+        &[(0.5, 1.8), (3.0, 4.6)],
+        &merged_plain,
+        CutMode::ExactFrame,
+        false,
+        None,
+        |_, _| {},
+    )
+    .expect("exact merge without normalize should succeed");
+    let plain_dur = run_ffprobe_duration(&ffprobe, &merged_plain);
+    assert!(
+        plain_dur > 2.6 && plain_dur < 3.2,
+        "unexpected plain merged duration: {plain_dur}"
+    );
+    verify_full_decode_ok(&ffmpeg, &merged_plain);
+    verify_video_timestamps_continuous(&ffprobe, &merged_plain, 30.0, 85..=89);
+
     let merged_out = tmp.path().join("merged_norm.mp4");
     seamless_merge_with_options(
         &src,
@@ -366,6 +528,7 @@ fn test_e2e_exact_merge_unified_loudnorm_and_no_audio() {
         "unexpected integrated loudness after normalize: {lufs} LUFS"
     );
     verify_full_decode_ok(&ffmpeg, &merged_out);
+    verify_video_timestamps_continuous(&ffprobe, &merged_out, 30.0, 85..=89);
 
     let no_audio = tmp.path().join("video_only.mp4");
     let no_audio_str = no_audio.to_string_lossy().to_string();
@@ -400,6 +563,116 @@ fn test_e2e_exact_merge_unified_loudnorm_and_no_audio() {
     )
     .expect("video-only merge with normalize=true must succeed without audio errors");
     verify_full_decode_ok(&ffmpeg, &no_audio_out);
+    verify_video_timestamps_continuous(&ffprobe, &no_audio_out, 30.0, 58..=62);
+
+    // Mono AAC + high input bitrate must cap at 128k to avoid FFmpeg 9.1 mono deadlock
+    let mono_src = tmp.path().join("mono_av.mp4");
+    let mono_src_str = mono_src.to_string_lossy().to_string();
+    run_ffmpeg(
+        &ffmpeg,
+        &[
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=duration=5:size=320x240:rate=30",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=5",
+            "-c:v",
+            "libx264",
+            "-g",
+            "30",
+            "-c:a",
+            "aac",
+            "-ar",
+            "48000",
+            "-ac",
+            "1",
+            "-b:a",
+            "128k",
+            &mono_src_str,
+        ],
+    );
+    let mono_out = tmp.path().join("mono_merged_norm.mp4");
+    seamless_merge_with_options(
+        &mono_src,
+        &[(0.5, 1.8), (3.0, 4.6)],
+        &mono_out,
+        CutMode::ExactFrame,
+        true,
+        None,
+        |_, _| {},
+    )
+    .expect("mono exact merge with normalize should succeed");
+    verify_full_decode_ok(&ffmpeg, &mono_out);
+    verify_video_timestamps_continuous(&ffprobe, &mono_out, 30.0, 85..=89);
+
+    // Multi-track video exact merge should preserve both audio streams cleanly
+    let dual_src = tmp.path().join("dual_av.mkv");
+    let dual_src_str = dual_src.to_string_lossy().to_string();
+    run_ffmpeg(
+        &ffmpeg,
+        &[
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=duration=5:size=320x240:rate=30",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=5",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=880:duration=5",
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-map",
+            "2:a",
+            "-c:v",
+            "libx264",
+            "-g",
+            "30",
+            "-c:a",
+            "aac",
+            "-ar",
+            "48000",
+            "-ac",
+            "1",
+            "-b:a",
+            "128k",
+            &dual_src_str,
+        ],
+    );
+    let dual_out = tmp.path().join("dual_merged.mp4");
+    seamless_merge_with_options(
+        &dual_src,
+        &[(0.5, 1.8), (3.0, 4.6)],
+        &dual_out,
+        CutMode::ExactFrame,
+        false,
+        None,
+        |_, _| {},
+    )
+    .expect("dual-track exact merge should succeed");
+    assert_eq!(
+        count_audio_streams(&ffprobe, &dual_out),
+        2,
+        "exact merge should preserve both audio streams"
+    );
+    verify_full_decode_ok(&ffmpeg, &dual_out);
+    verify_video_timestamps_continuous(&ffprobe, &dual_out, 30.0, 85..=89);
 }
 
 #[test]

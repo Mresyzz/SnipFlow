@@ -3,7 +3,7 @@
 set -eu
 
 REPO="Mresyzz/SnipFlow"
-FALLBACK_VERSION="v0.9.1"
+FALLBACK_VERSION="v0.9.2"
 
 VARIANT="${SNIPFLOW_VARIANT:-desktop}"
 case "$VARIANT" in

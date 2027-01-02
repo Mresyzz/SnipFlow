@@ -15,12 +15,81 @@ permissions:
   contents: write
 
 jobs:
+  preflight:
+    name: Preflight (Version & Tests)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      release_tag: ${{ steps.validate.outputs.release_tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Validate release tag and manifest versions
+        id: validate
+        shell: bash
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ -n "${INPUT_TAG}" ]; then
+            RELEASE_TAG="${INPUT_TAG}"
+          else
+            RELEASE_TAG="${GITHUB_REF_NAME}"
+          fi
+          if ! printf '%s' "${RELEASE_TAG}" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "[!] Invalid release tag '${RELEASE_TAG}' (expected vX.Y.Z)." >&2
+            exit 1
+          fi
+          EXPECTED_VER="${RELEASE_TAG#v}"
+          CARGO_VER="$(sed -nE 's/^version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' Cargo.toml | head -n 1)"
+          TAURI_VER="$(node -p "JSON.parse(require('fs').readFileSync('tauri.conf.json','utf8')).version")"
+          UI_VER="$(node -p "JSON.parse(require('fs').readFileSync('ui/package.json','utf8')).version")"
+          if [ "$CARGO_VER" != "$EXPECTED_VER" ] || [ "$TAURI_VER" != "$EXPECTED_VER" ] || [ "$UI_VER" != "$EXPECTED_VER" ]; then
+            echo "[!] Version mismatch for tag ${RELEASE_TAG}: Cargo.toml=${CARGO_VER}, tauri.conf.json=${TAURI_VER}, ui/package.json=${UI_VER}" >&2
+            exit 1
+          fi
+          echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "[OK] Verified ${RELEASE_TAG} matches Cargo.toml, tauri.conf.json, and ui/package.json"
+
+      - name: Build & test frontend
+        shell: bash
+        run: |
+          cd ui
+          npm ci
+          npm test
+          npm run build
+
+      - name: Install Linux dependencies & FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libgtk-3-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev ffmpeg
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Rust caching
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: x86_64-unknown-linux-gnu-preflight
+
+      - name: Run core and FFmpeg E2E tests
+        env:
+          SNIPFLOW_REQUIRE_FFMPEG_TESTS: '1'
+        run: cargo test --all-targets
+
   build-binaries:
     name: Build (${{ matrix.target }})
+    needs: [preflight]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    timeout-minutes: 45
     env:
-      RELEASE_TAG: ${{ github.event.inputs.tag != '' && github.event.inputs.tag || github.ref_name }}
+      RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
     strategy:
       fail-fast: false
       matrix:
@@ -196,15 +265,15 @@ jobs:
             *.zip
             *.tar.gz
             *.sha256
-          retention-days: 2
+          retention-days: 7
 
   publish-release:
     name: Publish GitHub Release
-    needs: [build-binaries]
+    needs: [preflight, build-binaries]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
-      RELEASE_TAG: ${{ github.event.inputs.tag != '' && github.event.inputs.tag || github.ref_name }}
+      RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -214,12 +283,56 @@ jobs:
         with:
           path: dist-artifacts
 
-      - name: Consolidate packages and generate checksums.txt
+      - name: Verify all 5 expected packages and generate checksums.txt
+        shell: bash
         run: |
+          set -euo pipefail
+          rm -rf dist
           mkdir -p dist
-          find dist-artifacts -type f \( -name "*.zip" -o -name "*.tar.gz" \) -exec cp {} dist/ \;
+
+          EXPECTED_ARCHIVES=(
+            "snipflow-${RELEASE_TAG}-x86_64-pc-windows-msvc.zip"
+            "snipflow-${RELEASE_TAG}-x86_64-unknown-linux-gnu.tar.gz"
+            "snipflow-cli-${RELEASE_TAG}-x86_64-unknown-linux-musl.tar.gz"
+            "snipflow-${RELEASE_TAG}-aarch64-apple-darwin.tar.gz"
+            "snipflow-${RELEASE_TAG}-x86_64-apple-darwin.tar.gz"
+          )
+
+          for archive in "${EXPECTED_ARCHIVES[@]}"; do
+            found_archive="$(find dist-artifacts -type f -name "$archive" | head -n 1)"
+            found_sha="$(find dist-artifacts -type f -name "${archive}.sha256" | head -n 1)"
+            if [ -z "$found_archive" ] || [ ! -s "$found_archive" ]; then
+              echo "[!] Missing or empty expected release package: ${archive}" >&2
+              exit 1
+            fi
+            if [ -z "$found_sha" ] || [ ! -s "$found_sha" ]; then
+              echo "[!] Missing or empty checksum file for expected package: ${archive}.sha256" >&2
+              exit 1
+            fi
+            expected_hash="$(tr -d '\r' < "$found_sha" | awk '{ print tolower($1); exit }')"
+            actual_hash="$(sha256sum "$found_archive" | awk '{ print tolower($1) }')"
+            if [ -z "$expected_hash" ] || [ "$actual_hash" != "$expected_hash" ]; then
+              echo "[!] SHA256 mismatch for ${archive}: expected=${expected_hash} actual=${actual_hash}" >&2
+              exit 1
+            fi
+            cp "$found_archive" "dist/${archive}"
+            echo "[OK] Verified ${archive} (${actual_hash})"
+          done
+
+          ACTUAL_COUNT="$(find dist -maxdepth 1 -type f \( -name '*.zip' -o -name '*.tar.gz' \) | wc -l | tr -d ' ')"
+          if [ "$ACTUAL_COUNT" -ne "${#EXPECTED_ARCHIVES[@]}" ]; then
+            echo "[!] Expected ${#EXPECTED_ARCHIVES[@]} archives in dist/, found ${ACTUAL_COUNT}" >&2
+            exit 1
+          fi
+
           cd dist
-          sha256sum * > checksums.txt
+          sha256sum "${EXPECTED_ARCHIVES[@]}" > checksums.txt
+          sha256sum -c checksums.txt
+          CHECKSUM_LINES="$(wc -l < checksums.txt | tr -d ' ')"
+          if [ "$CHECKSUM_LINES" -ne "${#EXPECTED_ARCHIVES[@]}" ]; then
+            echo "[!] Expected ${#EXPECTED_ARCHIVES[@]} entries in checksums.txt, found ${CHECKSUM_LINES}" >&2
+            exit 1
+          fi
           echo "Generated checksums.txt:"
           cat checksums.txt
 
@@ -285,7 +398,7 @@ jobs:
 
   verify-release-installer:
     name: Verify Release Installer (Exact Version)
-    needs: [publish-release]
+    needs: [preflight, publish-release]
     uses: ./.github/workflows/installer-smoke.yml
     with:
-      version: ${{ github.event.inputs.tag != '' && github.event.inputs.tag || github.ref_name }}
+      version: ${{ needs.preflight.outputs.release_tag }}
