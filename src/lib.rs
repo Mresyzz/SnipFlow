@@ -4,20 +4,21 @@ pub mod error;
 
 pub use crate::cli::{dispatch_cli, run_headless_cli, CliOutcome};
 pub use crate::core::cut::{
-    batch_export_media, batch_export_segments_with_mode, batch_export_segments_with_options,
-    batch_export_segments_with_progress, build_audio_concat_filter_script,
-    build_audio_concat_filter_script_with_options, build_exact_merge_filter_script,
-    build_subtitle_concat_plan, compute_parallel_worker_plan, cut_media, cut_media_with_progress,
+    batch_export_media, batch_export_media_with_report, batch_export_segments_with_mode,
+    batch_export_segments_with_options, batch_export_segments_with_progress,
+    build_audio_concat_filter_script, build_audio_concat_filter_script_with_options,
+    build_exact_merge_filter_script, build_subtitle_concat_plan, compute_parallel_worker_plan,
+    cut_media, cut_media_with_progress, cut_media_with_report,
     extract_audio_stream, extract_audio_stream_cancellable, extract_audio_stream_with_options,
     extract_frame_snapshot, extract_merged_audio_segments,
     extract_merged_audio_segments_with_options, find_aligned_start_keyframe,
     find_next_gop_boundary, format_x264_level, invert_silence, invert_silence_with_padding,
     invert_silence_with_padding_and_filter, is_audio_only_ext, is_smart_cut_pix_fmt_supported,
     lossless_cut, lossless_cut_with_mode, lossless_cut_with_mode_cancellable,
-    lossless_cut_with_options, merge_media, parse_non_square_sar, resolve_effective_cut_mode,
-    resolve_subtitle_codec_for_output,
-    seamless_merge, seamless_merge_with_mode, seamless_merge_with_options,
-    seamless_merge_with_progress, unique_output_path, CutMode, CutOptions, SubtitleConcatPlan,
+    lossless_cut_with_options, merge_media, merge_media_with_report, parse_non_square_sar,
+    resolve_effective_cut_mode, resolve_subtitle_codec_for_output, seamless_merge,
+    seamless_merge_with_mode, seamless_merge_with_options, seamless_merge_with_progress,
+    unique_output_path, CutMode, CutOptions, ExportReport, StagedOutputFile, SubtitleConcatPlan,
 };
 pub use crate::core::ffmpeg::{
     extract_stream_rotation, find_binary, get_audio_streams, get_duration, get_internal_bin_dir,
@@ -26,7 +27,8 @@ pub use crate::core::ffmpeg::{
     parse_frame_rate, parse_time_base_den, parse_time_spec, prepare_ffmpeg_input_path,
     prepare_ffmpeg_output_path, probe_media_summary, run_command_cancellable,
     run_command_cancellable_with_stdout_lines, sanitize_extension, summarize_command_stderr,
-    validate_media_file, AudioStreamInfo, MediaContainerValidation, FFMPEG_PROTOCOL_WHITELIST,
+    validate_media_file, AudioStreamInfo, MediaContainerValidation, SubtitleStreamInfo,
+    FFMPEG_PROTOCOL_WHITELIST,
 };
 pub use crate::core::highlight::{
     build_highlight_segments, detect_peak_highlights, detect_peak_highlights_cancellable,
@@ -60,6 +62,11 @@ pub use crate::core::silence::{
     detect_silence_track_with_duration, detect_silence_track_with_duration_cancellable,
     parse_silencedetect_logs, parse_volumedetect_output, probe_audio_volume,
     probe_audio_volume_cancellable, AudioVolumeProfile, SinglePassAudioAnalysis,
+};
+pub use crate::core::subtitle::{
+    format_ass_document, format_srt_cues, is_text_subtitle_codec, normalize_mov_language_tag,
+    normalize_mov_text_cues, parse_ass_document, parse_srt_cues, remap_ass_document,
+    remap_srt_cues, AssDialogue, AssDocument, SubtitleRemuxOutcome, TimedTextCue,
 };
 pub use crate::core::transcript::{
     build_transcript_cut_segments, detect_whisper_status, find_whisper_binary,

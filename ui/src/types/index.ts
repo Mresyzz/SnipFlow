@@ -94,6 +94,7 @@ export interface CutResult {
   duration: number;
   mode?: CutMode;
   fallback_reason?: string | null;
+  warnings?: string[];
 }
 
 export interface BatchExportResult {
@@ -103,6 +104,7 @@ export interface BatchExportResult {
   clips: string[];
   effective_mode?: CutMode;
   fallback_reason?: string | null;
+  warnings?: string[];
 }
 
 export interface SeamlessMergeResult {
@@ -111,6 +113,7 @@ export interface SeamlessMergeResult {
   merged_segments_count: number;
   effective_mode?: CutMode;
   fallback_reason?: string | null;
+  warnings?: string[];
 }
 
 export interface NleExportResult {
@@ -146,6 +149,7 @@ export interface BatchQueueItemResult {
   status: string;
   segments_count: number;
   error?: string | null;
+  warnings?: string[];
 }
 
 export interface BatchQueueResult {

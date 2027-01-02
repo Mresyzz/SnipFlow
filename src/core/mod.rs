@@ -6,5 +6,6 @@ pub mod logger;
 pub mod nle;
 pub mod proxy;
 pub mod silence;
+pub mod subtitle;
 pub mod transcript;
 pub mod waveform;

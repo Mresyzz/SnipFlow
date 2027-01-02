@@ -191,6 +191,39 @@ pub struct AudioStreamInfo {
     pub language: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubtitleStreamInfo {
+    pub stream_index: usize,
+    pub track_index: usize,
+    pub codec: String,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub is_default: bool,
+    #[serde(default)]
+    pub is_forced: bool,
+}
+
+fn is_generic_subtitle_handler(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "subtitlehandler"
+            | "texthandler"
+            | "core media closed caption"
+            | "closed caption handler"
+            | "subtitle"
+    )
+}
+
+fn extract_stream_disposition_flag(disposition: Option<&serde_json::Value>, key: &str) -> bool {
+    disposition
+        .and_then(|d| d.get(key))
+        .and_then(|v| v.as_i64())
+        .is_some_and(|n| n == 1)
+}
+
 fn extract_stream_tag(tags: Option<&serde_json::Value>, key: &str) -> Option<String> {
     let tags_obj = tags?.as_object()?;
     let direct = tags_obj
@@ -898,6 +931,8 @@ pub struct MediaContainerValidation {
     pub has_subtitles: bool,
     #[serde(default)]
     pub subtitle_codecs: Vec<String>,
+    #[serde(default)]
+    pub subtitle_tracks: Vec<SubtitleStreamInfo>,
     pub video_codec: Option<String>,
     #[serde(default)]
     pub video_profile: Option<String>,
@@ -1023,6 +1058,7 @@ fn invalid_validation(msg: impl Into<String>) -> MediaContainerValidation {
         has_audio: false,
         has_subtitles: false,
         subtitle_codecs: Vec::new(),
+        subtitle_tracks: Vec::new(),
         video_codec: None,
         video_profile: None,
         video_level: None,
@@ -1138,6 +1174,7 @@ pub fn probe_media_summary(video_path: &Path) -> Result<(MediaContainerValidatio
     let mut has_audio = false;
     let mut has_subtitles = false;
     let mut subtitle_codecs = Vec::new();
+    let mut subtitle_tracks = Vec::new();
     let mut video_codec = None;
     let mut video_profile = None;
     let mut video_level = None;
@@ -1248,6 +1285,24 @@ pub fn probe_media_summary(video_path: &Path) -> Result<(MediaContainerValidatio
                         .map(|c| c.trim().to_ascii_lowercase())
                         .filter(|c| !c.is_empty())
                         .unwrap_or_else(|| "unknown".to_string());
+                    let language = extract_language_tag(s.tags.as_ref());
+                    let title = extract_stream_tag(s.tags.as_ref(), "title").or_else(|| {
+                        extract_stream_tag(s.tags.as_ref(), "handler_name")
+                            .filter(|h| !is_generic_subtitle_handler(h))
+                    });
+                    let is_default =
+                        extract_stream_disposition_flag(s.disposition.as_ref(), "default");
+                    let is_forced =
+                        extract_stream_disposition_flag(s.disposition.as_ref(), "forced");
+                    subtitle_tracks.push(SubtitleStreamInfo {
+                        stream_index: s.index.unwrap_or(pos),
+                        track_index: subtitle_tracks.len(),
+                        codec: codec.clone(),
+                        language,
+                        title,
+                        is_default,
+                        is_forced,
+                    });
                     subtitle_codecs.push(codec);
                 }
                 _ => {}
@@ -1263,6 +1318,7 @@ pub fn probe_media_summary(video_path: &Path) -> Result<(MediaContainerValidatio
         has_audio,
         has_subtitles,
         subtitle_codecs,
+        subtitle_tracks,
         video_codec,
         video_profile,
         video_level,

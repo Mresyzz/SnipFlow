@@ -1,10 +1,11 @@
 use snipflow::{
-    analyze_audio_track_single_pass, cut_media, cut_media_with_progress,
-    detect_peak_highlights_cancellable,
-    extract_frame_snapshot, extract_merged_audio_segments_with_options, find_binary,
+    analyze_audio_track_single_pass, cut_media, cut_media_with_progress, cut_media_with_report,
+    detect_peak_highlights_cancellable, extract_frame_snapshot,
+    extract_merged_audio_segments_with_options, find_binary,
     generate_proxy_preview_in_dir_cancellable, get_keyframes, lossless_cut_with_options,
-    merge_media, probe_media_summary, resolve_effective_cut_mode, seamless_merge_with_options,
-    CutMode, CutOptions, ProxyStrategy, SnipFlowError,
+    merge_media, merge_media_with_report, parse_srt_cues, probe_media_summary,
+    resolve_effective_cut_mode, seamless_merge_with_options, CutMode, CutOptions, ProxyStrategy,
+    SnipFlowError,
 };
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -1541,4 +1542,338 @@ fn test_e2e_exact_single_cut_reports_incremental_progress() {
         );
     }
     assert_eq!(recorded.last().copied(), Some((100, 100)));
+}
+
+fn probe_av_sync(ffprobe: &Path, path: &Path) {
+    let out = Command::new(ffprobe)
+        .args([
+            "-v", "error", "-show_entries", "stream=codec_type,duration", "-of", "compact=p=0:nk=1",
+        ])
+        .arg(path)
+        .output()
+        .expect("probe av durations");
+    assert!(out.status.success(), "ffprobe av duration check failed");
+    let mut v_dur: Option<f64> = None;
+    let mut a_dur: Option<f64> = None;
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let mut parts = line.trim().split('|');
+        let codec_type = parts.next().unwrap_or_default();
+        let dur = parts.next().and_then(|d| d.parse::<f64>().ok());
+        if codec_type == "video" {
+            v_dur = dur;
+        } else if codec_type == "audio" {
+            a_dur = dur;
+        }
+    }
+    if let (Some(vd), Some(ad)) = (v_dur, a_dur) {
+        assert!(
+            (vd - ad).abs() < 0.12,
+            "A/V duration drift too large for {}: video={vd:.3}s audio={ad:.3}s",
+            path.display()
+        );
+    }
+}
+
+fn extract_sub_track_as_srt(ffmpeg: &Path, path: &Path, track_idx: usize) -> String {
+    let out = Command::new(ffmpeg)
+        .args(["-hide_banner", "-loglevel", "error", "-i"])
+        .arg(path)
+        .args(["-map", &format!("0:s:{track_idx}"), "-f", "srt", "pipe:1"])
+        .output()
+        .expect("extract subtitle track as srt");
+    assert!(
+        out.status.success(),
+        "extract subtitle track {track_idx} failed for {}: {}",
+        path.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn assert_cues_match(actual_srt: &str, expected: &[(i64, i64, &str)], label: &str) {
+    let cues = parse_srt_cues(actual_srt);
+    assert_eq!(
+        cues.len(),
+        expected.len(),
+        "{label}: expected {} cues, got {cues:?}\nraw srt:\n{actual_srt}",
+        expected.len()
+    );
+    for (idx, (cue, &(exp_s, exp_e, exp_text))) in cues.iter().zip(expected.iter()).enumerate() {
+        assert!(
+            cue.end_ms > cue.start_ms,
+            "{label} cue #{idx} must have positive duration: {cue:?}"
+        );
+        assert!(
+            cue.text.contains(exp_text),
+            "{label} cue #{idx} text mismatch: expected '{exp_text}', got '{}'",
+            cue.text
+        );
+        assert!(
+            (cue.start_ms - exp_s).abs() <= 50,
+            "{label} cue #{idx} start mismatch: expected {exp_s}ms, got {}ms",
+            cue.start_ms
+        );
+        assert!(
+            (cue.end_ms - exp_e).abs() <= 50,
+            "{label} cue #{idx} end mismatch: expected {exp_e}ms, got {}ms",
+            cue.end_ms
+        );
+    }
+}
+
+#[test]
+fn test_e2e_subtitle_timeline_multitrack_complex_and_warnings() {
+    let Some((ffmpeg, ffprobe)) = require_ffmpeg_and_ffprobe() else {
+        return;
+    };
+    let tmp = E2eTempDir::new("sub_timeline_complex");
+
+    let srt_path = tmp.path().join("en.srt");
+    std::fs::write(
+        &srt_path,
+        concat!(
+            "1\r\n00:00:00,100 --> 00:00:00,400\r\nBefore Range\r\n\r\n",
+            "2\r\n00:00:00,300 --> 00:00:00,900\r\nCross Seg3 Left\r\n\r\n",
+            "3\r\n00:00:01,100 --> 00:00:01,550\r\nCross Seg3 Right\r\n\r\n",
+            "4\r\n00:00:02,800 --> 00:00:03,700\r\nCross Seg1 Left\r\n\r\n",
+            "5\r\n00:00:03,900 --> 00:00:04,900\r\nCross Seg1 Right\r\n",
+        ),
+    )
+    .expect("write en.srt");
+
+    let ass_path = tmp.path().join("jp_styled.ass");
+    std::fs::write(
+        &ass_path,
+        concat!(
+            "[Script Info]\nScriptType: v4.00+\nPlayResX: 320\nPlayResY: 240\n\n",
+            "[V4+ Styles]\n",
+            "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n",
+            "Style: Highlight,Arial,24,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1\n\n",
+            "[Events]\n",
+            "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
+            "Dialogue: 0,0:00:00.60,0:00:01.40,Highlight,,0,0,0,,Styled Seg3\n",
+            "Dialogue: 0,0:00:03.20,0:00:04.20,Highlight,,0,0,0,,{\\b1}Styled Seg1{\\b0}\n",
+        ),
+    )
+    .expect("write jp_styled.ass");
+
+    // Long-GOP MKV with 2 subtitle tracks (SRT eng default + ASS jpn forced)
+    let src_mkv = tmp.path().join("multi_src.mkv");
+    run_ffmpeg(
+        &ffmpeg,
+        &[
+            "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "lavfi", "-i", "testsrc2=duration=5.5:size=320x240:rate=30",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=5.5",
+            "-i", &srt_path.to_string_lossy(),
+            "-i", &ass_path.to_string_lossy(),
+            "-map", "0:v", "-map", "1:a", "-map", "2:0", "-map", "3:0",
+            "-c:v", "libx264", "-g", "300", "-pix_fmt", "yuv420p",
+            "-c:a", "aac",
+            "-c:s:0", "srt",
+            "-metadata:s:s:0", "language=eng",
+            "-metadata:s:s:0", "title=English",
+            "-disposition:s:0", "default",
+            "-c:s:1", "ass",
+            "-metadata:s:s:1", "language=jpn",
+            "-metadata:s:s:1", "title=Styled",
+            "-disposition:s:1", "forced",
+            &src_mkv.to_string_lossy(),
+        ],
+    );
+
+    // Leading empty [1.6, 2.2] + out-of-order [3.0, 4.6] + middle empty [2.2, 2.7] + [0.5, 1.5]
+    let segments = [(1.6, 2.2), (3.0, 4.6), (2.2, 2.7), (0.5, 1.5)];
+    let expected_en = [
+        (600, 1300, "Cross Seg1 Left"),
+        (1500, 2200, "Cross Seg1 Right"),
+        (2700, 3100, "Cross Seg3 Left"),
+        (3300, 3700, "Cross Seg3 Right"),
+    ];
+    let expected_jp = [
+        (800, 1800, "Styled Seg1"),
+        (2800, 3600, "Styled Seg3"),
+    ];
+
+    // 1. MKV output keeps both tracks, metadata, dispositions, and ASS styles
+    let out_mkv = tmp.path().join("out_multi.mkv");
+    let mkv_report = merge_media_with_report(
+        &src_mkv,
+        &segments,
+        &out_mkv,
+        CutOptions {
+            mode: CutMode::ExactFrame,
+            normalize_audio: false,
+            audio_track_index: None,
+        },
+        None,
+        |_, _| {},
+    )
+    .expect("exact merge multi-track MKV should succeed");
+    assert!(mkv_report.warnings.is_empty(), "unexpected MKV warnings: {:?}", mkv_report.warnings);
+    verify_full_decode_ok(&ffmpeg, &out_mkv);
+    verify_video_timestamps_continuous(&ffprobe, &out_mkv, 30.0, 108..=114);
+    probe_av_sync(&ffprobe, &out_mkv);
+
+    let (v_mkv, _) = probe_media_summary(&out_mkv).expect("probe out_multi.mkv");
+    assert_eq!(v_mkv.subtitle_tracks.len(), 2);
+    assert_eq!(v_mkv.subtitle_tracks[0].codec, "subrip");
+    assert_eq!(v_mkv.subtitle_tracks[0].language.as_deref(), Some("eng"));
+    assert_eq!(v_mkv.subtitle_tracks[0].title.as_deref(), Some("English"));
+    assert!(v_mkv.subtitle_tracks[0].is_default);
+    assert_eq!(v_mkv.subtitle_tracks[1].codec, "ass");
+    assert_eq!(v_mkv.subtitle_tracks[1].language.as_deref(), Some("jpn"));
+    assert_eq!(v_mkv.subtitle_tracks[1].title.as_deref(), Some("Styled"));
+    assert!(v_mkv.subtitle_tracks[1].is_forced);
+
+    assert_cues_match(&extract_sub_track_as_srt(&ffmpeg, &out_mkv, 0), &expected_en, "MKV track0");
+    assert_cues_match(&extract_sub_track_as_srt(&ffmpeg, &out_mkv, 1), &expected_jp, "MKV track1");
+    let ass_out = Command::new(&ffmpeg)
+        .args(["-hide_banner", "-loglevel", "error", "-i"])
+        .arg(&out_mkv)
+        .args(["-map", "0:s:1", "-f", "ass", "pipe:1"])
+        .output()
+        .expect("extract MKV ASS");
+    let ass_text = String::from_utf8_lossy(&ass_out.stdout);
+    assert!(ass_text.contains("Style: Highlight"), "missing custom ASS style: {ass_text}");
+    assert!(ass_text.contains("{\\b1}Styled Seg1{\\b0}"), "missing inline ASS bold tag: {ass_text}");
+
+    // 2. MOV output preserves both tracks as mov_text, emits ASS downgrade warning, strictly positive durations
+    let out_mov = tmp.path().join("out_multi.mov");
+    let mov_report = merge_media_with_report(
+        &src_mkv,
+        &segments,
+        &out_mov,
+        CutOptions {
+            mode: CutMode::ExactFrame,
+            normalize_audio: false,
+            audio_track_index: None,
+        },
+        None,
+        |_, _| {},
+    )
+    .expect("exact merge multi-track MOV should succeed");
+    assert!(
+        !mov_report.warnings.is_empty(),
+        "converting ASS to MOV mov_text should emit visible warning"
+    );
+    verify_full_decode_ok(&ffmpeg, &out_mov);
+    verify_video_timestamps_continuous(&ffprobe, &out_mov, 30.0, 108..=114);
+    probe_av_sync(&ffprobe, &out_mov);
+
+    let (v_mov, _) = probe_media_summary(&out_mov).expect("probe out_multi.mov");
+    assert_eq!(v_mov.subtitle_tracks.len(), 2);
+    assert_eq!(v_mov.subtitle_tracks[0].codec, "mov_text");
+    assert_eq!(v_mov.subtitle_tracks[0].language.as_deref(), Some("eng"));
+    assert_eq!(v_mov.subtitle_tracks[0].title.as_deref(), Some("English"));
+    assert_eq!(v_mov.subtitle_tracks[1].codec, "mov_text");
+    assert_eq!(v_mov.subtitle_tracks[1].language.as_deref(), Some("jpn"));
+    assert_eq!(v_mov.subtitle_tracks[1].title.as_deref(), Some("Styled"));
+
+    assert_cues_match(&extract_sub_track_as_srt(&ffmpeg, &out_mov, 0), &expected_en, "MOV track0");
+    assert_cues_match(&extract_sub_track_as_srt(&ffmpeg, &out_mov, 1), &expected_jp, "MOV track1");
+
+    // 3. Unsupported container (.mp4) emits visible warning on both merge and single cut
+    let out_mp4 = tmp.path().join("out_drop.mp4");
+    let mp4_merge_report = merge_media_with_report(
+        &src_mkv,
+        &segments,
+        &out_mp4,
+        CutOptions {
+            mode: CutMode::ExactFrame,
+            normalize_audio: false,
+            audio_track_index: None,
+        },
+        None,
+        |_, _| {},
+    )
+    .expect("exact merge to MP4 should succeed with warning");
+    assert!(
+        mp4_merge_report
+            .warnings
+            .iter()
+            .any(|w| w.to_ascii_lowercase().contains("subtitle")),
+        "expected subtitle warning for .mp4 merge, got {:?}",
+        mp4_merge_report.warnings
+    );
+    let mp4_cut_report = cut_media_with_report(
+        &src_mkv,
+        0.5,
+        2.5,
+        &out_mp4,
+        CutOptions {
+            mode: CutMode::ExactFrame,
+            normalize_audio: false,
+            audio_track_index: None,
+        },
+        None,
+        |_, _| {},
+    )
+    .expect("exact single cut to MP4 should succeed with warning");
+    assert!(
+        mp4_cut_report
+            .warnings
+            .iter()
+            .any(|w| w.to_ascii_lowercase().contains("subtitle")),
+        "expected subtitle warning for .mp4 cut, got {:?}",
+        mp4_cut_report.warnings
+    );
+
+    // 4. Atomic safe output: cancel/error preserves existing target without temp leaks
+    let existing = tmp.path().join("existing.mkv");
+    std::fs::write(&existing, b"KEEP_EXISTING_TARGET").expect("seed existing.mkv");
+    let cancelled = AtomicBool::new(true);
+    let cancel_merge = merge_media(
+        &src_mkv,
+        &segments,
+        &existing,
+        CutOptions {
+            mode: CutMode::ExactFrame,
+            normalize_audio: false,
+            audio_track_index: None,
+        },
+        Some(&cancelled),
+        |_, _| {},
+    );
+    assert!(matches!(cancel_merge, Err(SnipFlowError::Cancelled)));
+    assert_eq!(std::fs::read(&existing).expect("read existing"), b"KEEP_EXISTING_TARGET");
+
+    let bad_cut = cut_media(
+        &src_mkv,
+        3.0,
+        1.0,
+        &existing,
+        CutOptions {
+            mode: CutMode::ExactFrame,
+            normalize_audio: false,
+            audio_track_index: None,
+        },
+        None,
+    );
+    assert!(bad_cut.is_err());
+    assert_eq!(std::fs::read(&existing).expect("read existing"), b"KEEP_EXISTING_TARGET");
+
+    // Successful overwrite replaces target cleanly
+    merge_media(
+        &src_mkv,
+        &[(0.5, 1.5), (3.0, 4.6)],
+        &existing,
+        CutOptions {
+            mode: CutMode::ExactFrame,
+            normalize_audio: false,
+            audio_track_index: None,
+        },
+        None,
+        |_, _| {},
+    )
+    .expect("overwrite existing.mkv should succeed");
+    verify_full_decode_ok(&ffmpeg, &existing);
+
+    for entry in std::fs::read_dir(tmp.path()).expect("read temp dir").flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        assert!(
+            !name.starts_with(".snipflow_tmp_") && !name.starts_with(".snipflow_bak_"),
+            "leftover staging artifact found: {name}"
+        );
+    }
 }

@@ -4,13 +4,14 @@ use std::sync::{Arc, Mutex, OnceLock};
 use serde::Serialize;
 use tauri::{command, AppHandle, Emitter};
 use snipflow::{
-    batch_export_media, cut_media, cut_media_with_progress, detect_silence_track_with_duration,
+    batch_export_media_with_report, cut_media_with_report, detect_silence_track_with_duration,
     export_cmx3600_edl_with_options, export_fcpxml_with_options, export_segments_csv,
     extract_audio_stream_with_options, extract_frame_snapshot,
     extract_merged_audio_segments_with_options, invert_silence_with_padding_and_filter,
-    is_audio_only_ext, is_supported_media_ext, is_supported_snapshot_ext, merge_media,
-    probe_audio_volume, probe_media_summary, resolve_effective_cut_mode, sanitize_extension,
-    unique_output_path, CutMode, CutOptions, EdlOptions, FcpxmlOptions, SnipFlowError,
+    is_audio_only_ext, is_supported_media_ext, is_supported_snapshot_ext,
+    merge_media_with_report, probe_audio_volume, probe_media_summary, resolve_effective_cut_mode,
+    sanitize_extension, unique_output_path, CutMode, CutOptions, EdlOptions, FcpxmlOptions,
+    SnipFlowError,
 };
 
 static ACTIVE_EXPORT_SLOT: OnceLock<Mutex<Option<Arc<AtomicBool>>>> = OnceLock::new();
@@ -121,6 +122,8 @@ pub struct BatchQueueItemResult {
     pub status: String,
     pub segments_count: usize,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -222,6 +225,8 @@ pub struct CutResult {
     pub mode: CutMode,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fallback_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -234,6 +239,8 @@ pub struct BatchExportResult {
     pub effective_mode: Option<CutMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fallback_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -290,10 +297,10 @@ pub async fn lossless_cut_cmd(
             normalize_audio: norm_audio,
             audio_track_index: track_index,
         };
-        let cut_res = if is_exact_video {
+        let report = if is_exact_video {
             emit_progress(&app, "cut", 0, 100, None, None);
             let app_clone = app.clone();
-            cut_media_with_progress(
+            cut_media_with_report(
                 &src,
                 start,
                 end,
@@ -303,11 +310,14 @@ pub async fn lossless_cut_cmd(
                 move |done, total| emit_progress(&app_clone, "cut", done, total, None, None),
             )
         } else {
-            cut_media(&src, start, end, &dst, opts, Some(_guard.token()))
-        };
-        if let Err(e) = cut_res {
+            cut_media_with_report(&src, start, end, &dst, opts, Some(_guard.token()), |_, _| {})
+        }
+        .map_err(|e| {
             log::error!(target: "cut", "Cut failed ({effective_mode:?}) for {source_path}: {e}");
-            return Err(format_cut_error(&e));
+            format_cut_error(&e)
+        })?;
+        for w in &report.warnings {
+            log::warn!(target: "cut", "{w}");
         }
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         log::info!(
@@ -324,6 +334,7 @@ pub async fn lossless_cut_cmd(
             duration: end - start,
             mode: effective_mode,
             fallback_reason,
+            warnings: report.warnings,
         })
     })
     .await
@@ -382,7 +393,7 @@ pub async fn batch_export_segments_cmd(
 
         let t0 = std::time::Instant::now();
         let app_clone = app.clone();
-        let clip_paths = batch_export_media(
+        let (clip_paths, report) = batch_export_media_with_report(
             &src,
             &segments,
             &out_dir,
@@ -400,6 +411,9 @@ pub async fn batch_export_segments_cmd(
             log::error!(target: "cut", "Batch export failed ({effective_mode:?}) for {source_path}: {e}");
             format_cut_error(&e)
         })?;
+        for w in &report.warnings {
+            log::warn!(target: "cut", "{w}");
+        }
 
         let created_clips: Vec<String> = clip_paths
             .into_iter()
@@ -421,6 +435,7 @@ pub async fn batch_export_segments_cmd(
             clips: created_clips,
             effective_mode: Some(effective_mode),
             fallback_reason,
+            warnings: report.warnings,
         })
     })
     .await
@@ -436,6 +451,8 @@ pub struct SeamlessMergeResult {
     pub effective_mode: Option<CutMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fallback_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[command]
@@ -500,7 +517,7 @@ pub async fn export_seamless_merge_cmd(
 
         let t0 = std::time::Instant::now();
         let app_clone = app.clone();
-        if let Err(e) = merge_media(
+        let report = merge_media_with_report(
             &src,
             &segments,
             &dst,
@@ -511,9 +528,13 @@ pub async fn export_seamless_merge_cmd(
             },
             Some(_guard.token()),
             move |done, total| emit_progress(&app_clone, "merge", done, total, None, None),
-        ) {
+        )
+        .map_err(|e| {
             log::error!(target: "cut", "Seamless merge failed ({effective_mode:?}) for {source_path}: {e}");
-            return Err(format_cut_error(&e));
+            format_cut_error(&e)
+        })?;
+        for w in &report.warnings {
+            log::warn!(target: "cut", "{w}");
         }
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         log::info!(
@@ -529,6 +550,7 @@ pub async fn export_seamless_merge_cmd(
             merged_segments_count: segments.len(),
             effective_mode: Some(effective_mode),
             fallback_reason,
+            warnings: report.warnings,
         })
     })
     .await
@@ -613,6 +635,7 @@ pub async fn batch_queue_files_cmd(
                         status: "failed".to_string(),
                         segments_count: 0,
                         error: Some(format!("File not found: {raw_path}")),
+                        warnings: Vec::new(),
                     },
                 );
                 continue;
@@ -634,6 +657,7 @@ pub async fn batch_queue_files_cmd(
                                 v.error_message
                                     .unwrap_or_else(|| "Invalid container format".to_string()),
                             ),
+                            warnings: Vec::new(),
                         },
                     );
                     continue;
@@ -649,6 +673,7 @@ pub async fn batch_queue_files_cmd(
                             status: "failed".to_string(),
                             segments_count: 0,
                             error: Some(e.to_string()),
+                            warnings: Vec::new(),
                         },
                     );
                     continue;
@@ -667,6 +692,7 @@ pub async fn batch_queue_files_cmd(
                         status: "failed".to_string(),
                         segments_count: 0,
                         error: Some("Unable to determine media duration".to_string()),
+                        warnings: Vec::new(),
                     },
                 );
                 continue;
@@ -707,6 +733,7 @@ pub async fn batch_queue_files_cmd(
                         status: "skipped".to_string(),
                         segments_count: 0,
                         error: None,
+                        warnings: Vec::new(),
                     },
                 );
                 continue;
@@ -761,7 +788,7 @@ pub async fn batch_queue_files_cmd(
                 );
             }
 
-            match merge_media(
+            match merge_media_with_report(
                 &src,
                 &active,
                 &dst,
@@ -773,7 +800,10 @@ pub async fn batch_queue_files_cmd(
                 Some(_guard.token()),
                 |_, _| {},
             ) {
-                Ok(()) => {
+                Ok(report) => {
+                    for w in &report.warnings {
+                        log::warn!(target: "cut", "{w}");
+                    }
                     succeeded += 1;
                     push_batch_item(
                         &app,
@@ -784,6 +814,7 @@ pub async fn batch_queue_files_cmd(
                             status: "done".to_string(),
                             segments_count: active.len(),
                             error: None,
+                            warnings: report.warnings,
                         },
                     );
                 }
@@ -803,6 +834,7 @@ pub async fn batch_queue_files_cmd(
                             status: "failed".to_string(),
                             segments_count: active.len(),
                             error: Some(e.to_string()),
+                            warnings: Vec::new(),
                         },
                     );
                 }

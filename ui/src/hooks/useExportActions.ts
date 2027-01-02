@@ -256,12 +256,14 @@ export function useExportActions({
 
         const actualModeKey = cutModeLabelKey(res.mode ?? cutMode);
         const fallbackNote = formatSmartFallbackReason(res.fallback_reason);
+        const warningItems = res.warnings ?? [];
+        const notes = [fallbackNote, ...warningItems].filter(Boolean).join(" · ");
         setStatusKey("status.exportedCutIn", { ms: res.elapsed_ms.toFixed(0) });
         setStatusTone("idle");
         pushToast({
-          variant: "success",
+          variant: warningItems.length > 0 ? "warning" : "success",
           title: t("toast.exportedMode", { mode: t(actualModeKey) }),
-          description: fallbackNote,
+          description: notes || undefined,
           elapsedMs: res.elapsed_ms,
           filePath: res.output_path,
         });
@@ -362,16 +364,20 @@ export function useExportActions({
           ms: res.total_elapsed_ms.toFixed(0),
         });
         setStatusTone("idle");
+        const queueWarnings = Array.from(
+          new Set(res.items.flatMap((item) => item.warnings ?? []))
+        );
+        const summary = t("batch.summary", {
+          ok: res.succeeded,
+          skipped: res.skipped,
+          failed: res.failed,
+        });
         pushToast({
-          variant: res.cancelled ? "info" : "success",
+          variant: res.cancelled ? "info" : queueWarnings.length > 0 ? "warning" : "success",
           title: res.cancelled
             ? t("toast.exportCancelled")
             : t("toast.exportedClipsCount", { count: res.succeeded }),
-          description: t("batch.summary", {
-            ok: res.succeeded,
-            skipped: res.skipped,
-            failed: res.failed,
-          }),
+          description: [summary, ...queueWarnings].filter(Boolean).join(" · "),
           elapsedMs: res.total_elapsed_ms,
           filePath: res.output_dir,
         });
@@ -437,10 +443,14 @@ export function useExportActions({
           ms: res.total_elapsed_ms.toFixed(0),
         });
         setStatusTone("idle");
+        const batchWarnings = res.warnings ?? [];
+        const notes = [formatSmartFallbackReason(res.fallback_reason), ...batchWarnings]
+          .filter(Boolean)
+          .join(" · ");
         pushToast({
-          variant: "success",
+          variant: batchWarnings.length > 0 ? "warning" : "success",
           title: t("toast.exportedClipsCount", { count: res.exported_count }),
-          description: formatSmartFallbackReason(res.fallback_reason),
+          description: notes || undefined,
           elapsedMs: res.total_elapsed_ms,
           filePath: res.output_dir,
         });
@@ -517,18 +527,22 @@ export function useExportActions({
         deleteClipDraft(filePath);
         onClearPendingDraft();
         const actualModeKey = cutModeLabelKey(res.effective_mode ?? cutMode);
+        const mergeWarnings = res.warnings ?? [];
+        const notes = [formatSmartFallbackReason(res.fallback_reason), ...mergeWarnings]
+          .filter(Boolean)
+          .join(" · ");
         setStatusKey("status.mergedClipsIn", {
           count: res.merged_segments_count,
           ms: res.total_elapsed_ms.toFixed(0),
         });
         setStatusTone("idle");
         pushToast({
-          variant: "success",
+          variant: mergeWarnings.length > 0 ? "warning" : "success",
           title: t("toast.mergedClipsMode", {
             count: res.merged_segments_count,
             mode: t(actualModeKey),
           }),
-          description: formatSmartFallbackReason(res.fallback_reason),
+          description: notes || undefined,
           elapsedMs: res.total_elapsed_ms,
           filePath: res.output_path,
         });

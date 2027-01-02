@@ -6,7 +6,8 @@ use snipflow::{
     compute_parallel_worker_plan, compute_waveform_peaks_from_pcm_s16le,
     export_cmx3600_edl_with_mode, export_fcpxml_full, export_segments_csv,
     extract_merged_audio_segments, extract_stream_rotation, find_aligned_start_keyframe,
-    find_nearest_keyframe, find_next_gop_boundary, format_utc_timestamp, format_x264_level,
+    find_nearest_keyframe, find_next_gop_boundary, format_ass_document, format_srt_cues,
+    format_utc_timestamp, format_x264_level,
     generate_cmx3600_edl_string, generate_cmx3600_edl_string_with_mode,
     generate_cmx3600_edl_with_options, generate_fcpxml_string, generate_fcpxml_string_full,
     generate_fcpxml_string_with_meta, generate_fcpxml_with_options, generate_segments_csv_string,
@@ -14,16 +15,18 @@ use snipflow::{
     invert_silence_with_padding, invert_silence_with_padding_and_filter, is_attached_pic_stream,
     is_smart_cut_pix_fmt_supported, is_supported_media_ext, is_supported_media_file,
     is_supported_snapshot_ext, lossless_cut_with_mode, merge_and_dedup_peaks,
+    normalize_mov_language_tag, normalize_mov_text_cues, parse_ass_document,
     parse_duration_tag_str, parse_ebur128_peaks, parse_ffmpeg_progress_out_time_sec,
     parse_frame_rate, parse_keyframe_frames_compact,
     parse_keyframe_packets_compact, parse_non_square_sar, parse_segments_csv_str,
-    parse_showinfo_scene_peaks, parse_silencedetect_logs, parse_time_base_den, parse_time_spec,
-    parse_volumedetect_output, prepare_ffmpeg_input_path, prepare_ffmpeg_output_path, record_log,
+    parse_showinfo_scene_peaks, parse_silencedetect_logs, parse_srt_cues, parse_time_base_den,
+    parse_time_spec, parse_volumedetect_output, prepare_ffmpeg_input_path,
+    prepare_ffmpeg_output_path, record_log, remap_ass_document, remap_srt_cues,
     resolve_effective_cut_mode, resolve_log_file_path, resolve_subtitle_codec_for_output,
     run_command_cancellable, sanitize_extension,
     seamless_merge_with_progress, seconds_to_smpte, seconds_to_smpte_drop_frame,
     summarize_command_stderr, unique_output_path, AudioStreamInfo, CutMode, EdlOptions,
-    FcpxmlOptions, MediaContainerValidation, SnipFlowError,
+    FcpxmlOptions, MediaContainerValidation, SnipFlowError, StagedOutputFile,
 };
 use std::path::Path;
 use std::process::Command;
@@ -986,6 +989,7 @@ fn test_resolve_effective_cut_mode_fallbacks() {
         has_audio: true,
         has_subtitles: false,
         subtitle_codecs: Vec::new(),
+        subtitle_tracks: Vec::new(),
         video_codec: Some("h264".to_string()),
         video_profile: Some("High".to_string()),
         video_level: Some(40),
@@ -1099,6 +1103,12 @@ fn test_version_consistency_across_manifests() {
     let pkg_json: serde_json::Value =
         serde_json::from_str(&pkg_raw).expect("parse ui/package.json");
     assert_eq!(pkg_json["version"].as_str(), Some(cargo_ver));
+
+    let install_raw = std::fs::read_to_string("install.sh").expect("read install.sh");
+    assert!(
+        install_raw.contains(&format!("FALLBACK_VERSION=\"v{cargo_ver}\"")),
+        "install.sh FALLBACK_VERSION must match v{cargo_ver}"
+    );
 }
 
 #[test]
@@ -1257,6 +1267,7 @@ fn test_proxy_strategy_and_cache_lru() {
         has_audio: true,
         has_subtitles: false,
         subtitle_codecs: Vec::new(),
+        subtitle_tracks: Vec::new(),
         video_codec: Some("h264".to_string()),
         video_profile: None,
         video_level: None,
@@ -1310,6 +1321,7 @@ fn test_proxy_strategy_and_cache_lru() {
         has_audio: true,
         has_subtitles: false,
         subtitle_codecs: Vec::new(),
+        subtitle_tracks: Vec::new(),
         video_codec: None,
         video_profile: None,
         video_level: None,
@@ -1581,6 +1593,7 @@ fn test_audio_stream_info_and_validation_new_fields_serde_compat() {
         serde_json::from_str(legacy_val).expect("legacy MediaContainerValidation parses");
     assert!(!val.has_subtitles);
     assert!(val.subtitle_codecs.is_empty());
+    assert!(val.subtitle_tracks.is_empty());
 }
 
 #[test]
@@ -1620,4 +1633,126 @@ fn test_resolve_subtitle_codec_for_output_matrix() {
         resolve_subtitle_codec_for_output("webm", &subs(&["webvtt"])),
         None
     );
+}
+
+#[test]
+fn test_subtitle_timeline_remap_srt_and_ass_edges() {
+    assert_eq!(normalize_mov_language_tag("zho"), "chi");
+    assert_eq!(normalize_mov_language_tag("ENG"), "eng");
+
+    let raw_srt = "\u{feff}1\r\n00:00:00,100 --> 00:00:00,400\r\nOutside\r\n\r\n2\r\n00:00:00,300 --> 00:00:00,900\r\n<i>Cross Left</i>\r\n\r\n3\r\n00:00:01,100 --> 00:00:01,550\r\nCross Right\r\n\r\n4\r\n00:00:02,800 --> 00:00:03,700\r\nSeg1 Left\r\n\r\n5\r\n00:00:03,900 --> 00:00:04,900\r\nSeg1 Right\r\n\r\n6\r\n00:00:04,000 --> 00:00:04,000\r\nZeroDur\r\n";
+    let parsed = parse_srt_cues(raw_srt);
+    assert_eq!(parsed.len(), 5, "zero-duration cue must be filtered");
+
+    // Leading empty [1.6, 2.2], out-of-order [3.0, 4.6], middle empty [2.2, 2.7], [0.5, 1.5]
+    let remapped = remap_srt_cues(
+        &parsed,
+        &[(1.6, 2.2), (3.0, 4.6), (2.2, 2.7), (0.5, 1.5)],
+    );
+    assert_eq!(remapped.len(), 4);
+    assert_eq!((remapped[0].start_ms, remapped[0].end_ms), (600, 1300));
+    assert_eq!(remapped[0].text, "Seg1 Left");
+    assert_eq!((remapped[1].start_ms, remapped[1].end_ms), (1500, 2200));
+    assert_eq!(remapped[1].text, "Seg1 Right");
+    assert_eq!((remapped[2].start_ms, remapped[2].end_ms), (2700, 3100));
+    assert_eq!(remapped[2].text, "<i>Cross Left</i>");
+    assert_eq!((remapped[3].start_ms, remapped[3].end_ms), (3300, 3700));
+    assert_eq!(remapped[3].text, "Cross Right");
+
+    let formatted = format_srt_cues(&remapped);
+    assert!(formatted.contains("00:00:00,600 --> 00:00:01,300\nSeg1 Left"));
+    assert!(formatted.contains("<i>Cross Left</i>"));
+
+    // Overlapping & same-start normalization for MOV mov_text
+    let overlap_input = vec![
+        snipflow::TimedTextCue {
+            start_ms: 1000,
+            end_ms: 2500,
+            text: "A".to_string(),
+        },
+        snipflow::TimedTextCue {
+            start_ms: 1000,
+            end_ms: 2000,
+            text: "B".to_string(),
+        },
+        snipflow::TimedTextCue {
+            start_ms: 1800,
+            end_ms: 3000,
+            text: "C".to_string(),
+        },
+    ];
+    let mov_norm = normalize_mov_text_cues(&overlap_input);
+    assert_eq!(mov_norm.len(), 2);
+    assert_eq!((mov_norm[0].start_ms, mov_norm[0].end_ms), (1000, 1800));
+    assert_eq!(mov_norm[0].text, "A\nB");
+    assert_eq!((mov_norm[1].start_ms, mov_norm[1].end_ms), (1800, 3000));
+    assert!(mov_norm.iter().all(|c| c.end_ms > c.start_ms));
+
+    // ASS preserves styles, inline tags, and commas in text
+    let raw_ass = "[Script Info]\nTitle: Test\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize\nStyle: Highlight,Arial,24\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.60,0:00:01.40,Highlight,,0,0,0,,Hello, Seg3\nDialogue: 0,0:00:03.20,0:00:04.20,Highlight,,0,0,0,,{\\b1}Styled Seg1{\\b0}\n";
+    let doc = parse_ass_document(raw_ass).expect("parse ass document");
+    let ass_remapped = remap_ass_document(&doc, &[(1.6, 2.2), (3.0, 4.6), (2.2, 2.7), (0.5, 1.5)]);
+    assert_eq!(ass_remapped.dialogues.len(), 2);
+    assert_eq!(
+        (ass_remapped.dialogues[0].start_cs, ass_remapped.dialogues[0].end_cs),
+        (80, 180)
+    );
+    assert_eq!(
+        (ass_remapped.dialogues[1].start_cs, ass_remapped.dialogues[1].end_cs),
+        (280, 360)
+    );
+    let ass_out = format_ass_document(&ass_remapped);
+    assert!(ass_out.contains("Style: Highlight,Arial,24"));
+    assert!(ass_out.contains("Dialogue: 0,0:00:00.80,0:00:01.80,Highlight,,0,0,0,,{\\b1}Styled Seg1{\\b0}"));
+    assert!(ass_out.contains("Dialogue: 0,0:00:02.80,0:00:03.60,Highlight,,0,0,0,,Hello, Seg3"));
+}
+
+#[test]
+fn test_staged_output_preserves_existing_file_on_cancel_or_error() {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("snipflow_staged_test_{stamp}"));
+    std::fs::create_dir_all(&dir).expect("create test dir");
+    let target = dir.join("out.mkv");
+    std::fs::write(&target, b"KEEP_EXISTING_TARGET").expect("seed target");
+
+    // Dropped without commit (simulates cancel/failure)
+    {
+        let staged = StagedOutputFile::create(&target).expect("create staged");
+        std::fs::write(staged.path(), b"PARTIAL_BAD_DATA").expect("write partial");
+    }
+    assert_eq!(
+        std::fs::read(&target).expect("read target after drop"),
+        b"KEEP_EXISTING_TARGET"
+    );
+
+    // Empty output refused by commit
+    let empty_staged = StagedOutputFile::create(&target).expect("create empty staged");
+    std::fs::write(empty_staged.path(), b"").expect("write empty");
+    assert!(empty_staged.commit().is_err());
+    assert_eq!(
+        std::fs::read(&target).expect("read target after empty commit"),
+        b"KEEP_EXISTING_TARGET"
+    );
+
+    // Successful atomic replace
+    let good_staged = StagedOutputFile::create(&target).expect("create good staged");
+    std::fs::write(good_staged.path(), b"NEW_VALID_CONTENT").expect("write valid");
+    good_staged.commit().expect("commit valid");
+    assert_eq!(
+        std::fs::read(&target).expect("read target after commit"),
+        b"NEW_VALID_CONTENT"
+    );
+
+    for entry in std::fs::read_dir(&dir).expect("read dir").flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        assert!(
+            !name.starts_with(".snipflow_tmp_") && !name.starts_with(".snipflow_bak_"),
+            "unexpected leftover staged file: {name}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

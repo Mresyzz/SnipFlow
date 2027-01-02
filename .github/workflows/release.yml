@@ -21,9 +21,12 @@ jobs:
     timeout-minutes: 20
     outputs:
       release_tag: ${{ steps.validate.outputs.release_tag }}
+      release_sha: ${{ steps.validate.outputs.release_sha }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -34,10 +37,15 @@ jobs:
         id: validate
         shell: bash
         env:
+          EVENT_NAME: ${{ github.event_name }}
           INPUT_TAG: ${{ github.event.inputs.tag }}
         run: |
           set -euo pipefail
-          if [ -n "${INPUT_TAG}" ]; then
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            if [ -z "${INPUT_TAG}" ]; then
+              echo "[!] workflow_dispatch requires an explicit tag input (e.g. v0.9.3)." >&2
+              exit 1
+            fi
             RELEASE_TAG="${INPUT_TAG}"
           else
             RELEASE_TAG="${GITHUB_REF_NAME}"
@@ -46,16 +54,34 @@ jobs:
             echo "[!] Invalid release tag '${RELEASE_TAG}' (expected vX.Y.Z)." >&2
             exit 1
           fi
+          git fetch origin "refs/tags/${RELEASE_TAG}:refs/tags/${RELEASE_TAG}" --no-tags
+          RELEASE_SHA="$(git rev-list -n 1 "refs/tags/${RELEASE_TAG}")"
+          if [ -z "${RELEASE_SHA}" ]; then
+            echo "[!] Failed to resolve commit SHA for tag ${RELEASE_TAG}." >&2
+            exit 1
+          fi
+          if [ "${EVENT_NAME}" = "push" ] && [ "${RELEASE_SHA}" != "${GITHUB_SHA}" ]; then
+            echo "[!] Tag ${RELEASE_TAG} points to ${RELEASE_SHA}, expected push SHA ${GITHUB_SHA}." >&2
+            exit 1
+          fi
+          git checkout --detach "${RELEASE_SHA}"
+          ACTUAL_SHA="$(git rev-parse HEAD)"
+          if [ "${ACTUAL_SHA}" != "${RELEASE_SHA}" ]; then
+            echo "[!] Detached checkout mismatch: got ${ACTUAL_SHA}, expected ${RELEASE_SHA}." >&2
+            exit 1
+          fi
           EXPECTED_VER="${RELEASE_TAG#v}"
           CARGO_VER="$(sed -nE 's/^version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' Cargo.toml | head -n 1)"
           TAURI_VER="$(node -p "JSON.parse(require('fs').readFileSync('tauri.conf.json','utf8')).version")"
           UI_VER="$(node -p "JSON.parse(require('fs').readFileSync('ui/package.json','utf8')).version")"
-          if [ "$CARGO_VER" != "$EXPECTED_VER" ] || [ "$TAURI_VER" != "$EXPECTED_VER" ] || [ "$UI_VER" != "$EXPECTED_VER" ]; then
-            echo "[!] Version mismatch for tag ${RELEASE_TAG}: Cargo.toml=${CARGO_VER}, tauri.conf.json=${TAURI_VER}, ui/package.json=${UI_VER}" >&2
+          INSTALL_VER="$(sed -nE 's/^FALLBACK_VERSION="([^"]+)".*/\1/p' install.sh | head -n 1)"
+          if [ "$CARGO_VER" != "$EXPECTED_VER" ] || [ "$TAURI_VER" != "$EXPECTED_VER" ] || [ "$UI_VER" != "$EXPECTED_VER" ] || [ "$INSTALL_VER" != "$RELEASE_TAG" ]; then
+            echo "[!] Version mismatch for tag ${RELEASE_TAG}: Cargo.toml=${CARGO_VER}, tauri.conf.json=${TAURI_VER}, ui/package.json=${UI_VER}, install.sh=${INSTALL_VER}" >&2
             exit 1
           fi
           echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
-          echo "[OK] Verified ${RELEASE_TAG} matches Cargo.toml, tauri.conf.json, and ui/package.json"
+          echo "release_sha=${RELEASE_SHA}" >> "$GITHUB_OUTPUT"
+          echo "[OK] Verified ${RELEASE_TAG} (${RELEASE_SHA}) matches Cargo.toml, tauri.conf.json, ui/package.json, and install.sh"
 
       - name: Build & test frontend
         shell: bash
@@ -72,11 +98,18 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Setup Rust caching
         uses: Swatinem/rust-cache@v2
         with:
           key: x86_64-unknown-linux-gnu-preflight
+
+      - name: Run Clippy & headless CLI check
+        run: |
+          cargo clippy --all-targets
+          cargo check --no-default-features --bin snipflow-cli
 
       - name: Run core and FFmpeg E2E tests
         env:
@@ -90,6 +123,7 @@ jobs:
     timeout-minutes: 45
     env:
       RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
+      RELEASE_SHA: ${{ needs.preflight.outputs.release_sha }}
     strategy:
       fail-fast: false
       matrix:
@@ -121,6 +155,19 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.preflight.outputs.release_sha }}
+
+      - name: Verify checked-out commit matches release tag SHA
+        shell: bash
+        run: |
+          set -euo pipefail
+          ACTUAL_SHA="$(git rev-parse HEAD)"
+          if [ "${ACTUAL_SHA}" != "${RELEASE_SHA}" ]; then
+            echo "[!] Build checkout mismatch for ${RELEASE_TAG}: got ${ACTUAL_SHA}, expected ${RELEASE_SHA}." >&2
+            exit 1
+          fi
+          echo "[OK] Build checked out ${RELEASE_TAG} at ${ACTUAL_SHA}"
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -274,9 +321,23 @@ jobs:
     timeout-minutes: 15
     env:
       RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
+      RELEASE_SHA: ${{ needs.preflight.outputs.release_sha }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.preflight.outputs.release_sha }}
+
+      - name: Verify checked-out commit matches release tag SHA
+        shell: bash
+        run: |
+          set -euo pipefail
+          ACTUAL_SHA="$(git rev-parse HEAD)"
+          if [ "${ACTUAL_SHA}" != "${RELEASE_SHA}" ]; then
+            echo "[!] Publish checkout mismatch for ${RELEASE_TAG}: got ${ACTUAL_SHA}, expected ${RELEASE_SHA}." >&2
+            exit 1
+          fi
+          echo "[OK] Publish checked out ${RELEASE_TAG} at ${ACTUAL_SHA}"
 
       - name: Download all build artifacts
         uses: actions/download-artifact@v4

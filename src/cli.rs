@@ -2,8 +2,8 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::core::cut::{
-    cut_media, extract_audio_stream_with_options, extract_frame_snapshot,
-    invert_silence_with_padding_and_filter, is_audio_only_ext, merge_media,
+    cut_media_with_report, extract_audio_stream_with_options, extract_frame_snapshot,
+    invert_silence_with_padding_and_filter, is_audio_only_ext, merge_media_with_report,
     resolve_effective_cut_mode, unique_output_path, CutMode, CutOptions,
 };
 use crate::core::ffmpeg::{
@@ -821,7 +821,7 @@ fn run_cut_mode(args: &[String]) -> CliResult<()> {
     }
 
     let t0 = Instant::now();
-    cut_media(
+    let report = cut_media_with_report(
         &input_path,
         start,
         end,
@@ -832,7 +832,12 @@ fn run_cut_mode(args: &[String]) -> CliResult<()> {
             audio_track_index: parsed.track_index,
         },
         None,
+        |_, _| {},
     )?;
+    for w in &report.warnings {
+        log::warn!(target: "cli", "{w}");
+        eprintln!("[!] Warning: {w}");
+    }
     println!(
         "Exported [{:.3}s -> {:.3}s] ({:?}) -> {} in {:.2}ms",
         start,
@@ -1104,7 +1109,7 @@ fn run_cli_mode(args: &[String]) -> CliResult<()> {
             effective_mode,
             output_path.display()
         );
-        merge_media(
+        let report = merge_media_with_report(
             &video_path,
             &active_segments,
             &output_path,
@@ -1112,6 +1117,10 @@ fn run_cli_mode(args: &[String]) -> CliResult<()> {
             None,
             |_, _| {},
         )?;
+        for w in &report.warnings {
+            log::warn!(target: "cli", "{w}");
+            eprintln!("[!] Warning: {w}");
+        }
     } else {
         let (cut_start, cut_end) = active_segments.first().copied().unwrap_or((0.0, duration));
         println!(
@@ -1129,7 +1138,19 @@ fn run_cli_mode(args: &[String]) -> CliResult<()> {
             effective_mode,
             output_path.display()
         );
-        cut_media(&video_path, cut_start, cut_end, &output_path, options, None)?;
+        let report = cut_media_with_report(
+            &video_path,
+            cut_start,
+            cut_end,
+            &output_path,
+            options,
+            None,
+            |_, _| {},
+        )?;
+        for w in &report.warnings {
+            log::warn!(target: "cli", "{w}");
+            eprintln!("[!] Warning: {w}");
+        }
     }
 
     let total_ms = t2.elapsed().as_secs_f64() * 1000.0;
@@ -1221,7 +1242,7 @@ fn run_batch_mode(args: &[String]) -> CliResult<()> {
             eprintln!("  [i] Smart Cut fell back to lossless stream copy ({reason})");
         }
 
-        let res = merge_media(
+        let res = merge_media_with_report(
             video_path,
             &active,
             &out_file,
@@ -1234,7 +1255,11 @@ fn run_batch_mode(args: &[String]) -> CliResult<()> {
             |_, _| {},
         );
         match res {
-            Ok(()) => {
+            Ok(report) => {
+                for w in &report.warnings {
+                    log::warn!(target: "cli", "{w}");
+                    eprintln!("  [!] Warning: {w}");
+                }
                 processed_count += 1;
                 log::info!(
                     target: "cli",
